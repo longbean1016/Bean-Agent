@@ -1221,6 +1221,8 @@ class Pipeline:
                     if last_message.get("role") == "user":
                         llm_user_content = deepcopy(last_message.get("content"))
                     attempt_context_frame = ""
+                    # 只在本轮 history 之后寻找新动态 frame；历史中的旧 frame
+                    # 不能再次写入 surface，否则下一轮会重复注入并破坏前缀。
                     dynamic_window = assembled.messages[
                         1 + len(history_for_attempt):-1
                     ]
@@ -1248,44 +1250,6 @@ class Pipeline:
                         sync_surface_snapshot()
                 tool_schema_plan = tool_schema_planner.current
                 tool_schemas = deepcopy(list(tool_schema_plan.schemas))
-                if (
-                    (self._surface_appender is not None or self._event_appender is not None)
-                    and not surface_turn_initialized
-                ):
-                    surface_epoch_id = canonical_header_hash(
-                        _request_header_identity(
-                            provider,
-                            assembled.messages,
-                            tool_schemas,
-                            tool_choice="auto",
-                            prompt_cache_policy=prompt_cache_policy,
-                            tool_schema_plan=tool_schema_plan,
-                        )
-                    )[:16]
-                    if llm_context_frame:
-                        frame_message = {
-                            "role": "user",
-                            "content": llm_context_frame,
-                        }
-                        await append_surface_message(
-                            frame_message,
-                            iteration=0,
-                            source_kind="context_frame",
-                            operation_suffix="frame",
-                        )
-                    if llm_user_content is not None:
-                        user_message = {
-                            "role": "user",
-                            "content": deepcopy(llm_user_content),
-                        }
-                        await append_surface_message(
-                            user_message,
-                            iteration=0,
-                            source_kind="user_message",
-                            operation_suffix="user",
-                        )
-                    surface_turn_initialized = True
-                    sync_surface_snapshot()
                 # ReAct 后缀可能包含已经执行过的工具结果。超限重试只重建基础
                 # Prompt，原样保留该后缀，避免重复执行有副作用的工具。
                 model_messages = [*assembled.messages, *react_messages]
@@ -1424,6 +1388,10 @@ class Pipeline:
                             context.checkpoint_summary = str(
                                 read_checkpoint(message.session_key) or ""
                             )
+                        # 压缩前只准备过旧 generation 的尾部，不能带入新基线。
+                        llm_user_content = None
+                        llm_context_frame = ""
+                        llm_surface_messages.clear()
                         (
                             prepared_prompt,
                             context_generation,
@@ -1436,6 +1404,46 @@ class Pipeline:
                         # checkpoint 改变了历史边界和动态摘要，必须重新组装完整 payload，
                         # 不能只替换已生成的 history 列表，否则 system 顺序和 cache key 会漂移。
                         continue
+                if (
+                    (self._surface_appender is not None or self._event_appender is not None)
+                    and not surface_turn_initialized
+                ):
+                    # 先完成 compression 门控，再把本轮 frame/user 写入 surface；
+                    # 否则压缩后的完整 Snapshot 会与已持久化的旧尾部错序。
+                    surface_epoch_id = canonical_header_hash(
+                        _request_header_identity(
+                            provider,
+                            assembled.messages,
+                            tool_schemas,
+                            tool_choice="auto",
+                            prompt_cache_policy=prompt_cache_policy,
+                            tool_schema_plan=tool_schema_plan,
+                        )
+                    )[:16]
+                    if llm_context_frame:
+                        frame_message = {
+                            "role": "user",
+                            "content": llm_context_frame,
+                        }
+                        await append_surface_message(
+                            frame_message,
+                            iteration=0,
+                            source_kind="context_frame",
+                            operation_suffix="frame",
+                        )
+                    if llm_user_content is not None:
+                        user_message = {
+                            "role": "user",
+                            "content": deepcopy(llm_user_content),
+                        }
+                        await append_surface_message(
+                            user_message,
+                            iteration=0,
+                            source_kind="user_message",
+                            operation_suffix="user",
+                        )
+                    surface_turn_initialized = True
+                    sync_surface_snapshot()
                 try:
                     request_diagnostic: PromptCacheRequestDiagnostics | None = None
 
