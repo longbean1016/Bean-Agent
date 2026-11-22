@@ -5,6 +5,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
+import pytest
+
 from agent.prompt_assembler import MessageEnvelopeBuilder, PromptAssembler
 from agent.prompt_block import (
     PromptChangeScope,
@@ -49,6 +51,7 @@ class PlacementBlock:
         self.placement = placement
         self.change_scope = change_scope
         self.priority = priority
+        self.is_static = False
 
     def render(
         self,
@@ -129,6 +132,42 @@ def test_placement_controls_request_layers_without_a_name_whitelist() -> None:
         "stable_tail",
         "new_dynamic",
     ]
+
+
+def test_invalid_placement_and_change_scope_fail_closed() -> None:
+    block = PlacementBlock(
+        label="invalid",
+        content="不允许的层级组合",
+        placement=PromptPlacement.GLOBAL_STABLE,
+        change_scope=PromptChangeScope.TURN,
+        priority=0,
+    )
+
+    with pytest.raises(ValueError, match="change_scope"):
+        SystemPromptBuilder([block])
+
+
+def test_checkpoint_is_generation_stable_before_stable_tail_and_history() -> None:
+    assembler = PromptAssembler(
+        SystemPromptBuilder(default_prompt_blocks(), cache=SectionCache()),
+        MessageEnvelopeBuilder(),
+    )
+    result = assembler.assemble(
+        turn_ctx=TurnContext(
+            workspace="D:/workspace",
+            channel="web",
+            chat_id="c",
+            checkpoint_summary="## Progress\n已完成第一步",
+        ),
+        history=[{"role": "assistant", "content": "保留历史"}],
+        current_message="当前问题",
+    )
+
+    system = str(result.messages[0]["content"])
+    assert "已完成第一步" in system
+    assert system.index("已完成第一步") < system.index("## 会话环境")
+    assert result.messages[1] == {"role": "assistant", "content": "保留历史"}
+    assert result.messages[-1]["role"] == "user"
 
 
 def test_static_prefix_cache_and_dynamic_context_frame_are_separated() -> None:
@@ -249,20 +288,6 @@ def test_envelope_order_is_system_history_reminder_current_message() -> None:
     )
 
 
-def test_checkpoint_summary_is_dynamic_system_message_before_history() -> None:
-    envelope = MessageEnvelopeBuilder().build(
-        history=[{"role": "user", "content": "保留的原文"}],
-        current_message="当前问题",
-        system_prompt="稳定系统提示",
-        checkpoint_summary="## Progress\n已完成第一步",
-        context_frame="",
-    )
-
-    assert [item["role"] for item in envelope] == ["system", "system", "user", "user"]
-    assert "已完成第一步" in str(envelope[1]["content"])
-    assert envelope[2]["content"] == "保留的原文"
-
-
 def test_checkpoint_summary_is_the_only_compaction_context_before_history() -> None:
     assembler = PromptAssembler(
         SystemPromptBuilder(default_prompt_blocks(), cache=SectionCache()),
@@ -282,8 +307,8 @@ def test_checkpoint_summary_is_the_only_compaction_context_before_history() -> N
 
     assert result.messages[0]["role"] == "system"
     assert "会话近期摘要" not in str(result.messages[0]["content"])
-    assert "已完成第一步" in str(result.messages[1]["content"])
-    assert result.messages[2] == {"role": "assistant", "content": "旧回答"}
+    assert "已完成第一步" in str(result.messages[0]["content"])
+    assert result.messages[1] == {"role": "assistant", "content": "旧回答"}
 
 
 def test_stable_behavior_rules_request_chinese_answer_and_reasoning() -> None:

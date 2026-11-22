@@ -66,6 +66,7 @@ class CustomDynamicBlock:
     label = "custom_dynamic"
     placement = PromptPlacement.TURN_DYNAMIC
     change_scope = PromptChangeScope.TURN
+    is_static = False
 
     def render(
         self,
@@ -78,38 +79,106 @@ class CustomDynamicBlock:
         return None
 
 
+class FixedLayerBlock:
+    def __init__(
+        self,
+        *,
+        label: str,
+        content: str,
+        placement: PromptPlacement,
+        change_scope: PromptChangeScope,
+    ) -> None:
+        self.priority = 0
+        self.label = label
+        self._content = content
+        self.placement = placement
+        self.change_scope = change_scope
+        self.is_static = False
+
+    def render(
+        self,
+        ctx: TurnContext,
+        cached_signature: str | None = None,
+    ) -> str:
+        return self._content
+
+    def cache_signature(self, ctx: TurnContext) -> str | None:
+        return None
+
+
 @pytest.mark.asyncio
 async def test_pipeline_provider_payload_uses_declared_layer_order(
     tmp_path: Path,
 ) -> None:
-    sessions = SessionManager(tmp_path)
     provider = CapturingProvider()
+
+    async def load_history(
+        session_key: str,
+        limit: int | None,
+    ) -> list[dict[str, Any]]:
+        return [{"role": "assistant", "content": "保留历史"}]
+
     pipeline = Pipeline(
         provider,
         ToolRegistry(),
         EventBus(),
         PromptAssembler(
             SystemPromptBuilder(
-                [*default_prompt_blocks(), CustomDynamicBlock()],
+                [
+                    FixedLayerBlock(
+                        label="global",
+                        content="全局稳定",
+                        placement=PromptPlacement.GLOBAL_STABLE,
+                        change_scope=PromptChangeScope.RELEASE,
+                    ),
+                    FixedLayerBlock(
+                        label="session",
+                        content="会话稳定",
+                        placement=PromptPlacement.SESSION_STABLE,
+                        change_scope=PromptChangeScope.SESSION,
+                    ),
+                    FixedLayerBlock(
+                        label="generation",
+                        content="代际稳定",
+                        placement=PromptPlacement.GENERATION_STABLE,
+                        change_scope=PromptChangeScope.GENERATION,
+                    ),
+                    FixedLayerBlock(
+                        label="stable_tail",
+                        content="稳定层末尾",
+                        placement=PromptPlacement.STABLE_TAIL,
+                        change_scope=PromptChangeScope.SESSION,
+                    ),
+                    CustomDynamicBlock(),
+                ],
                 SectionCache(),
             ),
             MessageEnvelopeBuilder(),
         ),
         workspace=str(tmp_path),
-        history_loader=sessions.load_history,
+        history_loader=load_history,
     )
-    bus = MessageBus()
-    loop = AgentLoop(bus, EventBus(), pipeline, sessions)
 
-    await bus.publish_inbound(InboundMessage("web", "u", "c", "当前问题"))
-    await loop.run_once()
+    await pipeline.process(
+        InboundMessage("web", "u", "c", "当前问题"),
+        turn_id="layer-order",
+    )
 
     request = provider.messages[0]
-    assert [item["role"] for item in request] == ["system", "user", "user"]
+    assert [item["role"] for item in request] == [
+        "system",
+        "assistant",
+        "user",
+        "user",
+    ]
+    system = str(request[0]["content"])
+    assert system.index("全局稳定") < system.index("会话稳定")
+    assert system.index("会话稳定") < system.index("代际稳定")
+    assert system.index("代际稳定") < system.index("稳定层末尾")
+    assert request[1] == {"role": "assistant", "content": "保留历史"}
     assert "未来新增的动态区块" not in str(request[0]["content"])
-    assert "未来新增的动态区块" in str(request[1]["content"])
-    assert "当前问题" in str(request[2]["content"])
-    await sessions.close()
+    assert "未来新增的动态区块" in str(request[2]["content"])
+    assert "当前问题" in str(request[3]["content"])
 
 
 @pytest.mark.asyncio
