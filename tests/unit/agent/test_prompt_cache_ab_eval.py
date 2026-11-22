@@ -2,10 +2,19 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
 from tests.performance.prompt_cache_ab import (
     CacheCallRow,
     CodexRuntimeConfig,
+    _append_history,
+    _responses_usage,
+    _validate_request_budget,
     _variant_definitions,
+    load_codex_runtime_config,
     summarize_variant,
 )
 
@@ -77,7 +86,77 @@ def test_variant_definitions_use_independent_wire_and_disable_d() -> None:
 
     variants = _variant_definitions(config)
 
-    assert variants["A"]["wire_api"] == "chat_completions"
-    assert variants["B"]["wire_api"] == "chat_completions"
+    assert variants["A"]["wire_api"] == "responses"
+    assert variants["B"]["wire_api"] == "responses"
     assert variants["C"]["wire_api"] == "responses"
-    assert "response storage" in variants["D"]["unavailable"]
+    assert "previous_response_id" in variants["D"]["unavailable"]
+
+
+def test_history_helper_preserves_append_only_prefix() -> None:
+    history: list[dict[str, object]] = []
+    _append_history(
+        history,
+        frame="frame-1",
+        user_text="user-1",
+        assistant_text="ok",
+    )
+    before = list(history)
+    _append_history(
+        history,
+        frame="frame-2",
+        user_text="user-2",
+        assistant_text="ok",
+    )
+
+    assert history[:len(before)] == before
+    assert [item["content"] for item in history] == [
+        "frame-1",
+        "user-1",
+        "ok",
+        "frame-2",
+        "user-2",
+        "ok",
+    ]
+
+
+def test_request_budget_rejects_oversized_plan() -> None:
+    with pytest.raises(ValueError, match="超过授权上限"):
+        _validate_request_budget(16, 15)
+
+
+def test_responses_missing_usage_returns_unavailable_snapshot() -> None:
+    usage = _responses_usage(SimpleNamespace(usage=None))
+
+    assert usage.input_tokens is None
+    assert usage.cache_read_tokens is None
+    assert usage.cache_write_tokens is None
+    assert usage.output_tokens is None
+
+
+def test_loader_honors_codex_home_and_env_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = tmp_path / "codex"
+    home.mkdir()
+    (home / "config.toml").write_text(
+        """
+model_provider = "custom"
+model = "model-a"
+
+[model_providers.custom]
+name = "custom"
+base_url = "https://example.invalid/v1"
+wire_api = "responses"
+env_key = "EVAL_KEY"
+""".strip(),
+        encoding="utf-8",
+    )
+    (home / "auth.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    monkeypatch.setenv("EVAL_KEY", "secret")
+
+    config = load_codex_runtime_config()
+
+    assert config.model == "model-a"
+    assert config.api_key == "secret"

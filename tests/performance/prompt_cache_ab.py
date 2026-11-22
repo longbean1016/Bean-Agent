@@ -10,6 +10,7 @@ import argparse
 import asyncio
 import json
 import math
+import os
 import statistics
 import tomllib
 import uuid
@@ -53,6 +54,14 @@ class CacheCallRow:
     request_hit: bool | None
     latency_ms: int
     error: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class UsageSnapshot:
+    input_tokens: int | None
+    cache_read_tokens: int | None
+    cache_write_tokens: int | None
+    output_tokens: int | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,7 +140,14 @@ def summarize_variant(rows: list[CacheCallRow], variant: str) -> VariantSummary:
 def load_codex_runtime_config(
     codex_home: Path | None = None,
 ) -> CodexRuntimeConfig:
-    home = codex_home or Path.home() / ".codex"
+    home = (
+        codex_home
+        or (
+            Path(os.environ["CODEX_HOME"])
+            if os.environ.get("CODEX_HOME")
+            else Path.home() / ".codex"
+        )
+    )
     config = tomllib.loads(
         (home / "config.toml").read_text(encoding="utf-8")
     )
@@ -147,7 +163,14 @@ def load_codex_runtime_config(
     )
     if not provider_key or not isinstance(provider, dict):
         raise ValueError("当前 Codex 配置缺少 model_provider")
-    api_key = str(auth.get("OPENAI_API_KEY") or "").strip()
+    env_key = str(provider.get("env_key") or "").strip()
+    api_key = (
+        str(os.environ.get(env_key) or "").strip()
+        if env_key
+        else ""
+    )
+    if not api_key:
+        api_key = str(auth.get("OPENAI_API_KEY") or "").strip()
     base_url = str(provider.get("base_url") or "").strip()
     model = str(config.get("model") or "").strip()
     if not api_key or not base_url or not model:
@@ -173,12 +196,12 @@ def _variant_definitions(config: CodexRuntimeConfig) -> dict[str, dict[str, Any]
     return {
         "A": {
             "description": "legacy full dynamic frame",
-            "wire_api": "chat_completions",
+            "wire_api": "responses",
             "delta": False,
         },
         "B": {
             "description": "snapshot/delta runtime",
-            "wire_api": "chat_completions",
+            "wire_api": "responses",
             "delta": True,
         },
         "C": {
@@ -191,9 +214,7 @@ def _variant_definitions(config: CodexRuntimeConfig) -> dict[str, dict[str, Any]
             "wire_api": "responses",
             "delta": True,
             "unavailable": (
-                "current Codex config disables response storage"
-                if config.disable_response_storage
-                else None
+                "previous_response_id capability is not declared"
             ),
         },
     }
@@ -201,6 +222,30 @@ def _variant_definitions(config: CodexRuntimeConfig) -> dict[str, dict[str, Any]
 
 def _cache_key(variant: str, scenario: str, session_id: str) -> str:
     return f"bean-eval-{variant}-{scenario}-{session_id}"
+
+
+def _validate_request_budget(planned: int, maximum: int) -> None:
+    if planned > maximum:
+        raise ValueError(
+            f"计划请求数 {planned} 超过授权上限 {maximum}"
+        )
+
+
+def _append_history(
+    history: list[dict[str, Any]],
+    *,
+    frame: str | None,
+    user_text: str,
+    assistant_text: str,
+) -> None:
+    """只追加本轮 frame/用户/固定 assistant，保持请求前缀连续。"""
+
+    if frame:
+        history.append({"role": "user", "content": frame})
+    history.extend([
+        {"role": "user", "content": user_text},
+        {"role": "assistant", "content": assistant_text},
+    ])
 
 
 def _context_frame(
@@ -221,24 +266,6 @@ def _context_frame(
         f"dynamic-memory-turn={turn}\n"
         "</system-reminder>"
     )
-
-
-async def _send_chat(
-    client: AsyncOpenAI,
-    *,
-    config: CodexRuntimeConfig,
-    messages: list[dict[str, Any]],
-    cache_key: str,
-) -> Any:
-    kwargs: dict[str, Any] = {
-        "model": config.model,
-        "messages": messages,
-        "max_tokens": 64,
-        "prompt_cache_key": cache_key,
-    }
-    if config.reasoning_effort:
-        kwargs["reasoning_effort"] = config.reasoning_effort
-    return await client.chat.completions.create(**kwargs)
 
 
 async def _send_responses(
@@ -262,30 +289,10 @@ async def _send_responses(
     return await client.responses.create(**kwargs)
 
 
-def _chat_usage(response: Any) -> tuple[int | None, int | None, int | None]:
+def _responses_usage(response: Any) -> UsageSnapshot:
     usage = getattr(response, "usage", None)
     if usage is None:
-        return None, None, None
-    details = getattr(usage, "prompt_tokens_details", None)
-    read = getattr(details, "cached_tokens", None) if details is not None else None
-    return (
-        getattr(usage, "prompt_tokens", None),
-        read,
-        getattr(usage, "completion_tokens", None),
-    )
-
-
-def _responses_usage(
-    response: Any,
-) -> tuple[
-    int | None,
-    int | None,
-    int | None,
-    int | None,
-]:
-    usage = getattr(response, "usage", None)
-    if usage is None:
-        return None, None, None
+        return UsageSnapshot(None, None, None, None)
     details = getattr(usage, "input_tokens_details", None)
     read = getattr(details, "cached_tokens", None) if details is not None else None
     write = (
@@ -293,20 +300,12 @@ def _responses_usage(
         if details is not None
         else None
     )
-    return (
-        getattr(usage, "input_tokens", None),
-        read,
-        write,
-        getattr(usage, "output_tokens", None),
+    return UsageSnapshot(
+        input_tokens=getattr(usage, "input_tokens", None),
+        cache_read_tokens=read,
+        cache_write_tokens=write,
+        output_tokens=getattr(usage, "output_tokens", None),
     )
-
-
-def _text_from_chat(response: Any) -> str:
-    choices = getattr(response, "choices", None) or []
-    if not choices:
-        return ""
-    message = getattr(choices[0], "message", None)
-    return str(getattr(message, "content", "") or "")
 
 
 def _text_from_responses(response: Any) -> str:
@@ -337,10 +336,7 @@ async def run_pilot(
         if not value.get("unavailable")
     }
     planned = len(enabled) * turns
-    if planned > max_requests:
-        raise ValueError(
-            f"计划请求数 {planned} 超过授权上限 {max_requests}"
-        )
+    _validate_request_budget(planned, max_requests)
 
     rows: list[CacheCallRow] = []
     for variant, definition in enabled.items():
@@ -350,6 +346,7 @@ async def run_pilot(
             api_key=config.api_key,
             base_url=config.base_url,
             default_headers={"x-opencode-session": session_id},
+            max_retries=0,
         )
         history: list[dict[str, Any]] = []
         previous_turn: int | None = None
@@ -361,62 +358,35 @@ async def run_pilot(
                     previous_turn=previous_turn,
                 )
                 user_text = f"连续对话第 {turn} 轮。请用一个短句确认。"
-                if definition["wire_api"] == "responses":
-                    input_items = list(history)
-                    if frame:
-                        input_items.append(
-                            {"role": "user", "content": frame}
-                        )
-                    input_items.append(
-                        {"role": "user", "content": user_text}
-                    )
-                else:
-                    messages = [
-                        {
-                            "role": "system",
-                            "content": (
-                                "You are a deterministic evaluation target. "
-                                "Answer briefly."
-                            ),
-                        },
-                        *history,
-                    ]
-                    if frame:
-                        messages.append({"role": "user", "content": frame})
-                    messages.append({"role": "user", "content": user_text})
+                input_items = list(history)
+                if frame:
+                    input_items.append({"role": "user", "content": frame})
+                input_items.append({"role": "user", "content": user_text})
 
                 started = perf_counter()
                 error: str | None = None
                 try:
-                    if definition["wire_api"] == "responses":
-                        response = await _send_responses(
-                            client,
-                            config=config,
-                            instructions=(
-                                "You are a deterministic evaluation target. "
-                                "Answer briefly."
-                            ),
-                            input_items=input_items,
-                            cache_key=cache_key,
-                        )
-                        input_tokens, read, write, output = _responses_usage(
-                            response
-                        )
-                        answer = _text_from_responses(response)
-                    else:
-                        response = await _send_chat(
-                            client,
-                            config=config,
-                            messages=messages,
-                            cache_key=cache_key,
-                        )
-                        input_tokens, read, output = _chat_usage(response)
-                        write = 0
-                        answer = _text_from_chat(response)
+                    response = await _send_responses(
+                        client,
+                        config=config,
+                        instructions=(
+                            "You are a deterministic evaluation target. "
+                            "Answer briefly."
+                        ),
+                        input_items=input_items,
+                        cache_key=cache_key,
+                    )
+                    usage = _responses_usage(response)
+                    input_tokens = usage.input_tokens
+                    read = usage.cache_read_tokens
+                    write = usage.cache_write_tokens
+                    output = usage.output_tokens
                 except Exception as exc:
                     input_tokens = read = write = output = None
-                    answer = ""
-                    error = f"{type(exc).__name__}: {exc}"[:500]
+                    error = (
+                        f"{type(exc).__name__}: {exc}"[:500]
+                        .replace(config.api_key, "<redacted>")
+                    )
                 latency_ms = max(0, round((perf_counter() - started) * 1000))
                 token_hit_rate = (
                     read / input_tokens
@@ -455,10 +425,14 @@ async def run_pilot(
                 ))
                 if error is not None:
                     break
-                history.extend([
-                    {"role": "user", "content": user_text},
-                    {"role": "assistant", "content": answer},
-                ])
+                # 后续轮次使用固定脚本 assistant，并保留本轮 frame，保证请求
+                # 严格 append-only 且 A/B/C 的输入序列一致。
+                _append_history(
+                    history,
+                    frame=frame,
+                    user_text=user_text,
+                    assistant_text="ok",
+                )
                 previous_turn = turn
         finally:
             await client.close()
@@ -467,6 +441,12 @@ async def run_pilot(
         summarize_variant(rows, variant)
         for variant in enabled
     ]
+    capability_blocked = bool(
+        summaries
+        and all(summary.successful_requests == summary.requests
+                for summary in summaries)
+        and all(summary.request_hit_rate == 0.0 for summary in summaries)
+    )
     report = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "config": {
@@ -484,10 +464,11 @@ async def run_pilot(
         "executed_requests": len(rows),
         "rows": [asdict(row) for row in rows],
         "summaries": [asdict(summary) for summary in summaries],
+        "capability_blocked": capability_blocked,
         "notes": [
             "pilot only; not a substitute for the formal 30x10x3 evaluation",
             "C uses the same prompt projection as B on Responses",
-            "D is unavailable when response storage is disabled",
+            "D is unavailable because previous_response_id capability is not declared",
         ],
     }
     output_path.parent.mkdir(parents=True, exist_ok=True)
