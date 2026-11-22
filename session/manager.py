@@ -359,6 +359,42 @@ class SessionManager:
         snapshot = session.metadata.get("skill_snapshot")
         return deepcopy(snapshot) if isinstance(snapshot, dict) else None
 
+    async def load_reference_context(
+        self,
+        session_key: str,
+    ) -> dict[str, Any] | None:
+        """读取 Reference Context，调用方负责校验 generation 和 history 锚点。"""
+
+        self._ensure_open()
+        key = self._validate_session_key(session_key)
+        async with self._lock_for(key):
+            return await asyncio.to_thread(
+                self._store.get_reference_context,
+                key,
+            )
+
+    async def save_reference_context(
+        self,
+        session_key: str,
+        snapshot: dict[str, Any],
+    ) -> dict[str, Any]:
+        """保存 Reference Context 保留键，不覆盖标题或其他会话 metadata。"""
+
+        self._ensure_open()
+        key = self._validate_session_key(session_key)
+        await self.get_or_create(key)
+        async with self._lock_for(key):
+            self._ensure_not_deleted(key)
+            await asyncio.to_thread(
+                self._store.save_reference_context,
+                key,
+                snapshot,
+            )
+            session = self._cache.get(key)
+            if session is not None:
+                session.metadata["reference_context"] = deepcopy(snapshot)
+            return deepcopy(snapshot)
+
     async def save_skill_snapshot(
         self,
         session_key: str,

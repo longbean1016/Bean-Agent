@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from dataclasses import dataclass
 from enum import Enum
+from typing import Any
 
 from agent.prompt_block import (
     PromptChangeScope,
@@ -86,6 +88,12 @@ class ContextSnapshotTracker:
 
     def snapshot(self, session_key: str) -> ContextSnapshot | None:
         return self._snapshots.get(session_key)
+
+    def restore(self, snapshot: ContextSnapshot) -> None:
+        self._snapshots[snapshot.session_key] = snapshot
+
+    def clear(self, session_key: str) -> None:
+        self._snapshots.pop(session_key, None)
 
     def resolve(
         self,
@@ -223,6 +231,132 @@ def _fingerprint(name: str, content: str) -> str:
     ).hexdigest()
 
 
+@dataclass(frozen=True, slots=True)
+class ReferenceContext:
+    session_key: str
+    generation: int
+    snapshot: ContextSnapshot
+    history_prefix_count: int
+    history_prefix_hash: str
+    shell_environment_baseline: str
+    tool_schema: dict[str, Any]
+
+
+def encode_reference_context(
+    *,
+    snapshot: ContextSnapshot,
+    history_messages: list[dict[str, Any]],
+    shell_environment_baseline: str,
+    tool_schema: dict[str, Any],
+) -> dict[str, Any]:
+    """生成可持久化 Reference Context；只保存结构状态和敏感度较低的指纹。"""
+
+    return {
+        "version": 1,
+        "session_key": snapshot.session_key,
+        "generation": snapshot.generation,
+        "history_prefix_count": len(history_messages),
+        "history_prefix_hash": history_prefix_hash(history_messages),
+        "shell_environment_baseline": str(shell_environment_baseline or ""),
+        "tool_schema": dict(tool_schema),
+        "sections": [
+            {
+                "name": section.name,
+                "content": section.content,
+                "fingerprint": section.fingerprint,
+                "order": section.order,
+            }
+            for section in snapshot.sections
+        ],
+    }
+
+
+def decode_reference_context(
+    payload: object,
+    *,
+    session_key: str,
+) -> tuple[ReferenceContext | None, str]:
+    """严格校验持久化基线；任何字段漂移都要求调用方回退完整快照。"""
+
+    if not isinstance(payload, dict):
+        return None, "reference_missing"
+    if int(payload.get("version") or 0) != 1:
+        return None, "reference_version_mismatch"
+    if str(payload.get("session_key") or "") != session_key:
+        return None, "reference_session_mismatch"
+    try:
+        generation = int(payload.get("generation"))
+        history_count = max(0, int(payload.get("history_prefix_count") or 0))
+    except (TypeError, ValueError):
+        return None, "reference_corrupt"
+    raw_sections = payload.get("sections")
+    if not isinstance(raw_sections, list):
+        return None, "reference_corrupt"
+    sections: list[ContextSectionState] = []
+    for raw in raw_sections:
+        if not isinstance(raw, dict):
+            return None, "reference_corrupt"
+        name = str(raw.get("name") or "")
+        content = raw.get("content")
+        fingerprint = str(raw.get("fingerprint") or "")
+        try:
+            order = max(0, int(raw.get("order") or 0))
+        except (TypeError, ValueError):
+            return None, "reference_corrupt"
+        if (
+            not name
+            or not isinstance(content, str)
+            or fingerprint != _fingerprint(name, content)
+        ):
+            return None, "reference_corrupt"
+        sections.append(ContextSectionState(
+            name,
+            content,
+            fingerprint,
+            order,
+        ))
+    tool_schema = payload.get("tool_schema")
+    snapshot = ContextSnapshot(
+        session_key=session_key,
+        generation=generation,
+        sections=tuple(sorted(sections, key=lambda item: (item.order, item.name))),
+    )
+    return ReferenceContext(
+        session_key=session_key,
+        generation=generation,
+        snapshot=snapshot,
+        history_prefix_count=history_count,
+        history_prefix_hash=str(payload.get("history_prefix_hash") or ""),
+        shell_environment_baseline=str(
+            payload.get("shell_environment_baseline") or ""
+        ),
+        tool_schema=dict(tool_schema) if isinstance(tool_schema, dict) else {},
+    ), "ok"
+
+
+def history_prefix_hash(messages: list[dict[str, Any]]) -> str:
+    payload = json.dumps(
+        messages,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def reference_history_matches(
+    reference: ReferenceContext,
+    history_messages: list[dict[str, Any]],
+) -> tuple[bool, str]:
+    count = reference.history_prefix_count
+    if len(history_messages) < count:
+        return False, "history_shortened"
+    if history_prefix_hash(history_messages[:count]) != reference.history_prefix_hash:
+        return False, "history_mismatch"
+    return True, "ok"
+
+
 __all__ = [
     "ContextDelta",
     "ContextDeltaOperation",
@@ -230,4 +364,9 @@ __all__ = [
     "ContextSectionState",
     "ContextSnapshot",
     "ContextSnapshotTracker",
+    "ReferenceContext",
+    "decode_reference_context",
+    "encode_reference_context",
+    "history_prefix_hash",
+    "reference_history_matches",
 ]
