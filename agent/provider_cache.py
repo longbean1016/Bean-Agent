@@ -9,6 +9,13 @@ from typing import Any
 from model_settings.models import ModelProfile
 
 
+_SAFE_CACHE_REQUEST_FIELDS = frozenset({
+    "prompt_cache_key",
+    "prompt_cache_retention",
+    "cache_control",
+})
+
+
 @dataclass(frozen=True, slots=True)
 class ProviderCachePolicy:
     """一次会话冻结的 Provider 缓存请求字段。"""
@@ -18,12 +25,22 @@ class ProviderCachePolicy:
     retention: str | None = None
     request_fields: dict[str, Any] = field(default_factory=dict)
 
+    @property
+    def safe_request_fields(self) -> dict[str, Any]:
+        """只允许明确的缓存字段进入请求，防止覆盖 model/input/messages。"""
+
+        return {
+            key: value
+            for key, value in self.request_fields.items()
+            if key in _SAFE_CACHE_REQUEST_FIELDS
+        }
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "protocol": self.protocol,
             "cache_key": self.cache_key,
             "retention": self.retention,
-            "request_fields": dict(self.request_fields),
+            "request_fields": self.safe_request_fields,
         }
 
     @classmethod
@@ -43,7 +60,15 @@ class ProviderCachePolicy:
                 if value.get("retention") is not None
                 else None
             ),
-            request_fields=dict(fields) if isinstance(fields, dict) else {},
+            request_fields=(
+                {
+                    key: value
+                    for key, value in fields.items()
+                    if key in _SAFE_CACHE_REQUEST_FIELDS
+                }
+                if isinstance(fields, dict)
+                else {}
+            ),
         )
 
 
@@ -72,10 +97,13 @@ def resolve_provider_cache_policy(
     retention: str | None = None
 
     key_policy = str(raw.get("key_policy") or "omit").strip().lower()
+    # 能力位必须是显式布尔真值；字符串或缺失值都按不支持处理并安全省略。
     if capabilities.get("supports_cache_key") is True:
         if key_policy == "session":
             key_session = str(session_key or "").strip()
             if key_session:
+                # Cache Key 只表达 Provider 路由亲和性，必须与业务 Session ID
+                # 分离，使用稳定摘要避免把内部会话标识直接发送给 Provider。
                 digest = hashlib.sha256(
                     key_session.encode("utf-8")
                 ).hexdigest()[:48]
@@ -88,6 +116,8 @@ def resolve_provider_cache_policy(
             key_field = str(
                 capabilities.get("cache_key_field") or "prompt_cache_key"
             )
+            if key_field not in _SAFE_CACHE_REQUEST_FIELDS:
+                key_field = "prompt_cache_key"
             request_fields[key_field] = cache_key
 
     retention_value = str(raw.get("retention") or "").strip()
@@ -102,6 +132,8 @@ def resolve_provider_cache_policy(
         retention_field = str(
             capabilities.get("retention_field") or "prompt_cache_retention"
         )
+        if retention_field not in _SAFE_CACHE_REQUEST_FIELDS:
+            retention_field = "prompt_cache_retention"
         request_fields[retention_field] = retention
 
     explicit_fields = capabilities.get("explicit_fields")
@@ -110,7 +142,11 @@ def resolve_provider_cache_policy(
         and capabilities.get("supports_explicit_cache") is True
         and isinstance(explicit_fields, dict)
     ):
-        request_fields.update(dict(explicit_fields))
+        request_fields.update({
+            key: value
+            for key, value in explicit_fields.items()
+            if key in _SAFE_CACHE_REQUEST_FIELDS
+        })
 
     return ProviderCachePolicy(
         protocol=protocol,

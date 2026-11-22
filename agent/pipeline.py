@@ -2038,7 +2038,7 @@ def _request_header_identity(
         # Wire API 是缓存域的一部分；同一模型切换协议必须开启新的诊断 epoch。
         "wire_api": str(getattr(provider, "wire_api", "") or ""),
         "prompt_cache_policy": (
-            dict(prompt_cache_policy.request_fields)
+            prompt_cache_policy.safe_request_fields
             if prompt_cache_policy is not None
             else {}
         ),

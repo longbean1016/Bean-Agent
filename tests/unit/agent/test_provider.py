@@ -195,6 +195,58 @@ async def test_chat_wire_serializes_resolved_cache_policy_fields() -> None:
     assert request["prompt_cache_retention"] == "24h"
 
 
+@pytest.mark.asyncio
+async def test_chat_wire_strips_unapproved_cache_fields_from_extra_body() -> None:
+    response = _ns(
+        choices=[_ns(message=_ns(content="完成", tool_calls=[]))],
+        usage=None,
+    )
+    client = _Client(response)
+    provider = _provider(
+        client,
+        extra_body={
+            "prompt_cache_key": "leaked",
+            "prompt_cache_retention": "24h",
+            "cache_control": {"type": "ephemeral"},
+            "temperature": 0.2,
+        },
+    )
+
+    await provider.complete([{"role": "user", "content": "问题"}])
+
+    request = client.completions.calls[0]
+    assert request["extra_body"] == {"temperature": 0.2}
+    assert "prompt_cache_key" not in request
+
+
+@pytest.mark.asyncio
+async def test_cache_policy_cannot_override_core_wire_fields() -> None:
+    response = _ns(
+        choices=[_ns(message=_ns(content="完成", tool_calls=[]))],
+        usage=None,
+    )
+    client = _Client(response)
+    provider = _provider(client)
+    policy = ProviderCachePolicy(
+        protocol="chat_completions",
+        request_fields={
+            "model": "hijacked",
+            "messages": [],
+            "prompt_cache_key": "safe-key",
+        },
+    )
+
+    await provider.complete(
+        [{"role": "user", "content": "问题"}],
+        prompt_cache_policy=policy,
+    )
+
+    request = client.completions.calls[0]
+    assert request["model"] == provider.model
+    assert request["messages"][0]["content"] == "问题"
+    assert request["prompt_cache_key"] == "safe-key"
+
+
 def test_create_vision_provider_builds_independent_configured_client(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
