@@ -1993,6 +1993,14 @@ async def test_pipeline_keeps_session_skill_snapshot_until_explicit_refresh(tmp_
         stored[session_key] = snapshot
         return snapshot
 
+    history: list[dict[str, object]] = []
+
+    async def load_history(
+        session_key: str,
+        limit: int | None,
+    ) -> list[dict[str, object]]:
+        return deepcopy(history)
+
     provider = FinalProvider()
     pipeline = Pipeline(
         provider,
@@ -2003,18 +2011,28 @@ async def test_pipeline_keeps_session_skill_snapshot_until_explicit_refresh(tmp_
             MessageEnvelopeBuilder(),
         ),
         workspace=str(tmp_path),
+        history_loader=load_history,
         skills=SkillsLoader(tmp_path, builtin_skills_dir=None),
         skill_snapshot_loader=load_snapshot,
         skill_snapshot_writer=save_snapshot,
     )
 
     await pipeline.process(InboundMessage("web", "u", "c", "$review 第一次"), turn_id="snapshot-1")
+    history.extend([
+        *provider.messages[0][1:],
+        {"role": "assistant", "content": "完成"},
+    ])
     skill_file.write_text("---\nname: review\ndescription: 新描述\n---\n新正文\n", encoding="utf-8")
     await pipeline.process(InboundMessage("web", "u", "c", "$review 第二次"), turn_id="snapshot-2")
 
     assert "旧正文" in str(provider.messages[0][-2]["content"])
-    assert "旧正文" in str(provider.messages[1][-2]["content"])
-    assert "新正文" not in str(provider.messages[1][-2]["content"])
+    assert provider.messages[1][:len(provider.messages[0])] == provider.messages[0]
+    assert "旧正文" in str(provider.messages[1][1]["content"])
+    assert "新正文" not in str(provider.messages[1][1]["content"])
+    history.extend([
+        *provider.messages[1][1:],
+        {"role": "assistant", "content": "完成"},
+    ])
     await pipeline.refresh_skill_snapshot("web:c")
     await pipeline.process(InboundMessage("web", "u", "c", "$review 第三次"), turn_id="snapshot-3")
     assert "新正文" in str(provider.messages[2][-2]["content"])

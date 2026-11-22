@@ -218,11 +218,11 @@ async def test_next_turn_reuses_saved_frame_and_model_user_prefix(
         "user",
         "assistant",
         "user",
-        "user",
     ]
     assert second_request[1] == first_request[-2]
     assert second_request[2] == first_request[-1]
     assert second_request[3] == {"role": "assistant", "content": "回答"}
+    assert "第一轮" not in str(second_request[4]["content"])
     rows = sessions.store.fetch_session_messages("web:c")
     assert [row["role"] for row in rows] == ["user", "assistant", "user", "assistant"]
     assert rows[0]["llm_context_frame"].startswith("<system-reminder")

@@ -246,8 +246,7 @@ class SessionContextPromptBlock(_Block):
     placement, change_scope = PromptPlacement.STABLE_TAIL, PromptChangeScope.SESSION
     def render(self, ctx: TurnContext, cached_signature: str | None = None) -> str:
         # 当前时间放在消息信封中，避免每轮改变 system 前缀并破坏供应商 Prompt Cache。
-        session = f"## 会话环境\n- 通道: {ctx.channel}\n- 会话 ID: {ctx.chat_id}"
-        return f"{session}\n\n{ctx.shell_environment}" if ctx.shell_environment else session
+        return f"## 会话环境\n- 通道: {ctx.channel}\n- 会话 ID: {ctx.chat_id}"
 
 
 class CheckpointSummaryPromptBlock(_Block):
@@ -314,6 +313,21 @@ class RetrievedMemoryPromptBlock(_Block):
         return f"## 检索到的相关记忆\n{content}" if content else None
 
 
+class EnvironmentStatePromptBlock(_Block):
+    """环境描述只在变化时作为动态差分追加，不重写稳定前缀。"""
+
+    priority, label = 60, "environment_state"
+    placement, change_scope = PromptPlacement.TURN_DYNAMIC, PromptChangeScope.TURN
+
+    def render(
+        self,
+        ctx: TurnContext,
+        cached_signature: str | None = None,
+    ) -> str | None:
+        content = ctx.shell_environment.strip()
+        return content or None
+
+
 class SystemPromptBuilder:
     def __init__(self, blocks: list[PromptBlock], cache: SectionCache | None = None) -> None:
         for block in blocks:
@@ -369,13 +383,14 @@ class SystemPromptBuilder:
 
 
 def default_prompt_blocks() -> list[PromptBlock]:
-    return [BeanPromptBlock(), BehaviorRulesPromptBlock(), ProcessCommunicationPromptBlock(), SkillsCatalogPromptBlock(), SelfModelPromptBlock(), LongTermMemoryPromptBlock(), CheckpointSummaryPromptBlock(), SessionContextPromptBlock(), DeferredToolsHintBlock(), ActiveToolsPromptBlock(), ActiveSkillsPromptBlock(), RetrievedMemoryPromptBlock()]
+    return [BeanPromptBlock(), BehaviorRulesPromptBlock(), ProcessCommunicationPromptBlock(), SkillsCatalogPromptBlock(), SelfModelPromptBlock(), LongTermMemoryPromptBlock(), CheckpointSummaryPromptBlock(), SessionContextPromptBlock(), DeferredToolsHintBlock(), ActiveToolsPromptBlock(), ActiveSkillsPromptBlock(), RetrievedMemoryPromptBlock(), EnvironmentStatePromptBlock()]
 
 
 __all__ = [
     "BeanPromptBlock",
     "CheckpointSummaryPromptBlock",
     "DeferredToolsHintBlock",
+    "EnvironmentStatePromptBlock",
     "ProcessCommunicationPromptBlock",
     "PromptChangeScope",
     "PromptPlacement",

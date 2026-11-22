@@ -13,6 +13,7 @@ from typing import Any, Protocol
 from zoneinfo import ZoneInfo
 
 from agent.attachment_content import build_current_user_content
+from agent.context_snapshot import ContextSnapshotTracker
 from agent.context_budget import (
     estimate_payload_breakdown,
     estimate_payload_tokens,
@@ -33,7 +34,10 @@ from agent.event_bus import (
     ToolCallStarted,
 )
 from agent.message_bus import InboundMessage, PipelineResult
-from agent.prompt_assembler import PromptAssembler
+from agent.prompt_assembler import (
+    PromptAssembler,
+    build_context_frame_content,
+)
 from agent.prompt_block import TurnContext
 from agent.prompt_cache_diagnostics import (
     PromptCacheDiagnostics,
@@ -282,6 +286,7 @@ class Pipeline:
         # 持久化，进程重启或 WebSocket 重连都不会依赖这份内存缓存。
         self._context_measurements: dict[str, dict[str, Any]] = {}
         self._tool_schema_epochs: dict[str, dict[str, Any]] = {}
+        self._context_snapshots = ContextSnapshotTracker()
 
     async def refresh_skill_snapshot(self, session_key: str) -> dict[str, Any] | None:
         """按会话绑定项目立即生成新快照，供设置页主动刷新使用。"""
@@ -590,6 +595,16 @@ class Pipeline:
                 else ""
             ),
         )
+        prepared_prompt = self._assembler.prepare(turn_ctx=context)
+        context_generation = int(
+            getattr(memory_snapshot, "generation", 0) or 0
+        )
+        initial_context_delta = self._context_snapshots.resolve(
+            session_key=message.session_key,
+            generation=context_generation,
+            sections=prepared_prompt.dynamic_sections,
+        )
+        initial_dynamic_sections = initial_context_delta.prompt_sections()
         current_content = await build_current_user_content(
             message.content,
             message.media,
@@ -716,6 +731,7 @@ class Pipeline:
                     surface_tail_seq = max(0, int(persisted["surface_seq"]))
             event_type = {
                 "context_frame": "user/message",
+                "context_delta": "user/message",
                 "user_message": "user/message",
                 "assistant_tool_call": "assistant/message",
                 "assistant_empty": "assistant/message",
@@ -774,6 +790,34 @@ class Pipeline:
                 "llm_epoch_id": llm_epoch_id,
                 "llm_surface_persisted": surface_persisted,
             })
+
+        async def append_context_delta(iteration: int) -> bool:
+            """把 Turn 内动态状态变化只追加到当前请求尾部。"""
+
+            current_prompt = self._assembler.prepare(turn_ctx=context)
+            delta = self._context_snapshots.resolve(
+                session_key=message.session_key,
+                generation=context_generation,
+                sections=current_prompt.dynamic_sections,
+            )
+            if not delta.has_changes:
+                return False
+            message_item = {
+                "role": "user",
+                "content": build_context_frame_content(
+                    delta.prompt_sections()
+                ),
+            }
+            react_messages.append(message_item)
+            llm_surface_messages.append(deepcopy(message_item))
+            await append_surface_message(
+                message_item,
+                iteration=iteration,
+                source_kind="context_delta",
+                operation_suffix=f"context-delta-{iteration}",
+            )
+            sync_surface_snapshot()
+            return True
 
         async def compact_with_status(*, estimated_tokens: int, force: bool) -> bool:
             """等待当前 Turn 所需的 summary，同时把压缩阶段明确广播给前端。"""
@@ -861,6 +905,7 @@ class Pipeline:
             nonlocal last_base_messages, history, forced_compaction_attempted, measurement
             nonlocal llm_user_content, llm_context_frame
             nonlocal surface_turn_initialized, surface_epoch_id
+            nonlocal prepared_prompt, initial_dynamic_sections, context_generation
             while True:
                 history_for_attempt = history
                 disabled_sections: set[str] = set()
@@ -870,12 +915,12 @@ class Pipeline:
                         "history_messages": len(history_for_attempt),
                     }
                 )
-                assembled = self._assembler.assemble(
-                    turn_ctx=context,
+                assembled = self._assembler.assemble_prepared(
+                    prepared_prompt,
                     history=history_for_attempt,
                     current_message=current_content,
+                    dynamic_sections=initial_dynamic_sections,
                     message_timestamp=message_timestamp,
-                    disabled_sections=disabled_sections,
                 )
                 if assembled.messages:
                     last_message = assembled.messages[-1]
@@ -1080,6 +1125,24 @@ class Pipeline:
                             context.checkpoint_summary = str(
                                 read_checkpoint(message.session_key) or ""
                             )
+                        prepared_prompt = self._assembler.prepare(
+                            turn_ctx=context
+                        )
+                        context_generation = int(
+                            getattr(
+                                context.memory_snapshot,
+                                "generation",
+                                0,
+                            )
+                            or 0
+                        )
+                        initial_dynamic_sections = (
+                            self._context_snapshots.resolve(
+                                session_key=message.session_key,
+                                generation=context_generation,
+                                sections=prepared_prompt.dynamic_sections,
+                            ).prompt_sections()
+                        )
                         # checkpoint 改变了历史边界和动态摘要，必须重新组装完整 payload，
                         # 不能只替换已生成的 history 列表，否则 system 顺序和 cache key 会漂移。
                         continue
@@ -1928,6 +1991,7 @@ class Pipeline:
                 if snapshot is not None:
                     snapshot["tool_chain_partial"] = project_tool_chain([*tool_chain, group])
             tool_chain.append(group)
+            await append_context_delta(iteration)
             await append_session_event(
                 "step/end",
                 iteration=iteration,
