@@ -61,6 +61,7 @@ from agent.turn_presentation import TurnPresentation
 from sandbox.guard import SandboxGuard
 from session.store import NewSessionEvent, NewSurfaceEvent
 from tools.base import ToolResult, normalize_tool_result
+from tools.tool_dispatch import TOOL_DISPATCH_NAME
 from tools.registry import ToolRegistry
 from tools.runtime import append_tool_result
 
@@ -408,20 +409,52 @@ class Pipeline:
             if isinstance(raw_allowed_tools, (list, tuple, set))
             else None
         )
-        initial_tool_names = (
-            [
+        resolved_tool_schema_policy = tool_schema_policy or ToolSchemaPolicy()
+        dispatch_allowed_tool_catalog = allowed_tool_catalog
+        if (
+            resolved_tool_schema_policy.mode is ToolSchemaMode.GENERIC_DISPATCHER
+            and allowed_tools is not None
+        ):
+            catalog = (
+                allowed_tool_catalog
+                if allowed_tool_catalog is not None
+                else self._tools.get_registered_names()
+            )
+            dispatch_allowed_tool_catalog = set(allowed_tools) & catalog
+        if resolved_tool_schema_policy.mode is ToolSchemaMode.GENERIC_DISPATCHER:
+            if not self._tools.has_tool(TOOL_DISPATCH_NAME):
+                raise ValueError(
+                    "generic_dispatcher 模式需要注册 tool_dispatch"
+                )
+            stable_names = {"tool_search", TOOL_DISPATCH_NAME}
+            initial_tool_names = [
                 name
-                for name in allowed_tools
-                if self._tools.has_tool(name)
-                and (allowed_tool_catalog is None or name in allowed_tool_catalog)
+                for name in self._tools.get_registered_order(
+                    allowed_tool_catalog
+                )
+                if name in stable_names
             ]
-            if allowed_tools is not None
-            else [
-                name
-                for name in self._tools.get_always_on_order()
-                if allowed_tool_catalog is None or name in allowed_tool_catalog
-            ]
-        )
+        else:
+            initial_tool_names = (
+                [
+                    name
+                    for name in allowed_tools
+                    if self._tools.has_tool(name)
+                    and (
+                        allowed_tool_catalog is None
+                        or name in allowed_tool_catalog
+                    )
+                ]
+                if allowed_tools is not None
+                else [
+                    name
+                    for name in self._tools.get_always_on_order()
+                    if (
+                        allowed_tool_catalog is None
+                        or name in allowed_tool_catalog
+                    )
+                ]
+            )
         tool_view = ToolRuntimeView.create(
             channel=message.channel,
             chat_id=message.chat_id,
@@ -431,7 +464,6 @@ class Pipeline:
             ),
             visible_names=initial_tool_names,
         )
-        resolved_tool_schema_policy = tool_schema_policy or ToolSchemaPolicy()
         schema_catalog_order = (
             self._tools.get_registered_order(allowed_tool_catalog)
             if resolved_tool_schema_policy.mode is ToolSchemaMode.ALLOWED_TOOLS
@@ -1542,16 +1574,35 @@ class Pipeline:
                 if turn_skills is not None:
                     # 仅在进程内把当前会话快照传给按需加载工具，不进入模型可伪造的参数面。
                     execution_context["_skills_view"] = turn_skills
+                execution_context["_tool_dispatch_context"] = {
+                    "allowed_tool_names": (
+                        sorted(dispatch_allowed_tool_catalog)
+                        if dispatch_allowed_tool_catalog is not None
+                        else None
+                    ),
+                    "visible_tool_names": sorted(tool_view.visible_names),
+                    "sandbox_mode": (
+                        self._sandbox_guard.policy(message.session_key).mode
+                        if self._sandbox_guard is not None
+                        else ""
+                    ),
+                }
                 if call.name == "tool_search":
                     # 搜索工具需要知道哪些 Schema 已在当前 Turn 可见，但不能
                     # 持有 View 本身，否则状态会重新泄漏到全局工具实例。
                     execution_context["excluded_names"] = set(tool_view.visible_names)
-                    if allowed_tool_catalog is not None:
-                        allowed_tool_catalog = _allowed_tool_names(
-                            self._tools,
-                            project_mcp_tools,
+                    if (
+                        resolved_tool_schema_policy.mode
+                        is ToolSchemaMode.GENERIC_DISPATCHER
+                        and dispatch_allowed_tool_catalog is not None
+                    ):
+                        execution_context["allowed_tool_names"] = set(
+                            dispatch_allowed_tool_catalog
                         )
-                        execution_context["allowed_tool_names"] = set(allowed_tool_catalog)
+                    elif allowed_tool_catalog is not None:
+                        execution_context["allowed_tool_names"] = set(
+                            allowed_tool_catalog
+                        )
                 tool_meta = self._tools.get_metadata(call.name)
                 mcp_restricted = (
                     self._sandbox_guard is not None
@@ -1586,6 +1637,7 @@ class Pipeline:
                         self._tools,
                         project_mcp_tools,
                     )
+                    dispatch_allowed_tool_catalog = allowed_tool_catalog
                     if (
                         resolved_tool_schema_policy.mode
                         is ToolSchemaMode.ALLOWED_TOOLS
