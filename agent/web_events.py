@@ -150,6 +150,10 @@ class WebEventMapper:
                 "request_hit_rate": event.request_hit_rate,
                 "available_request_count": event.available_request_count,
                 "unavailable_request_count": event.unavailable_request_count,
+                "scenarios": {
+                    key: dict(value)
+                    for key, value in event.scenarios.items()
+                },
             })
         if isinstance(event, SessionUpdated):
             return _mapped(event.session_key, {
@@ -356,6 +360,11 @@ class WebEventMapper:
             "unavailable_request_count": _non_negative_int(
                 snapshot.get("unavailable_request_count")
             ),
+            "scenarios": {
+                str(key): dict(value)
+                for key, value in dict(snapshot.get("scenarios") or {}).items()
+                if isinstance(value, dict)
+            },
         }
         return _mapped(session_key, payload)
 

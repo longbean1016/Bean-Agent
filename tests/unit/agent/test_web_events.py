@@ -114,6 +114,7 @@ def test_outbound_message_maps_complete_final_payload() -> None:
                 request_hit_rate=0.75,
                 available_request_count=3,
                 unavailable_request_count=1,
+                scenarios={"warm_main": {"request_count": 3}},
             ),
             {
                 "type": "session.usage.updated",
@@ -128,6 +129,7 @@ def test_outbound_message_maps_complete_final_payload() -> None:
                 "request_hit_rate": 0.75,
                 "available_request_count": 3,
                 "unavailable_request_count": 1,
+                "scenarios": {"warm_main": {"request_count": 3}},
             },
         ),
         (
@@ -349,6 +351,7 @@ def test_snapshot_and_direct_response_helpers_keep_protocol_shapes() -> None:
         "request_hit_rate": 0.5,
         "available_request_count": 2,
         "unavailable_request_count": 1,
+        "scenarios": {"warm_main": {"request_count": 2}},
     })
     snapshot = mapper.map_active_turn_snapshot(
         "web:chat", {"session_id": "web:chat", "turn_id": "turn-1"}
@@ -364,6 +367,7 @@ def test_snapshot_and_direct_response_helpers_keep_protocol_shapes() -> None:
     assert usage.payloads[0]["cache_hit_rate"] is None
     assert usage.payloads[0]["request_hit_rate"] == 0.5
     assert usage.payloads[0]["available_request_count"] == 2
+    assert usage.payloads[0]["scenarios"]["warm_main"]["request_count"] == 2
     assert snapshot.payloads == ({
         "type": "turn.snapshot",
         "session_id": "web:chat",
