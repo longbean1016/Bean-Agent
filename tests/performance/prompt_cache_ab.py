@@ -20,7 +20,12 @@ from pathlib import Path
 from time import perf_counter
 from typing import Any
 
-from openai import AsyncOpenAI
+from openai import (
+    APIConnectionError,
+    APITimeoutError,
+    AsyncOpenAI,
+    RateLimitError,
+)
 
 
 STABLE_PREFIX = (
@@ -81,6 +86,7 @@ class VariantSummary:
     token_hit_rate: float | None
     warm_main_token_hit_rate: float | None
     request_hit_rate: float | None
+    warm_main_request_hit_rate: float | None
     median_token_hit_rate: float | None
     p10_token_hit_rate: float | None
     p90_token_hit_rate: float | None
@@ -131,6 +137,10 @@ def summarize_variant(rows: list[CacheCallRow], variant: str) -> VariantSummary:
         request_hit_rate=_rate(
             sum(1 for row in valid if row.request_hit),
             len(valid),
+        ),
+        warm_main_request_hit_rate=_rate(
+            sum(1 for row in warm if row.request_hit),
+            len(warm),
         ),
         median_token_hit_rate=(
             statistics.median(per_request) if per_request else None
@@ -353,6 +363,7 @@ async def run_pilot(
     _validate_request_budget(planned, max_requests)
 
     rows: list[CacheCallRow] = []
+    attempted_requests = 0
     for variant, definition in enabled.items():
         session_id = str(uuid.uuid4())
         cache_key = _cache_key(variant, "ordinary", session_id)
@@ -379,25 +390,47 @@ async def run_pilot(
 
                 started = perf_counter()
                 error: str | None = None
-                try:
-                    response = await _send_responses(
-                        client,
-                        config=config,
-                        instructions=_stable_instructions(),
-                        input_items=input_items,
-                        cache_key=cache_key,
-                    )
-                    usage = _responses_usage(response)
-                    input_tokens = usage.input_tokens
-                    read = usage.cache_read_tokens
-                    write = usage.cache_write_tokens
-                    output = usage.output_tokens
-                except Exception as exc:
-                    input_tokens = read = write = output = None
-                    error = (
-                        f"{type(exc).__name__}: {exc}"[:500]
-                        .replace(config.api_key, "<redacted>")
-                    )
+                for attempt in range(3):
+                    if attempted_requests >= max_requests:
+                        raise ValueError(
+                            f"实际请求数超过授权上限 {max_requests}"
+                        )
+                    attempted_requests += 1
+                    try:
+                        response = await _send_responses(
+                            client,
+                            config=config,
+                            instructions=_stable_instructions(),
+                            input_items=input_items,
+                            cache_key=cache_key,
+                        )
+                        usage = _responses_usage(response)
+                        input_tokens = usage.input_tokens
+                        read = usage.cache_read_tokens
+                        write = usage.cache_write_tokens
+                        output = usage.output_tokens
+                        error = None
+                        break
+                    except (
+                        APIConnectionError,
+                        APITimeoutError,
+                        RateLimitError,
+                    ) as exc:
+                        input_tokens = read = write = output = None
+                        error = (
+                            f"{type(exc).__name__}: {exc}"[:500]
+                            .replace(config.api_key, "<redacted>")
+                        )
+                        if attempt >= 2:
+                            break
+                        await asyncio.sleep((2, 5)[attempt])
+                    except Exception as exc:
+                        input_tokens = read = write = output = None
+                        error = (
+                            f"{type(exc).__name__}: {exc}"[:500]
+                            .replace(config.api_key, "<redacted>")
+                        )
+                        break
                 latency_ms = max(0, round((perf_counter() - started) * 1000))
                 token_hit_rate = (
                     read / input_tokens
@@ -472,6 +505,7 @@ async def run_pilot(
         "variants": variants,
         "turns": turns,
         "planned_requests": planned,
+        "attempted_requests": attempted_requests,
         "executed_requests": len(rows),
         "rows": [asdict(row) for row in rows],
         "summaries": [asdict(summary) for summary in summaries],
@@ -494,7 +528,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--execute-live", action="store_true")
     parser.add_argument("--turns", type=int, default=5)
-    parser.add_argument("--max-requests", type=int, default=24)
+    parser.add_argument("--max-requests", type=int, default=48)
     parser.add_argument(
         "--output",
         type=Path,
