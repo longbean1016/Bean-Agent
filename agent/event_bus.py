@@ -5,7 +5,7 @@ from __future__ import annotations
 import inspect
 import logging
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, TypeAlias, TypeVar, cast
 
 logger = logging.getLogger(__name__)
@@ -96,6 +96,7 @@ class SessionUsageUpdated:
     request_hit_rate: float | None = None
     available_request_count: int = 0
     unavailable_request_count: int = 0
+    scenarios: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)

@@ -20,6 +20,7 @@ from agent.provider import (
     ProviderRequestSnapshot,
     ProviderUsage,
     ToolCall,
+    WireTransportError,
 )
 from session.manager import SessionManager
 from tools.base import Tool
@@ -134,6 +135,62 @@ class UsageMemory:
         )
 
 
+class EmptyRetryProvider(UsageProvider):
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls = 0
+
+    async def chat(
+        self,
+        messages,
+        tools=None,
+        on_request=None,
+        on_usage=None,
+        **kwargs,
+    ):
+        self.calls += 1
+        snapshot = ProviderRequestSnapshot(
+            protocol=self.wire_api,
+            messages=tuple(deepcopy(messages)),
+            tools=tuple(deepcopy(tools or [])),
+            properties={
+                "model": self.model,
+                "max_tokens": self.max_tokens,
+                "tool_choice": kwargs.get("tool_choice", "auto"),
+            },
+        )
+        self.requests.append(snapshot)
+        if on_request is not None:
+            on_request(snapshot)
+        usage = ProviderUsage(10, 20, 0, self.calls, 30)
+        if on_usage is not None:
+            await on_usage(usage)
+        if self.calls == 1:
+            return LLMResponse("", thinking="仅有思考", usage=usage)
+        return LLMResponse("补答完成", usage=usage)
+
+
+class FailedUsageProvider(UsageProvider):
+    async def chat(
+        self,
+        messages,
+        tools=None,
+        on_request=None,
+        on_usage=None,
+        **kwargs,
+    ):
+        snapshot = ProviderRequestSnapshot(
+            protocol=self.wire_api,
+            messages=tuple(deepcopy(messages)),
+            tools=tuple(deepcopy(tools or [])),
+            properties={"model": self.model, "max_tokens": self.max_tokens},
+        )
+        self.requests.append(snapshot)
+        if on_request is not None:
+            on_request(snapshot)
+        raise WireTransportError("transport failed")
+
+
 @pytest.mark.asyncio
 async def test_pipeline_records_request_usage_trajectory_and_aggregates(
     tmp_path: Path,
@@ -176,7 +233,7 @@ async def test_pipeline_records_request_usage_trajectory_and_aggregates(
     assert [row["request_seq"] for row in trajectory] == [1, 2, 3]
     assert [row["request_type"] for row in trajectory] == [
         "cold_start",
-        "warm_main",
+        "react",
         "warm_main",
     ]
     assert [row["request_kind"] for row in trajectory] == [
@@ -201,6 +258,11 @@ async def test_pipeline_records_request_usage_trajectory_and_aggregates(
     assert trajectory[2]["cache_read_tokens"] is None
     assert trajectory[2]["cache_write_tokens"] is None
     assert trajectory[2]["output_tokens"] is None
+    assert [row["cold_start"] for row in trajectory] == [True, False, False]
+    assert trajectory[0]["cache_hit_rate"] == pytest.approx(0.6)
+    assert trajectory[1]["cache_hit_rate"] == pytest.approx(80 / 90)
+    assert trajectory[0]["request_hit_rate"] == 1.0
+    assert trajectory[2]["request_hit_rate"] is None
     assert all(row["provider"] == "fake" for row in trajectory)
     assert all(row["model"] == "cache-model" for row in trajectory)
     assert all(row["wire_api"] == "chat_completions" for row in trajectory)
@@ -214,8 +276,97 @@ async def test_pipeline_records_request_usage_trajectory_and_aggregates(
     assert aggregate["available_request_count"] == 2
     assert aggregate["unavailable_request_count"] == 1
     assert aggregate["scenarios"]["cold_start"]["request_hit_rate"] == 1.0
-    assert aggregate["scenarios"]["warm_main"]["available_request_count"] == 1
+    assert aggregate["scenarios"]["react"]["available_request_count"] == 1
+    assert aggregate["scenarios"]["warm_main"]["available_request_count"] == 0
     assert aggregate["scenarios"]["warm_main"]["unavailable_request_count"] == 1
+
+    await sessions.close()
+
+
+@pytest.mark.asyncio
+async def test_usage_trajectory_records_empty_response_retry_request(
+    tmp_path: Path,
+) -> None:
+    sessions = SessionManager(tmp_path)
+    sessions.store.create_session("web:retry")
+    provider = EmptyRetryProvider()
+
+    async def save_usage(session_key, turn_id, iteration, usage):
+        return sessions.store.save_session_usage(
+            session_key,
+            turn_id,
+            iteration,
+            usage,
+        )
+
+    pipeline = Pipeline(
+        provider,
+        ToolRegistry(),
+        EventBus(),
+        PromptAssembler(
+            SystemPromptBuilder(default_prompt_blocks(), SectionCache()),
+            MessageEnvelopeBuilder(),
+        ),
+        workspace=str(tmp_path),
+        session_usage_writer=save_usage,
+    )
+    await pipeline.process(
+        InboundMessage("web", "u", "retry", "需要补答"),
+        turn_id="retry-turn",
+    )
+
+    trajectory = sessions.store.get_session_usage_trajectory("web:retry")
+    assert len(trajectory) == 2
+    assert [row["turn_id"] for row in trajectory] == ["retry-turn", "retry-turn"]
+    assert [row["iteration"] for row in trajectory] == [1, 1]
+    assert [row["usage_status"] for row in trajectory] == [
+        "available",
+        "available",
+    ]
+    assert trajectory[0]["storage_turn_id"] == "retry-turn"
+    assert trajectory[1]["storage_turn_id"] == "retry-turn:attempt-2"
+
+    await sessions.close()
+
+
+@pytest.mark.asyncio
+async def test_usage_trajectory_records_failed_request_as_unavailable(
+    tmp_path: Path,
+) -> None:
+    sessions = SessionManager(tmp_path)
+    sessions.store.create_session("web:failed")
+    provider = FailedUsageProvider()
+
+    async def save_usage(session_key, turn_id, iteration, usage):
+        return sessions.store.save_session_usage(
+            session_key,
+            turn_id,
+            iteration,
+            usage,
+        )
+
+    pipeline = Pipeline(
+        provider,
+        ToolRegistry(),
+        EventBus(),
+        PromptAssembler(
+            SystemPromptBuilder(default_prompt_blocks(), SectionCache()),
+            MessageEnvelopeBuilder(),
+        ),
+        workspace=str(tmp_path),
+        session_usage_writer=save_usage,
+    )
+    with pytest.raises(WireTransportError, match="transport failed"):
+        await pipeline.process(
+            InboundMessage("web", "u", "failed", "请求失败"),
+            turn_id="failed-turn",
+        )
+
+    trajectory = sessions.store.get_session_usage_trajectory("web:failed")
+    assert len(trajectory) == 1
+    assert trajectory[0]["usage_status"] == "unavailable"
+    assert trajectory[0]["normalized_input_tokens"] is None
+    assert trajectory[0]["storage_turn_id"] == "failed-turn"
 
     await sessions.close()
 
@@ -228,6 +379,10 @@ async def test_usage_trajectory_separates_post_compaction_request(
     sessions.store.create_session("web:post-compaction")
     provider = UsageProvider()
     memory = UsageMemory()
+    history: list[dict[str, Any]] = []
+
+    async def load_history(session_key, limit):
+        return deepcopy(history)
 
     async def save_usage(session_key, turn_id, iteration, usage):
         return sessions.store.save_session_usage(
@@ -247,6 +402,7 @@ async def test_usage_trajectory_separates_post_compaction_request(
         ),
         workspace=str(tmp_path),
         memory=memory,
+        history_loader=load_history,
         session_usage_writer=save_usage,
     )
 
@@ -254,10 +410,22 @@ async def test_usage_trajectory_separates_post_compaction_request(
         InboundMessage("web", "u", "post-compaction", "第一问"),
         turn_id="post-compaction-1",
     )
+    history[:] = [
+        *deepcopy(list(provider.requests[-1].messages[1:])),
+        {"role": "assistant", "content": "回答1"},
+    ]
     memory.generation = 1
     await pipeline.process(
         InboundMessage("web", "u", "post-compaction", "第二问"),
         turn_id="post-compaction-2",
+    )
+    history[:] = [
+        *deepcopy(list(provider.requests[-1].messages[1:])),
+        {"role": "assistant", "content": "回答2"},
+    ]
+    await pipeline.process(
+        InboundMessage("web", "u", "post-compaction", "第三问"),
+        turn_id="post-compaction-3",
     )
 
     trajectory = sessions.store.get_session_usage_trajectory(
@@ -266,11 +434,13 @@ async def test_usage_trajectory_separates_post_compaction_request(
     assert [row["request_type"] for row in trajectory] == [
         "cold_start",
         "post_compaction",
+        "post_compaction",
     ]
     assert trajectory[1]["cache_invalidation_reason"] == "generation_changed"
     assert trajectory[1]["generation"] == 1
+    assert trajectory[2]["cache_invalidation_reason"] is None
     aggregate = sessions.store.get_session_usage("web:post-compaction")
-    assert aggregate["scenarios"]["post_compaction"]["request_count"] == 1
+    assert aggregate["scenarios"]["post_compaction"]["request_count"] == 2
 
     await sessions.close()
 

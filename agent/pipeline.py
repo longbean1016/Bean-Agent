@@ -311,6 +311,18 @@ class Pipeline:
         # 持久化，进程重启或 WebSocket 重连都不会依赖这份内存缓存。
         self._context_measurements: dict[str, dict[str, Any]] = {}
         self._tool_schema_epochs: dict[str, dict[str, Any]] = {}
+        # compaction 后最多两个普通主请求仍归入恢复窗口，避免只标记首轮。
+        self._post_compaction_recovery_remaining: dict[str, int] = {}
+        # 同一 Provider 请求可能先由 usage 回调、再由响应重复上报；
+        # 元数据只计算一次，避免恢复窗口被重复扣减。
+        self._usage_trajectory_metadata_cache: dict[
+            tuple[str, str, int, str],
+            dict[str, Any],
+        ] = {}
+        self._usage_request_attempts: dict[
+            tuple[str, str, int],
+            int,
+        ] = {}
         self._context_snapshots = ContextSnapshotTracker()
         self._shell_environment_baselines: dict[str, str] = {}
 
@@ -1173,7 +1185,12 @@ class Pipeline:
                 thinking_part_id=thinking_part_id,
             ))
 
-        async def chat_with_context_retry() -> tuple[LLMResponse, PromptCacheRequestDiagnostics]:
+        async def chat_with_context_retry() -> tuple[
+            LLMResponse,
+            PromptCacheRequestDiagnostics,
+            str,
+            bool,
+        ]:
             nonlocal last_base_messages, history, forced_compaction_attempted, measurement
             nonlocal llm_user_content, llm_context_frame
             nonlocal surface_turn_initialized, surface_epoch_id
@@ -1182,6 +1199,8 @@ class Pipeline:
             nonlocal pending_shell_environment_baseline
             guard_rebuild_attempted = False
             while True:
+                current_usage_storage_suffix = ""
+                usage_callback_seen = False
                 history_for_attempt = history
                 disabled_sections: set[str] = set()
                 context_retry["attempts"].append(
@@ -1420,6 +1439,7 @@ class Pipeline:
                     ) -> None:
                         nonlocal request_diagnostic, llm_epoch_id
                         nonlocal guard_rebuild_attempted
+                        nonlocal current_usage_storage_suffix
                         sent_messages = list(request_snapshot.messages)
                         sent_tools = list(request_snapshot.tools)
                         header = _request_header_identity(
@@ -1474,10 +1494,19 @@ class Pipeline:
                             guard_input=guard_input,
                             surface_seq=surface_tail_seq,
                         )
+                        current_usage_storage_suffix = (
+                            self._next_usage_storage_suffix(
+                                session_key=message.session_key,
+                                turn_id=turn_id,
+                                iteration=iteration,
+                            )
+                        )
                         llm_epoch_id = request_diagnostic.epoch_id
                         sync_surface_snapshot()
 
                     async def on_usage(usage: ProviderUsage) -> None:
+                        nonlocal usage_callback_seen
+                        usage_callback_seen = True
                         # 同一 iteration 的所有 usage 样本都写入同一幂等键；存储层
                         # 用最终样本覆盖早到样本，流中断时也保留已经收到的事实。
                         await self._record_session_usage_values(
@@ -1486,6 +1515,7 @@ class Pipeline:
                             iteration,
                             usage,
                             request_diagnostic,
+                            storage_suffix=current_usage_storage_suffix,
                         )
 
                     response = await provider.chat(
@@ -1610,7 +1640,12 @@ class Pipeline:
                         ))
                     context_retry["history_messages"] = len(history_for_attempt)
                     context_retry["disabled_sections"] = sorted(disabled_sections)
-                    return response, request_diagnostic
+                    return (
+                        response,
+                        request_diagnostic,
+                        current_usage_storage_suffix,
+                        usage_callback_seen,
+                    )
                 except RequestPrefixGuardRejected:
                     # 最终前缀已断裂时，当前动态 frame 不能继续按旧 delta
                     # 复用；清空投影基线并重新生成一次完整 Snapshot。
@@ -1632,6 +1667,15 @@ class Pipeline:
                     )
                     continue
                 except (WireProtocolError, WireTransportError):
+                    if not usage_callback_seen:
+                        await self._record_session_usage_values(
+                            message.session_key,
+                            turn_id,
+                            iteration,
+                            None,
+                            request_diagnostic,
+                            storage_suffix=current_usage_storage_suffix,
+                        )
                     if (
                         request_diagnostic is not None
                         and self._prompt_cache_log is not None
@@ -1653,6 +1697,15 @@ class Pipeline:
                             )
                     raise
                 except ContextLengthError:
+                    if not usage_callback_seen:
+                        await self._record_session_usage_values(
+                            message.session_key,
+                            turn_id,
+                            iteration,
+                            None,
+                            request_diagnostic,
+                            storage_suffix=current_usage_storage_suffix,
+                        )
                     if (
                         self._context_compactor is not None
                         and not forced_compaction_attempted
@@ -1695,16 +1748,26 @@ class Pipeline:
                 data={"iteration": iteration},
                 operation_suffix=f"{iteration}:step-start",
             )
-            response, request_diagnostic = await chat_with_context_retry()
-            llm_epoch_id = request_diagnostic.epoch_id
-            append_turn_thinking(response.thinking)
-            await self._record_session_usage(
-                message.session_key,
-                turn_id,
-                iteration,
+            (
                 response,
                 request_diagnostic,
-            )
+                usage_storage_suffix,
+                usage_callback_seen,
+            ) = await chat_with_context_retry()
+            llm_epoch_id = request_diagnostic.epoch_id
+            append_turn_thinking(response.thinking)
+            if (
+                not usage_callback_seen
+                or not isinstance(response.usage, ProviderUsage)
+            ):
+                await self._record_session_usage(
+                    message.session_key,
+                    turn_id,
+                    iteration,
+                    response,
+                    request_diagnostic,
+                    storage_suffix=usage_storage_suffix,
+                )
             _log_prompt_cache_usage(
                 session_key=message.session_key,
                 iteration=iteration,
@@ -1766,6 +1829,14 @@ class Pipeline:
                     sync_surface_snapshot()
                     retry_diagnostic: PromptCacheRequestDiagnostics | None = None
                     retry_tool_schema_plan = tool_schema_planner.current
+                    retry_usage_storage_suffix = (
+                        self._next_usage_storage_suffix(
+                            session_key=message.session_key,
+                            turn_id=turn_id,
+                            iteration=iteration,
+                        )
+                    )
+                    retry_usage_callback_seen = False
 
                     def on_retry_request(
                         request_snapshot: ProviderRequestSnapshot,
@@ -1800,11 +1871,24 @@ class Pipeline:
                         llm_epoch_id = retry_diagnostic.epoch_id
                         sync_surface_snapshot()
 
+                    async def on_retry_usage(usage: ProviderUsage) -> None:
+                        nonlocal retry_usage_callback_seen
+                        retry_usage_callback_seen = True
+                        await self._record_session_usage_values(
+                            message.session_key,
+                            turn_id,
+                            iteration,
+                            usage,
+                            retry_diagnostic,
+                            storage_suffix=retry_usage_storage_suffix,
+                        )
+
                     retry = await provider.chat(
                         [*last_base_messages, *react_messages],
                         tools=[],
                         tool_choice="none",
                         on_request=on_retry_request,
+                        on_usage=on_retry_usage,
                         prompt_cache_policy=prompt_cache_policy,
                         tool_schema_plan=retry_tool_schema_plan,
                     )
@@ -1845,6 +1929,18 @@ class Pipeline:
                         )
                         llm_epoch_id = request_diagnostic.epoch_id
                         sync_surface_snapshot()
+                    if (
+                        not retry_usage_callback_seen
+                        or not isinstance(retry.usage, ProviderUsage)
+                    ):
+                        await self._record_session_usage(
+                            message.session_key,
+                            turn_id,
+                            iteration,
+                            retry,
+                            request_diagnostic,
+                            storage_suffix=retry_usage_storage_suffix,
+                        )
                     if retry.content:
                         response = retry
                         # 补答是独立的一次模型响应，不能覆盖此前已经展示的思考。
@@ -2599,6 +2695,100 @@ class Pipeline:
             return {}
         return dict(value) if isinstance(value, dict) else {}
 
+    def _usage_trajectory_metadata(
+        self,
+        *,
+        session_key: str,
+        turn_id: str,
+        iteration: int,
+        diagnostic: PromptCacheRequestDiagnostics | None,
+        storage_suffix: str,
+    ) -> dict[str, Any]:
+        """生成幂等请求元数据，并维护 compaction 后的有限恢复窗口。"""
+
+        cache_key = (
+            session_key,
+            turn_id,
+            iteration,
+            storage_suffix,
+        )
+        cached = self._usage_trajectory_metadata_cache.get(cache_key)
+        if cached is not None:
+            return dict(cached)
+        guard_state = diagnostic.guard_state if diagnostic is not None else None
+        reason = (
+            diagnostic.invalidation_reason
+            if diagnostic is not None
+            else None
+        )
+        if storage_suffix and iteration == 1:
+            request_kind = "retry"
+        elif storage_suffix:
+            request_kind = "react_retry"
+        elif iteration == 1:
+            request_kind = "main"
+        else:
+            request_kind = "react"
+
+        if reason is CacheInvalidationReason.CACHE_EXPIRED:
+            request_type = "cache_expired"
+        elif reason is CacheInvalidationReason.GENERATION_CHANGED:
+            request_type = "post_compaction"
+            self._post_compaction_recovery_remaining[session_key] = 2
+        elif reason is not None or diagnostic is None:
+            request_type = "cold_start"
+        elif iteration > 1:
+            request_type = "react"
+        elif storage_suffix:
+            request_type = "retry"
+        elif self._post_compaction_recovery_remaining.get(session_key, 0) > 0:
+            request_type = "post_compaction"
+            remaining = self._post_compaction_recovery_remaining[session_key] - 1
+            if remaining > 0:
+                self._post_compaction_recovery_remaining[session_key] = remaining
+            else:
+                self._post_compaction_recovery_remaining.pop(session_key, None)
+        else:
+            request_type = "warm_main"
+
+        metadata = {
+            "turn_id": turn_id,
+            "iteration": max(0, int(iteration)),
+            "provider": guard_state.provider if guard_state is not None else "",
+            "model": guard_state.model if guard_state is not None else "",
+            "wire_api": (
+                guard_state.protocol if guard_state is not None else ""
+            ),
+            "cache_epoch": (
+                diagnostic.epoch_id if diagnostic is not None else ""
+            ),
+            "generation": (
+                guard_state.generation if guard_state is not None else 0
+            ),
+            "request_type": request_type,
+            "request_kind": request_kind,
+            "cold_start": reason is not None,
+            "cache_invalidation_reason": (
+                reason.value if reason is not None else None
+            ),
+        }
+        self._usage_trajectory_metadata_cache[cache_key] = dict(metadata)
+        return metadata
+
+    def _next_usage_storage_suffix(
+        self,
+        *,
+        session_key: str,
+        turn_id: str,
+        iteration: int,
+    ) -> str:
+        """同一 Turn/iteration 的额外 Provider 请求使用稳定子键。"""
+
+        key = (session_key, turn_id, max(1, int(iteration)))
+        attempt = self._usage_request_attempts.get(key, 0) + 1
+        self._usage_request_attempts[key] = attempt
+        return "" if attempt == 1 else f":attempt-{attempt}"
+
     async def _record_session_usage(
         self,
         session_key: str,
@@ -2606,6 +2796,8 @@ class Pipeline:
         iteration: int,
         response: LLMResponse,
         request_diagnostic: PromptCacheRequestDiagnostics,
+        *,
+        storage_suffix: str = "",
     ) -> None:
         usage = getattr(response, "usage", None)
         await self._record_session_usage_values(
@@ -2614,6 +2806,7 @@ class Pipeline:
             iteration,
             usage if isinstance(usage, ProviderUsage) else None,
             request_diagnostic,
+            storage_suffix=storage_suffix,
         )
 
     async def _record_session_usage_values(
@@ -2623,11 +2816,14 @@ class Pipeline:
         iteration: int,
         usage: ProviderUsage | None,
         request_diagnostic: PromptCacheRequestDiagnostics | None,
+        *,
+        storage_suffix: str = "",
     ) -> None:
         """持久化一次模型调用的最新归一化 usage 样本。"""
 
         if self._session_usage_writer is None:
             return
+        storage_turn_id = f"{turn_id}{storage_suffix}"
         values = {
             "usage_status": "available" if usage is not None else "unavailable",
             "uncached_input_tokens": (
@@ -2646,14 +2842,17 @@ class Pipeline:
                 max(0, int(usage.output_tokens))
                 if usage is not None else 0
             ),
-            "metadata": _usage_trajectory_metadata(
+            "metadata": self._usage_trajectory_metadata(
+                session_key=session_key,
+                turn_id=turn_id,
                 iteration=iteration,
                 diagnostic=request_diagnostic,
+                storage_suffix=storage_suffix,
             ),
         }
         try:
             aggregate = await self._session_usage_writer(
-                session_key, turn_id, iteration, values
+                session_key, storage_turn_id, iteration, values
             )
         except Exception as error:
             # 用量是观测面，持久化故障不能让已经成功的模型响应失败。
@@ -2684,6 +2883,7 @@ class Pipeline:
                 unavailable_request_count=int(
                     aggregate.get("unavailable_request_count") or 0
                 ),
+                scenarios=dict(aggregate.get("scenarios") or {}),
             ))
         except Exception:
             logger.exception("广播会话模型用量失败 session=%s", session_key)
@@ -2798,49 +2998,6 @@ def _log_prompt_cache_guard(
         epoch_id,
         reason.value if reason is not None else "none",
     )
-
-
-def _usage_trajectory_metadata(
-    *,
-    iteration: int,
-    diagnostic: PromptCacheRequestDiagnostics | None,
-) -> dict[str, Any]:
-    """从 Guard 诊断提取结构化 request metadata，不写入 Prompt 正文。"""
-
-    guard_state = diagnostic.guard_state if diagnostic is not None else None
-    reason = (
-        diagnostic.invalidation_reason
-        if diagnostic is not None
-        else None
-    )
-    if reason is CacheInvalidationReason.CACHE_EXPIRED:
-        request_type = "cache_expired"
-    elif reason is CacheInvalidationReason.GENERATION_CHANGED:
-        request_type = "post_compaction"
-    elif diagnostic is None:
-        request_type = "cold_start"
-    elif reason is None:
-        request_type = "warm_main"
-    else:
-        request_type = "cold_start"
-    return {
-        "provider": guard_state.provider if guard_state is not None else "",
-        "model": guard_state.model if guard_state is not None else "",
-        "wire_api": (
-            guard_state.protocol if guard_state is not None else ""
-        ),
-        "cache_epoch": (
-            diagnostic.epoch_id if diagnostic is not None else ""
-        ),
-        "generation": (
-            guard_state.generation if guard_state is not None else 0
-        ),
-        "request_type": request_type,
-        "request_kind": "main" if iteration == 1 else "react",
-        "cache_invalidation_reason": (
-            reason.value if reason is not None else None
-        ),
-    }
 
 
 def _provider_pressure_tokens(response: LLMResponse) -> int | None:

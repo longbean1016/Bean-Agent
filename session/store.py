@@ -1598,11 +1598,15 @@ class SessionStore:
                     WHERE prior.session_key = current.session_key
                       AND prior.rowid <= current.rowid
                 )
-                WHERE request_seq = 0
                 """
             )
+            # request_seq 是会话内稳定读取顺序；旧库按插入 rowid 回填，
+            # 唯一索引同时阻止多写进程生成重复轨迹序号。
             self._conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_session_usage_request_seq "
+                "DROP INDEX IF EXISTS idx_session_usage_request_seq"
+            )
+            self._conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_session_usage_request_seq "
                 "ON session_usage(session_key, request_seq)"
             )
             try:
@@ -3057,6 +3061,8 @@ class SessionStore:
                 """,
                 (key, clean_turn, safe_iteration),
             ).fetchone()
+            # 同一 Turn/iteration 的 usage 回调与响应后补写必须复用原序号；
+            # 只有首次出现的请求才在会话内递增，保证轨迹幂等且有序。
             if existing is not None:
                 request_seq = max(0, int(existing["request_seq"] or 0))
             else:
@@ -3644,19 +3650,32 @@ def _usage_trajectory_row(row: sqlite3.Row) -> dict[str, Any]:
     cache_read = int(row["cache_read_tokens"] or 0)
     cache_write = int(row["cache_write_tokens"] or 0)
     output = int(row["output_tokens"] or 0)
+    normalized_input = (
+        uncached + cache_read + cache_write if available else None
+    )
+    cache_hit = (cache_read > 0) if available else None
     return {
         "session_key": str(row["session_key"]),
-        "turn_id": str(row["turn_id"]),
-        "iteration": int(row["iteration"]),
+        "turn_id": str(metadata.get("turn_id") or row["turn_id"]),
+        "iteration": int(metadata.get("iteration") or row["iteration"]),
+        "storage_turn_id": str(row["turn_id"]),
         "request_seq": int(row["request_seq"]),
         "usage_status": "available" if available else "unavailable",
-        "normalized_input_tokens": (
-            uncached + cache_read + cache_write if available else None
-        ),
+        "normalized_input_tokens": normalized_input,
         "uncached_input_tokens": uncached if available else None,
         "cache_read_tokens": cache_read if available else None,
         "cache_write_tokens": cache_write if available else None,
         "output_tokens": output if available else None,
+        "cache_hit_rate": (
+            cache_read / normalized_input
+            if normalized_input is not None and normalized_input > 0
+            else None
+        ),
+        "request_hit_rate": (
+            (1.0 if cache_hit else 0.0) if available else None
+        ),
+        "request_hit": cache_hit,
+        "cold_start": bool(metadata.get("cold_start")),
         **metadata,
         "updated_at": str(row["updated_at"]),
     }
