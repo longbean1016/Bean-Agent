@@ -61,9 +61,12 @@ from agent.turn_presentation import TurnPresentation
 from sandbox.guard import SandboxGuard
 from session.store import NewSessionEvent, NewSurfaceEvent
 from tools.base import ToolResult, normalize_tool_result
-from tools.tool_dispatch import TOOL_DISPATCH_NAME
 from tools.registry import ToolRegistry
 from tools.runtime import append_tool_result
+from tools.tool_dispatch import (
+    TOOL_DISPATCH_NAME,
+    resolve_dispatch_arguments,
+)
 
 
 class ProviderApi(Protocol):
@@ -415,6 +418,8 @@ class Pipeline:
             resolved_tool_schema_policy.mode is ToolSchemaMode.GENERIC_DISPATCHER
             and allowed_tools is not None
         ):
+            # 通用调度只把稳定控制入口暴露给模型；消息级允许集合仍需
+            # 与项目目录取交集，防止搜索或调度越过既有工具权限边界。
             catalog = (
                 allowed_tool_catalog
                 if allowed_tool_catalog is not None
@@ -426,6 +431,7 @@ class Pipeline:
                 raise ValueError(
                     "generic_dispatcher 模式需要注册 tool_dispatch"
                 )
+            # 顶层只保留搜索与调度控制面，目标工具变化不能改写缓存前缀。
             stable_names = {"tool_search", TOOL_DISPATCH_NAME}
             initial_tool_names = [
                 name
@@ -455,6 +461,17 @@ class Pipeline:
                     )
                 ]
             )
+        if resolved_tool_schema_policy.mode is ToolSchemaMode.GENERIC_DISPATCHER:
+            searchable_tool_catalog = dispatch_allowed_tool_catalog
+        else:
+            searchable_catalog_source = (
+                allowed_tool_catalog
+                if allowed_tool_catalog is not None
+                else self._tools.get_registered_names()
+            )
+            searchable_tool_catalog = set(searchable_catalog_source) - {
+                TOOL_DISPATCH_NAME
+            }
         tool_view = ToolRuntimeView.create(
             channel=message.channel,
             chat_id=message.chat_id,
@@ -546,7 +563,7 @@ class Pipeline:
         deferred_hint = _build_deferred_tools_hint(
             self._tools,
             tool_view.visible_names,
-            allowed_names=allowed_tool_catalog,
+            allowed_names=searchable_tool_catalog,
         )
         checkpoint_summary = ""
         memory_snapshot = None
@@ -1414,7 +1431,38 @@ class Pipeline:
                 # 起点必须在任何执行或授权等待之前记录；后续审批不会重置计时。
                 tool_started_at = datetime.now(_LOCAL_TZ).isoformat()
                 tool_started_monotonic = time.perf_counter()
-                if call.name not in tool_view.visible_names:
+                effective_tool_name = call.name
+                if call.name == TOOL_DISPATCH_NAME:
+                    dispatch_arguments = resolve_dispatch_arguments(
+                        call.arguments
+                    )
+                    if dispatch_arguments is not None:
+                        effective_tool_name = dispatch_arguments[0]
+                direct_execution_error = ""
+                direct_execution_error_code = ""
+                if (
+                    resolved_tool_schema_policy.mode
+                    is ToolSchemaMode.GENERIC_DISPATCHER
+                    and call.name not in {"tool_search", TOOL_DISPATCH_NAME}
+                ):
+                    # 通用调度模式必须保留统一入口的校验边界，不能因搜索解锁后
+                    # 直接调用目标而绕过参数、风险和允许范围检查。
+                    direct_execution_error = (
+                        "错误：generic_dispatcher 模式必须通过 tool_dispatch "
+                        f"调用工具 '{call.name}'"
+                    )
+                    direct_execution_error_code = "tool_dispatch_required"
+                elif (
+                    resolved_tool_schema_policy.mode
+                    is not ToolSchemaMode.GENERIC_DISPATCHER
+                    and call.name == TOOL_DISPATCH_NAME
+                ):
+                    # 通用调度入口只能由显式能力启用，不能被其他模式动态发现后复用。
+                    direct_execution_error = (
+                        "错误：通用调度工具未在当前 Provider 模式启用"
+                    )
+                    direct_execution_error_code = "tool_dispatch_unavailable"
+                if call.name not in tool_view.visible_names or direct_execution_error:
                     # 即使工具不在当前可见集合，也要发出完整生命周期；否则
                     # 前端只会看到模型返回后突然出现的错误结果，无法解释耗时。
                     await append_session_event(
@@ -1449,7 +1497,10 @@ class Pipeline:
                             project_tool_arguments(call.name, call.arguments),
                             tool_started_at,
                         ))
-                    result = normalize_tool_result(f"工具 '{call.name}' 未被当前执行上下文授权")
+                    result = normalize_tool_result(
+                        direct_execution_error
+                        or f"工具 '{call.name}' 未被当前执行上下文授权"
+                    )
                     tool_ended_at = datetime.now(_LOCAL_TZ).isoformat()
                     tool_duration_ms = _elapsed_monotonic_ms(tool_started_monotonic)
                     raw_preview = result.preview()
@@ -1474,7 +1525,10 @@ class Pipeline:
                                 "duration_ms": tool_duration_ms,
                                 "result_kind": result_kind,
                                 "is_truncated": is_truncated,
-                                "error_code": "tool_not_visible",
+                                "error_code": (
+                                    direct_execution_error_code
+                                    or "tool_not_visible"
+                                ),
                             },
                         )
                     sync_surface_snapshot()
@@ -1491,7 +1545,9 @@ class Pipeline:
                         timing={
                             "result_kind": result_kind,
                             "is_truncated": is_truncated,
-                            "error_code": "tool_not_visible",
+                            "error_code": (
+                                direct_execution_error_code or "tool_not_visible"
+                            ),
                         },
                     )
                     self._tool_monotonic_starts.get(turn_id, {}).pop(call.id, None)
@@ -1508,7 +1564,9 @@ class Pipeline:
                             tool_duration_ms,
                             result_kind=result_kind,
                             is_truncated=is_truncated,
-                            error_code="tool_not_visible",
+                            error_code=(
+                                direct_execution_error_code or "tool_not_visible"
+                            ),
                         ))
                     group["calls"].append({
                         "call_id": call.id,
@@ -1522,7 +1580,9 @@ class Pipeline:
                         "duration_ms": tool_duration_ms,
                         "result_kind": result_kind,
                         "is_truncated": is_truncated,
-                        "error_code": "tool_not_visible",
+                        "error_code": (
+                            direct_execution_error_code or "tool_not_visible"
+                        ),
                     })
                     tools_used.append(call.name)
                     continue
@@ -1574,6 +1634,8 @@ class Pipeline:
                 if turn_skills is not None:
                     # 仅在进程内把当前会话快照传给按需加载工具，不进入模型可伪造的参数面。
                     execution_context["_skills_view"] = turn_skills
+                # 调度范围与可见性属于运行时快照，模型只能提供目标参数，
+                # 不能借包装参数扩大工具集合或绕过当前会话风险边界。
                 execution_context["_tool_dispatch_context"] = {
                     "allowed_tool_names": (
                         sorted(dispatch_allowed_tool_catalog)
@@ -1587,21 +1649,13 @@ class Pipeline:
                         else ""
                     ),
                 }
-                if call.name == "tool_search":
+                if effective_tool_name == "tool_search":
                     # 搜索工具需要知道哪些 Schema 已在当前 Turn 可见，但不能
                     # 持有 View 本身，否则状态会重新泄漏到全局工具实例。
                     execution_context["excluded_names"] = set(tool_view.visible_names)
-                    if (
-                        resolved_tool_schema_policy.mode
-                        is ToolSchemaMode.GENERIC_DISPATCHER
-                        and dispatch_allowed_tool_catalog is not None
-                    ):
+                    if searchable_tool_catalog is not None:
                         execution_context["allowed_tool_names"] = set(
-                            dispatch_allowed_tool_catalog
-                        )
-                    elif allowed_tool_catalog is not None:
-                        execution_context["allowed_tool_names"] = set(
-                            allowed_tool_catalog
+                            searchable_tool_catalog
                         )
                 tool_meta = self._tools.get_metadata(call.name)
                 mcp_restricted = (
@@ -1630,7 +1684,10 @@ class Pipeline:
                         call.arguments,
                         context=execution_context,
                     )
-                if allowed_tool_catalog is not None and call.name in {"mcp_add", "mcp_remove"}:
+                if (
+                    allowed_tool_catalog is not None
+                    and effective_tool_name in {"mcp_add", "mcp_remove"}
+                ):
                     # MCP 管理工具会在当前 Turn 内增删用户级工具，后续搜索必须
                     # 基于最新目录重新过滤，同时继续排除其他项目来源。
                     allowed_tool_catalog = _allowed_tool_names(
@@ -1638,6 +1695,15 @@ class Pipeline:
                         project_mcp_tools,
                     )
                     dispatch_allowed_tool_catalog = allowed_tool_catalog
+                    if (
+                        resolved_tool_schema_policy.mode
+                        is ToolSchemaMode.GENERIC_DISPATCHER
+                    ):
+                        searchable_tool_catalog = dispatch_allowed_tool_catalog
+                    else:
+                        searchable_tool_catalog = set(
+                            allowed_tool_catalog
+                        ) - {TOOL_DISPATCH_NAME}
                     if (
                         resolved_tool_schema_policy.mode
                         is ToolSchemaMode.ALLOWED_TOOLS
@@ -1655,9 +1721,12 @@ class Pipeline:
                             refreshed_plan,
                         )
                 result = normalize_tool_result(raw_result)
-                if call.name == "recall_memory" and presentation.complete_memory_tool(call.id, result.text):
+                if (
+                    effective_tool_name == "recall_memory"
+                    and presentation.complete_memory_tool(call.id, result.text)
+                ):
                     await publish_presentation()
-                if call.name == "tool_search":
+                if effective_tool_name == "tool_search":
                     try:
                         payload = json.loads(result.text)
                         unlocked = payload.get("unlocked", [])
@@ -1675,7 +1744,7 @@ class Pipeline:
                                     _build_deferred_tools_hint(
                                         self._tools,
                                         tool_view.visible_names,
-                                        allowed_names=allowed_tool_catalog,
+                                        allowed_names=searchable_tool_catalog,
                                     )
                                 )
                                 updated_plan = tool_schema_planner.update_visible_names(
@@ -1793,7 +1862,7 @@ class Pipeline:
                     "exit_code": exit_code,
                     **({"error_code": error_code} if error_code else {}),
                 })
-                tools_used.append(call.name)
+                tools_used.append(effective_tool_name)
                 # 一组内后续工具也可能阻塞或被取消；每完成一个调用就刷新快照，避免丢失已完成结果。
                 snapshot = self._interrupt_snapshots[turn_id]
                 snapshot["tools_used"] = list(dict.fromkeys(tools_used))
