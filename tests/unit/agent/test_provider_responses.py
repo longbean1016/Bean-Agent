@@ -20,6 +20,12 @@ from agent.provider import (
     WireProtocolError,
 )
 from agent.provider_cache import ProviderCachePolicy
+from agent.tool_schema_plan import (
+    ToolSchemaMode,
+    ToolSchemaPlan,
+    ToolSchemaPolicy,
+    ToolSchemaPlanner,
+)
 
 
 def _ns(**values: Any) -> SimpleNamespace:
@@ -235,6 +241,44 @@ async def test_responses_wire_serializes_protocol_cache_fields() -> None:
     assert request["prompt_cache_key"] == "shared-prefix"
     assert request["prompt_cache_retention"] == "24h"
     assert request["cache_control"] == {"type": "ephemeral"}
+
+
+@pytest.mark.asyncio
+async def test_responses_wire_serializes_allowed_tools_plan() -> None:
+    response = _ns(
+        output=[
+            _ns(
+                type="message",
+                role="assistant",
+                content=[_ns(type="output_text", text="完成")],
+            )
+        ],
+        usage=None,
+    )
+    client = _Client(response)
+    provider = _provider(client)
+    schemas = [{
+        "type": "function",
+        "name": "tool_search",
+        "parameters": {"type": "object"},
+    }]
+    plan = ToolSchemaPlanner.create(
+        policy=ToolSchemaPolicy(
+            mode=ToolSchemaMode.ALLOWED_TOOLS,
+            allowed_tools_field="allowed_tools",
+        ),
+        schema_order=("tool_search",),
+        visible_order=("tool_search",),
+        schema_loader=lambda names: schemas,
+    ).current
+
+    await provider.complete(
+        [{"role": "user", "content": "问题"}],
+        tools=schemas,
+        tool_schema_plan=plan,
+    )
+
+    assert client.responses.calls[0]["allowed_tools"] == ["tool_search"]
 
 
 @pytest.mark.asyncio

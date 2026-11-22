@@ -16,6 +16,7 @@ from agent.provider_cache import (
     ProviderCachePolicy,
     resolve_provider_cache_policy,
 )
+from agent.tool_schema_plan import ToolSchemaPolicy, resolve_tool_schema_policy
 from model_settings.adapters import AdapterRegistry
 from model_settings.models import CapabilityProbe, ModelConnection, ModelProfile, ModelRoute
 from model_settings.secrets import SecretStore
@@ -36,6 +37,7 @@ class FrozenModelRoute:
     provider_key: str
     lease_key: str
     prompt_cache_policy: ProviderCachePolicy
+    tool_schema_policy: ToolSchemaPolicy
     connection_name: str = ""
     model_display_name: str = ""
 
@@ -53,6 +55,7 @@ class FrozenModelRoute:
             "model_runtime_id": self.runtime_id,
             "lease_key": self.lease_key,
             "prompt_cache_policy": self.prompt_cache_policy.to_dict(),
+            "tool_schema_policy": self.tool_schema_policy.to_dict(),
         }
         if self.connection_name:
             metadata["connection_name"] = self.connection_name
@@ -140,6 +143,7 @@ class ProviderManager:
             provider_key=key,
             lease_key=lease_key,
             prompt_cache_policy=prompt_cache_policy,
+            tool_schema_policy=resolve_tool_schema_policy(profile),
             connection_name=connection.name,
             model_display_name=profile.display_name,
         )

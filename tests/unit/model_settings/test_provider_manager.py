@@ -157,6 +157,35 @@ async def test_session_cache_policies_do_not_overwrite_each_other(
 
 
 @pytest.mark.asyncio
+async def test_tool_schema_policy_is_frozen_from_profile_capability(
+    tmp_path: Path,
+) -> None:
+    _store, settings, manager, _connection, _profile = setup(
+        tmp_path,
+        capabilities_json={
+            "tool_schema": {
+                "protocols": {
+                    "chat_completions": {
+                        "mode": "allowed_tools",
+                        "allowed_tools_field": "allowed_tools",
+                    },
+                },
+            },
+        },
+    )
+
+    frozen = manager.freeze(
+        settings,
+        session_key="web:alpha",
+        requested=ModelRoute("one", "reasoner"),
+    )
+
+    assert frozen.tool_schema_policy.mode.value == "allowed_tools"
+    assert frozen.tool_schema_policy.allowed_tools_field == "allowed_tools"
+    await manager.close()
+
+
+@pytest.mark.asyncio
 async def test_frozen_route_keeps_original_provider_after_connection_update(tmp_path: Path) -> None:
     store, settings, manager, connection, _profile = setup(tmp_path)
     first = manager.freeze(

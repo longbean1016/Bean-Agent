@@ -142,6 +142,18 @@ class ToolRegistry:
             if (meta := self._metadata.get(name)) is not None and meta.always_on
         ]
 
+    def get_registered_order(
+        self,
+        allowed_names: set[str] | None = None,
+    ) -> list[str]:
+        """按注册顺序返回可用工具，供稳定 Schema Plan 使用。"""
+
+        return [
+            name
+            for name in self._tools
+            if allowed_names is None or name in allowed_names
+        ]
+
     def get_tool_names_by_source(self, source_type: str, source_name: str) -> list[str]:
         """按注册顺序返回同一来源的工具，供外部服务整体卸载。"""
 
