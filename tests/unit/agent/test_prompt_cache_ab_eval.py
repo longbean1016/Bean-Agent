@@ -17,6 +17,12 @@ from tests.performance.prompt_cache_ab import (
     load_codex_runtime_config,
     summarize_variant,
 )
+from tests.performance.prompt_cache_scenarios import (
+    SCENARIOS,
+    TOOLS,
+    _frame,
+    _tool_schema_hash,
+)
 
 
 def _row(
@@ -161,3 +167,23 @@ env_key = "EVAL_KEY"
 
     assert config.model == "model-a"
     assert config.api_key == "secret"
+
+
+def test_scenario_frames_include_full_context_only_for_baseline() -> None:
+    full = _frame("dynamic_large", turn=2, full=True)
+    delta = _frame("dynamic_large", turn=2, full=False)
+
+    assert len(full) > len(delta)
+    assert "Stable dynamic context section" in full
+    assert "Stable dynamic context section" not in delta
+
+
+def test_scenario_matrix_has_stable_tool_schema_and_required_cases() -> None:
+    assert SCENARIOS == (
+        "dynamic_large",
+        "tool_schema_stable",
+        "compaction_recovery",
+        "client_resume",
+    )
+    assert _tool_schema_hash(TOOLS) == _tool_schema_hash(list(TOOLS))
+    assert _tool_schema_hash(TOOLS) != _tool_schema_hash(list(reversed(TOOLS)))
