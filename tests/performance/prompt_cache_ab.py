@@ -23,6 +23,13 @@ from typing import Any
 from openai import AsyncOpenAI
 
 
+STABLE_PREFIX = (
+    "This is a stable prompt-cache evaluation prefix. "
+    "It contains harmless deterministic documentation text used only to measure provider cache usage. "
+    "The same prefix must remain byte-for-byte identical across requests. "
+) * 220
+
+
 @dataclass(frozen=True, slots=True)
 class CodexRuntimeConfig:
     provider_key: str
@@ -289,6 +296,13 @@ async def _send_responses(
     return await client.responses.create(**kwargs)
 
 
+def _stable_instructions() -> str:
+    return (
+        STABLE_PREFIX
+        + "\nYou are a deterministic evaluation target. Answer briefly."
+    )
+
+
 def _responses_usage(response: Any) -> UsageSnapshot:
     usage = getattr(response, "usage", None)
     if usage is None:
@@ -369,10 +383,7 @@ async def run_pilot(
                     response = await _send_responses(
                         client,
                         config=config,
-                        instructions=(
-                            "You are a deterministic evaluation target. "
-                            "Answer briefly."
-                        ),
+                        instructions=_stable_instructions(),
                         input_items=input_items,
                         cache_key=cache_key,
                     )
