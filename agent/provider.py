@@ -752,74 +752,474 @@ class ChatCompletionsWireAdapter:
         request: dict[str, Any],
         runtime: WireRuntimeOptions,
     ) -> Any:
-        """执行同一协议的有限重试，不按错误结果切换 Wire API。"""
-
-        _save_llm_payload_snapshot(
-            request,
-            enabled=runtime.payload_snapshot_enabled,
+        return await _create_response_with_retry(
+            request=request,
+            runtime=runtime,
+            create=lambda: client.chat.completions.create(**request),
         )
-        last_error: Exception | None = None
-        for attempt in range(runtime.max_retries + 1):
+
+
+class ResponsesWireAdapter:
+    """使用完整类型化 input 调用 Responses，不依赖服务端响应延续。"""
+
+    protocol = "responses"
+
+    async def send(
+        self,
+        *,
+        client: Any,
+        strategy: ProviderStrategy,
+        request: WireAPIRequest,
+        runtime: WireRuntimeOptions,
+        on_content_delta: StreamCallback | None,
+        on_usage: UsageCallback | None,
+        on_request: RequestObserver | None,
+    ) -> LLMResponse:
+        merged_messages = list(request.messages)
+        if request.system_prompt and not (
+            merged_messages and merged_messages[0].get("role") == "system"
+        ):
+            merged_messages.insert(
+                0,
+                {"role": "system", "content": request.system_prompt},
+            )
+        merged_messages = _merge_leading_system_messages(merged_messages)
+        instructions, input_items = _responses_input_items(merged_messages)
+        converted_tools = _responses_tools(request.tools or [])
+
+        body = _responses_extra_body(
+            strategy,
+            request.extra_body,
+            model_id=request.model,
+            disable_thinking=request.disable_thinking,
+        )
+        body.update({
+            "model": request.model,
+            "input": input_items,
+            "max_output_tokens": request.max_tokens,
+        })
+        if instructions:
+            body["instructions"] = instructions
+        if converted_tools:
+            body["tools"] = converted_tools
+            body["tool_choice"] = request.tool_choice
+
+        if on_request is not None:
             try:
-                return await asyncio.wait_for(
-                    client.chat.completions.create(**request),
-                    timeout=runtime.request_timeout_s,
+                observed = (
+                    [{"role": "system", "content": instructions}]
+                    if instructions else []
                 )
+                observed.extend(input_items)
+                on_request(observed, converted_tools)
             except Exception as error:
-                last_error = error
-                logger.warning(
-                    "LLM 请求失败 model=%s stream=%s base_url=%s tools=%d error=%s",
-                    request.get("model"),
-                    bool(request.get("stream")),
-                    runtime.base_url,
-                    len(request.get("tools") or []),
-                    type(error).__name__,
+                # 诊断失败不能改变真实模型请求。
+                logger.warning("LLM 请求诊断回调失败 error=%s", error)
+
+        if on_content_delta is not None:
+            return await self._stream(
+                client=client,
+                body=body,
+                runtime=runtime,
+                on_content_delta=on_content_delta,
+                on_usage=on_usage,
+            )
+        response = await _create_response_with_retry(
+            request=body,
+            runtime=runtime,
+            create=lambda: client.responses.create(**body),
+        )
+        usage = _extract_responses_usage(_get_field(response, "usage"))
+        await ChatCompletionsWireAdapter._notify_usage(on_usage, usage)
+        output = _get_field(response, "output")
+        if not isinstance(output, list):
+            raise WireProtocolError("Responses 响应不包含 output 列表")
+        return _parse_responses_output(output, usage)
+
+    async def _stream(
+        self,
+        *,
+        client: Any,
+        body: dict[str, Any],
+        runtime: WireRuntimeOptions,
+        on_content_delta: StreamCallback,
+        on_usage: UsageCallback | None,
+    ) -> LLMResponse:
+        stream_request = {**body, "stream": True}
+        stream = await _create_response_with_retry(
+            request=stream_request,
+            runtime=runtime,
+            create=lambda: client.responses.create(**stream_request),
+        )
+        iterator = aiter(stream)
+        content_parts: list[str] = []
+        thinking_parts: list[str] = []
+        tool_arguments: dict[str, str] = {}
+        completed_items: list[Any] = []
+        usage: ProviderUsage | None = None
+        completed_output: list[Any] | None = None
+
+        while True:
+            try:
+                event = await asyncio.wait_for(
+                    anext(iterator),
+                    timeout=runtime.stream_idle_timeout_s,
                 )
-                if self._is_safety_error(error):
-                    raise ContentSafetyError(str(error)) from error
-                if self._is_context_length_error(error):
-                    raise ContextLengthError(str(error)) from error
+            except StopAsyncIteration:
+                break
 
-                exhausted = attempt >= runtime.max_retries
-                if exhausted or not self._is_retryable(error):
-                    raise WireTransportError(
-                        str(error),
-                        status_code=getattr(error, "status_code", None),
-                    ) from error
-                wait_seconds = min(8.0, 1.0 * (2**attempt))
-                logger.warning(
-                    "LLM 请求暂时失败，将重试 attempt=%d/%d wait=%.1fs error=%s",
-                    attempt + 1,
-                    runtime.max_retries + 1,
-                    wait_seconds,
-                    type(error).__name__,
-                )
-                await asyncio.sleep(wait_seconds)
+            event_type = str(_get_field(event, "type") or "")
+            if event_type in {"error", "response.failed"}:
+                raise _responses_event_error(event)
+            if event_type in {
+                "response.output_text.delta",
+                "response.refusal.delta",
+            }:
+                delta = _optional_text(_get_field(event, "delta")) or ""
+                if delta:
+                    content_parts.append(delta)
+                    await on_content_delta({"content_delta": delta})
+                continue
+            if event_type in {
+                "response.reasoning_summary_text.delta",
+                "response.reasoning_text.delta",
+            }:
+                delta = _optional_text(_get_field(event, "delta")) or ""
+                if delta:
+                    thinking_parts.append(delta)
+                    await on_content_delta({"thinking_delta": delta})
+                continue
+            if event_type == "response.function_call_arguments.delta":
+                item_id = str(_get_field(event, "item_id") or "")
+                piece = str(_get_field(event, "delta") or "")
+                if item_id and piece:
+                    tool_arguments[item_id] = (
+                        tool_arguments.get(item_id, "") + piece
+                    )
+                continue
+            if event_type == "response.output_item.done":
+                item = _get_field(event, "item")
+                if item is not None:
+                    completed_items.append(item)
+                continue
+            if event_type == "response.completed":
+                response = _get_field(event, "response")
+                usage = _extract_responses_usage(_get_field(response, "usage"))
+                await ChatCompletionsWireAdapter._notify_usage(on_usage, usage)
+                output = _get_field(response, "output")
+                if isinstance(output, list):
+                    completed_output = output
+                continue
+            if event_type == "response.incomplete":
+                raise WireProtocolError("Responses 响应未完整生成")
 
-        raise RuntimeError("LLM 请求在未返回结果的情况下结束") from last_error
+        if completed_output is not None:
+            parsed = _parse_responses_output(completed_output, usage)
+            if not parsed.content and content_parts:
+                parsed.content = "".join(content_parts).strip() or None
+            return parsed
 
-    @staticmethod
-    def _is_context_length_error(error: Exception) -> bool:
-        text = str(error).lower()
-        return any(keyword in text for keyword in _CONTEXT_LENGTH_KEYWORDS)
+        tool_calls: list[ToolCall] = []
+        for item in completed_items:
+            if str(_get_field(item, "type") or "") != "function_call":
+                continue
+            item_id = str(_get_field(item, "id") or "")
+            arguments = _optional_text(_get_field(item, "arguments"))
+            if arguments is None:
+                arguments = tool_arguments.get(item_id, "{}")
+            tool_calls.append(ToolCall(
+                id=str(_get_field(item, "call_id") or ""),
+                name=str(_get_field(item, "name") or ""),
+                arguments=_parse_arguments(arguments or "{}"),
+            ))
 
-    @staticmethod
-    def _is_safety_error(error: Exception) -> bool:
-        text = str(error)
-        return any(code in text for code in _SAFETY_ERROR_CODES)
+        content = "".join(content_parts).strip() or None
+        thinking = "".join(thinking_parts).strip() or None
+        if content is None and thinking is None and not tool_calls:
+            raise WireProtocolError("Responses 流未返回可用输出")
+        return LLMResponse(
+            content=content,
+            tool_calls=tool_calls,
+            thinking=thinking,
+            cache_prompt_tokens=(usage.prompt_tokens_total if usage else None),
+            cache_hit_tokens=(usage.cache_read_tokens if usage else None),
+            usage=usage,
+        )
 
-    @staticmethod
-    def _is_retryable(error: Exception) -> bool:
-        if isinstance(error, (TimeoutError, asyncio.TimeoutError)):
-            return True
-        if getattr(error, "status_code", None) in _RETRYABLE_STATUS_CODES:
-            return True
-        text = str(error).lower()
-        return any(keyword in text for keyword in _RETRYABLE_KEYWORDS)
+
+def _responses_input_items(
+    messages: list[dict[str, Any]],
+) -> tuple[str, list[dict[str, Any]]]:
+    """把统一消息投影为 Responses 的完整 input item 序列。"""
+
+    instructions: list[str] = []
+    items: list[dict[str, Any]] = []
+    for message in messages:
+        role = str(message.get("role") or "")
+        content = message.get("content")
+        if role in {"system", "developer"} and isinstance(content, str):
+            instructions.append(content)
+            continue
+        if role in {"user", "developer"}:
+            items.append({
+                "role": role,
+                "content": _responses_message_content(content),
+            })
+            continue
+        if role == "assistant":
+            text = _optional_text(content)
+            if text:
+                items.append({"role": "assistant", "content": text})
+            for call in message.get("tool_calls") or []:
+                function = dict(_get_field(call, "function") or {})
+                items.append({
+                    "type": "function_call",
+                    "call_id": str(
+                        _get_field(call, "id")
+                        or _get_field(call, "call_id")
+                        or ""
+                    ),
+                    "name": str(function.get("name") or ""),
+                    "arguments": str(function.get("arguments") or "{}"),
+                })
+            continue
+        if role == "tool":
+            items.append({
+                "type": "function_call_output",
+                "call_id": str(message.get("tool_call_id") or ""),
+                "output": str(content or ""),
+            })
+            continue
+        raise WireProtocolError(f"Responses 不支持消息 role: {role or '<empty>'}")
+    return "\n\n".join(part for part in instructions if part), items
+
+
+def _responses_message_content(content: object) -> str | list[dict[str, Any]]:
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return str(content or "")
+    converted: list[dict[str, Any]] = []
+    for block in content:
+        if not isinstance(block, dict):
+            continue
+        block_type = str(block.get("type") or "")
+        if block_type in {"text", "input_text"}:
+            converted.append({
+                "type": "input_text",
+                "text": str(block.get("text") or ""),
+            })
+            continue
+        if block_type in {"image_url", "input_image"}:
+            image = block.get("image_url")
+            image_url = image.get("url") if isinstance(image, dict) else image
+            converted.append({
+                "type": "input_image",
+                "image_url": str(image_url or ""),
+            })
+            continue
+        raise WireProtocolError(f"Responses 不支持内容类型: {block_type}")
+    return converted
+
+
+def _responses_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    converted: list[dict[str, Any]] = []
+    for tool in tools:
+        function = tool.get("function")
+        if isinstance(function, dict):
+            item = {
+                "type": "function",
+                "name": str(function.get("name") or ""),
+                "description": str(function.get("description") or ""),
+                "parameters": dict(function.get("parameters") or {}),
+            }
+            if "strict" in function:
+                item["strict"] = function["strict"]
+            converted.append(item)
+        else:
+            converted.append(dict(tool))
+    return converted
+
+
+def _responses_extra_body(
+    strategy: ProviderStrategy,
+    extra_body: dict[str, Any],
+    *,
+    model_id: str,
+    disable_thinking: bool,
+) -> dict[str, Any]:
+    body = dict(extra_body)
+    effort = body.pop("reasoning_effort", None)
+    _drop_thinking_keys(body)
+    if not disable_thinking and effort:
+        normalized = strategy.normalize_effort(model_id, str(effort))
+        if normalized:
+            body["reasoning"] = {"effort": normalized}
+    return body
+
+
+def _extract_responses_usage(usage: Any) -> ProviderUsage | None:
+    if usage is None:
+        return None
+    input_tokens = _coerce_int(_get_field(usage, "input_tokens"))
+    details = _get_field(usage, "input_tokens_details")
+    read = _coerce_int(_get_field(details, "cached_tokens")) or 0
+    write = _coerce_int(_get_field(details, "cache_write_tokens")) or 0
+    output = _coerce_int(_get_field(usage, "output_tokens")) or 0
+    if input_tokens is None:
+        return None
+    total = max(0, input_tokens)
+    return ProviderUsage(
+        uncached_input_tokens=max(0, total - read - write),
+        cache_read_tokens=max(0, read),
+        cache_write_tokens=max(0, write),
+        output_tokens=max(0, output),
+        prompt_tokens_total=total,
+    )
+
+
+def _parse_responses_output(
+    output: list[Any],
+    usage: ProviderUsage | None,
+) -> LLMResponse:
+    content_parts: list[str] = []
+    thinking_parts: list[str] = []
+    tool_calls: list[ToolCall] = []
+    recognized = False
+    for item in output:
+        item_type = str(_get_field(item, "type") or "")
+        if item_type == "message":
+            recognized = True
+            for block in _get_field(item, "content") or []:
+                block_type = str(_get_field(block, "type") or "")
+                text = _get_field(block, "text")
+                if block_type == "output_text" and text is not None:
+                    content_parts.append(str(text))
+                elif block_type == "refusal":
+                    refusal = _get_field(block, "refusal")
+                    if refusal is not None:
+                        content_parts.append(str(refusal))
+            continue
+        if item_type == "function_call":
+            recognized = True
+            tool_calls.append(ToolCall(
+                id=str(_get_field(item, "call_id") or ""),
+                name=str(_get_field(item, "name") or ""),
+                arguments=_parse_arguments(
+                    str(_get_field(item, "arguments") or "{}")
+                ),
+            ))
+            continue
+        if item_type == "reasoning":
+            recognized = True
+            for part in _get_field(item, "summary") or []:
+                text = _get_field(part, "text")
+                if text is not None:
+                    thinking_parts.append(str(text))
+            for part in _get_field(item, "content") or []:
+                text = _get_field(part, "text")
+                if text is not None:
+                    thinking_parts.append(str(text))
+    if not recognized:
+        raise WireProtocolError("Responses 响应不包含可用 output item")
+    return LLMResponse(
+        content="".join(content_parts).strip() or None,
+        tool_calls=tool_calls,
+        thinking="".join(thinking_parts).strip() or None,
+        cache_prompt_tokens=(usage.prompt_tokens_total if usage else None),
+        cache_hit_tokens=(usage.cache_read_tokens if usage else None),
+        usage=usage,
+    )
+
+
+def _responses_event_error(event: Any) -> Exception:
+    error = _get_field(event, "error")
+    if error is None:
+        error = _get_field(_get_field(event, "response"), "error")
+    code = str(_get_field(error, "code") or "")
+    message = str(_get_field(error, "message") or "")
+    text = f"{code} {message}".strip() or "Responses 请求失败"
+    lowered = text.lower()
+    if any(keyword in lowered for keyword in _CONTEXT_LENGTH_KEYWORDS):
+        return ContextLengthError(message or text)
+    if any(item in text for item in _SAFETY_ERROR_CODES):
+        return ContentSafetyError(message or text)
+    return WireProtocolError(text)
+
+
+async def _create_response_with_retry(
+    *,
+    request: dict[str, Any],
+    runtime: WireRuntimeOptions,
+    create: Callable[[], Awaitable[Any]],
+) -> Any:
+    """在同一 Wire API 内有限重试，错误结果绝不触发协议切换。"""
+
+    _save_llm_payload_snapshot(
+        request,
+        enabled=runtime.payload_snapshot_enabled,
+    )
+    last_error: Exception | None = None
+    for attempt in range(runtime.max_retries + 1):
+        try:
+            return await asyncio.wait_for(
+                create(),
+                timeout=runtime.request_timeout_s,
+            )
+        except Exception as error:
+            last_error = error
+            logger.warning(
+                "LLM 请求失败 model=%s stream=%s base_url=%s tools=%d error=%s",
+                request.get("model"),
+                bool(request.get("stream")),
+                runtime.base_url,
+                len(request.get("tools") or []),
+                type(error).__name__,
+            )
+            if _is_safety_error(error):
+                raise ContentSafetyError(str(error)) from error
+            if _is_context_length_error(error):
+                raise ContextLengthError(str(error)) from error
+            exhausted = attempt >= runtime.max_retries
+            if exhausted or not _is_retryable(error):
+                raise WireTransportError(
+                    str(error),
+                    status_code=getattr(error, "status_code", None),
+                ) from error
+            wait_seconds = min(8.0, 1.0 * (2**attempt))
+            logger.warning(
+                "LLM 请求暂时失败，将重试 attempt=%d/%d wait=%.1fs error=%s",
+                attempt + 1,
+                runtime.max_retries + 1,
+                wait_seconds,
+                type(error).__name__,
+            )
+            await asyncio.sleep(wait_seconds)
+    raise RuntimeError("LLM 请求在未返回结果的情况下结束") from last_error
+
+
+def _is_context_length_error(error: Exception) -> bool:
+    text = str(error).lower()
+    return any(keyword in text for keyword in _CONTEXT_LENGTH_KEYWORDS)
+
+
+def _is_safety_error(error: Exception) -> bool:
+    text = str(error)
+    return any(code in text for code in _SAFETY_ERROR_CODES)
+
+
+def _is_retryable(error: Exception) -> bool:
+    if isinstance(error, (TimeoutError, asyncio.TimeoutError)):
+        return True
+    if getattr(error, "status_code", None) in _RETRYABLE_STATUS_CODES:
+        return True
+    text = str(error).lower()
+    return any(keyword in text for keyword in _RETRYABLE_KEYWORDS)
 
 
 _WIRE_ADAPTERS: dict[str, type[WireAPIAdapter]] = {
     ChatCompletionsWireAdapter.protocol: ChatCompletionsWireAdapter,
+    ResponsesWireAdapter.protocol: ResponsesWireAdapter,
 }
 
 

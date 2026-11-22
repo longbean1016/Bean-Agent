@@ -59,6 +59,25 @@ def test_unsupported_wire_api_is_rejected_before_provider_creation(tmp_path: Pat
 
 
 @pytest.mark.asyncio
+async def test_responses_protocol_is_frozen_from_model_profile(tmp_path: Path) -> None:
+    _store, settings, manager, _connection, _profile = setup(
+        tmp_path,
+        protocol="responses",
+    )
+
+    frozen = manager.freeze(
+        settings,
+        session_key="web:responses",
+        requested=ModelRoute("one", "reasoner"),
+    )
+    lease = await manager.acquire(frozen.metadata())
+
+    assert lease.provider.wire_api == "responses"
+    await manager.release(lease)
+    await manager.close()
+
+
+@pytest.mark.asyncio
 async def test_frozen_route_keeps_original_provider_after_connection_update(tmp_path: Path) -> None:
     store, settings, manager, connection, _profile = setup(tmp_path)
     first = manager.freeze(
