@@ -36,9 +36,11 @@ def test_register_all_without_optional_services_exposes_base_tools(
     )
 
     assert registry.get_registered_names() == {
-        "tool_search", "shell", "read_file", "write_file", "edit_file", "list_dir",
+        "tool_search", "tool_dispatch", "shell", "read_file", "write_file",
+        "edit_file", "list_dir",
         "web_search", "web_fetch",
     }
+    assert "tool_dispatch" not in registry.get_always_on_names()
 
 
 def test_register_all_adds_session_and_only_profile_enabled_memory_tools(

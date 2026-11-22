@@ -11,6 +11,22 @@ from tools.registry import ToolRegistry
 TOOL_DISPATCH_NAME = "tool_dispatch"
 
 
+def resolve_dispatch_arguments(
+    arguments: dict[str, Any],
+) -> tuple[str, dict[str, Any]] | None:
+    """解析调度包装参数；非法形状留给调度工具返回稳定错误。"""
+
+    target_name = str(arguments.get("name") or "").strip()
+    if not target_name:
+        return None
+    target_arguments = arguments.get("arguments")
+    if target_arguments is None:
+        target_arguments = {}
+    if not isinstance(target_arguments, dict):
+        return None
+    return target_name, target_arguments
+
+
 class ToolDispatchTool(Tool):
     """把动态目标工具折叠到单个稳定工具定义之后。"""
 
@@ -118,4 +134,8 @@ class ToolDispatchTool(Tool):
         return f"错误：{message}"
 
 
-__all__ = ["TOOL_DISPATCH_NAME", "ToolDispatchTool"]
+__all__ = [
+    "TOOL_DISPATCH_NAME",
+    "ToolDispatchTool",
+    "resolve_dispatch_arguments",
+]
