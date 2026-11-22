@@ -240,6 +240,7 @@ class ReferenceContext:
     history_prefix_hash: str
     shell_environment_baseline: str
     tool_schema: dict[str, Any]
+    cache_domain: dict[str, Any]
 
 
 def encode_reference_context(
@@ -248,8 +249,9 @@ def encode_reference_context(
     history_messages: list[dict[str, Any]],
     shell_environment_baseline: str,
     tool_schema: dict[str, Any],
+    cache_domain: dict[str, Any],
 ) -> dict[str, Any]:
-    """生成可持久化 Reference Context；只保存结构状态和敏感度较低的指纹。"""
+    """生成可持久化 Reference Context，包含恢复所需的动态 section 文本。"""
 
     return {
         "version": 1,
@@ -259,6 +261,7 @@ def encode_reference_context(
         "history_prefix_hash": history_prefix_hash(history_messages),
         "shell_environment_baseline": str(shell_environment_baseline or ""),
         "tool_schema": dict(tool_schema),
+        "cache_domain": dict(cache_domain),
         "sections": [
             {
                 "name": section.name,
@@ -280,7 +283,11 @@ def decode_reference_context(
 
     if not isinstance(payload, dict):
         return None, "reference_missing"
-    if int(payload.get("version") or 0) != 1:
+    try:
+        version = int(payload.get("version") or 0)
+    except (TypeError, ValueError):
+        return None, "reference_corrupt"
+    if version != 1:
         return None, "reference_version_mismatch"
     if str(payload.get("session_key") or "") != session_key:
         return None, "reference_session_mismatch"
@@ -316,6 +323,7 @@ def decode_reference_context(
             order,
         ))
     tool_schema = payload.get("tool_schema")
+    cache_domain = payload.get("cache_domain")
     snapshot = ContextSnapshot(
         session_key=session_key,
         generation=generation,
@@ -331,6 +339,11 @@ def decode_reference_context(
             payload.get("shell_environment_baseline") or ""
         ),
         tool_schema=dict(tool_schema) if isinstance(tool_schema, dict) else {},
+        cache_domain=(
+            dict(cache_domain)
+            if isinstance(cache_domain, dict)
+            else {}
+        ),
     ), "ok"
 
 
