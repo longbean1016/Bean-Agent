@@ -593,7 +593,12 @@ def normalize_base_url(value: Any) -> str:
 
 def _model_overrides(values: dict[str, Any]) -> dict[str, Any]:
     result: dict[str, Any] = {}
-    for key in ("display_name", "context_window", "max_output_tokens", "supports_tools", "supports_vision", "supports_reasoning", "reasoning_options", "adapter"):
+    for key in (
+        "display_name", "context_window", "max_output_tokens",
+        "supports_tools", "supports_vision", "supports_reasoning",
+        "reasoning_options", "adapter", "protocol",
+        "capabilities_json", "prompt_cache",
+    ):
         if key not in values:
             continue
         value = values[key]
@@ -603,6 +608,14 @@ def _model_overrides(values: dict[str, Any]) -> dict[str, Any]:
                 raise ModelSettingsValidationError(f"{key} 必须大于 0")
         elif key == "adapter":
             value = _adapter(value)
+        elif key == "protocol":
+            value = str(value or "chat_completions").strip()
+            if value not in {"chat_completions", "responses"}:
+                raise ModelSettingsValidationError("Wire API 无效")
+        elif key in {"capabilities_json", "prompt_cache"}:
+            if not isinstance(value, dict):
+                raise ModelSettingsValidationError(f"{key} 必须是对象")
+            value = dict(value)
         elif key == "reasoning_options":
             if not isinstance(value, list) or any(str(item) not in REASONING_EFFORTS for item in value):
                 raise ModelSettingsValidationError("推理选项无效")

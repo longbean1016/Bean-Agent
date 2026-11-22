@@ -48,7 +48,7 @@ def test_startup_refresh_returns_catalog_capacity_for_existing_connection(tmp_pa
         assert profile["model_id"] == "deepseek-flash"
         assert profile["context_window"] == 1_000_000
         frozen = runtime.provider_manager.freeze(runtime.model_settings, session_key="web:s", requested=None)
-        provider = runtime.provider_manager._providers[frozen.cache_key]
+        provider = runtime.provider_manager._providers[frozen.provider_key]
         assert provider.context_window == profile["context_window"]
         assert provider.context_window_source == profile["metadata_source"]
         assert provider.max_tokens == 8192

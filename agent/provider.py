@@ -562,14 +562,14 @@ class ChatCompletionsWireAdapter:
 
         wire_request = strategy.build_request(
             wire_request,
-            # 单次调用参数覆盖全局配置；复制后策略不能修改 Provider 的配置字典。
-            dict(request.extra_body),
+            # 缓存字段只能由能力策略生成；配置里的同名字段不能绕过能力门控。
+            _without_provider_cache_fields(request.extra_body),
             model_id=request.model,
             disable_thinking=request.disable_thinking,
         )
         if request.prompt_cache_policy is not None:
             wire_request.update(
-                dict(request.prompt_cache_policy.request_fields)
+                request.prompt_cache_policy.safe_request_fields
             )
         if on_request is not None:
             try:
@@ -811,7 +811,7 @@ class ResponsesWireAdapter:
             body["tools"] = converted_tools
             body["tool_choice"] = _responses_tool_choice(request.tool_choice)
         if request.prompt_cache_policy is not None:
-            body.update(dict(request.prompt_cache_policy.request_fields))
+            body.update(request.prompt_cache_policy.safe_request_fields)
 
         if on_request is not None:
             try:
@@ -1098,7 +1098,7 @@ def _responses_extra_body(
     model_id: str,
     disable_thinking: bool,
 ) -> dict[str, Any]:
-    body = dict(extra_body)
+    body = _without_provider_cache_fields(extra_body)
     effort = body.pop("reasoning_effort", None)
     _drop_thinking_keys(body)
     # 服务端响应延续是独立能力位；首期始终依赖完整本地 input。
@@ -1108,6 +1108,21 @@ def _responses_extra_body(
         if normalized:
             body["reasoning"] = {"effort": normalized}
     return body
+
+
+def _without_provider_cache_fields(fields: dict[str, Any]) -> dict[str, Any]:
+    """剥离未受能力策略批准的缓存字段，避免兼容参数静默进入协议。"""
+
+    return {
+        key: value
+        for key, value in fields.items()
+        if key not in {
+            "prompt_cache_key",
+            "prompt_cache_retention",
+            "cache_control",
+            "previous_response_id",
+        }
+    }
 
 
 def _extract_responses_usage(usage: Any) -> ProviderUsage | None:
