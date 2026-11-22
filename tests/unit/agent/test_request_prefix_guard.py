@@ -165,12 +165,19 @@ async def test_pipeline_logs_history_shortened_for_final_provider_prefix(
         {"role": "assistant", "content": "第一段"},
         {"role": "assistant", "content": "第二段"},
     ]
+    storage: dict[str, dict[str, Any]] = {}
+
+    async def save_reference(session_key: str, value: dict[str, Any]):
+        storage[session_key] = deepcopy(value)
+        return value
+
     provider = SnapshotProvider()
     pipeline = _pipeline(
         provider,
         tmp_path,
         history=history,
         memory=GuardMemory(),
+        reference_context_writer=save_reference,
     )
 
     await pipeline.process(
@@ -198,6 +205,9 @@ async def test_pipeline_logs_history_shortened_for_final_provider_prefix(
         )
     ]
     assert len(second_frames) == 1
+    assert storage["web:prefix"]["history_prefix_count"] == (
+        len(rebuilt_request.messages) - 1
+    )
     first_epoch, first_reason = _reason_rows(tmp_path)[0]
     second_epoch, second_reason = _reason_rows(tmp_path)[1]
     assert first_reason == "initial"
@@ -215,6 +225,7 @@ async def test_pipeline_logs_history_shortened_for_final_provider_prefix(
         ("stable_prefix", "stable_prefix_changed"),
         ("generation", "generation_changed"),
         ("cache_policy", "cache_policy_changed"),
+        ("options", "request_options_changed"),
         ("input", "input_mismatch"),
     ],
 )
@@ -270,6 +281,8 @@ async def test_pipeline_classifies_final_request_domain_invalidation(
             cache_key="key-b",
             request_fields={"prompt_cache_key": "key-b"},
         )
+    elif change == "options":
+        provider.max_tokens = 120
     elif change == "input":
         history[0]["content"] = "被改写的历史"
 
@@ -286,6 +299,9 @@ async def test_pipeline_classifies_final_request_domain_invalidation(
 
     _, reason = _reason_rows(tmp_path)[1]
     assert reason == expected_reason
+    assert len(provider.requests) == (
+        3 if change in {"cache_policy", "options", "input"} else 2
+    )
 
 
 @pytest.mark.asyncio
@@ -364,6 +380,72 @@ async def test_restart_restores_final_request_prefix_guard_state(
     assert second_provider.requests[0].messages[:len(first_provider.requests[0].messages)] == (
         first_provider.requests[0].messages
     )
+    request_guard = storage["web:guard-restart"]["request_guard"]
+    assert all(
+        len(fingerprint) == 64
+        for fingerprint in request_guard["message_fingerprints"]
+    )
+    assert "第一问" not in json.dumps(request_guard, ensure_ascii=False)
+
+
+@pytest.mark.asyncio
+async def test_reference_without_request_guard_forces_full_snapshot(
+    tmp_path: Path,
+) -> None:
+    storage: dict[str, dict[str, Any]] = {}
+    history: list[dict[str, Any]] = []
+
+    async def load_reference(session_key: str):
+        value = storage.get(session_key)
+        return deepcopy(value) if value is not None else None
+
+    async def save_reference(session_key: str, value: dict[str, Any]):
+        storage[session_key] = deepcopy(value)
+        return value
+
+    first_provider = SnapshotProvider()
+    first_pipeline = _pipeline(
+        first_provider,
+        tmp_path,
+        history=history,
+        memory=GuardMemory(),
+        reference_context_loader=load_reference,
+        reference_context_writer=save_reference,
+    )
+    await first_pipeline.process(
+        InboundMessage("web", "u", "guard-legacy", "第一问"),
+        turn_id="guard-legacy-1",
+    )
+    storage["web:guard-legacy"].pop("request_guard")
+    _advance_history(history, first_provider.requests[0], "回答")
+
+    second_provider = SnapshotProvider()
+    second_pipeline = _pipeline(
+        second_provider,
+        tmp_path,
+        history=history,
+        memory=GuardMemory(),
+        reference_context_loader=load_reference,
+        reference_context_writer=save_reference,
+    )
+    await second_pipeline.process(
+        InboundMessage("web", "u", "guard-legacy", "第二问"),
+        turn_id="guard-legacy-2",
+    )
+
+    _, reason = _reason_rows(tmp_path)[1]
+    assert reason == "reference_missing"
+    second_frames = [
+        item
+        for item in second_provider.requests[0].messages
+        if (
+            item.get("role") == "user"
+            and str(item.get("content") or "").startswith(
+                '<system-reminder data-system-context-frame="true">'
+            )
+        )
+    ]
+    assert len(second_frames) == 2
 
 
 @pytest.mark.asyncio

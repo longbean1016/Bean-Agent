@@ -146,6 +146,41 @@ async def test_responses_request_observer_sees_final_request_domain() -> None:
 
 
 @pytest.mark.asyncio
+async def test_responses_request_observer_sees_final_stream_payload() -> None:
+    stream = _Stream(
+        _ns(type="response.output_text.delta", delta="完成"),
+        _ns(
+            type="response.completed",
+            response=_ns(
+                output=[
+                    _ns(
+                        type="message",
+                        role="assistant",
+                        content=[_ns(type="output_text", text="完成")],
+                    )
+                ],
+                usage=None,
+            ),
+        ),
+    )
+    client = _Client(stream)
+    provider = _provider(client)
+    observed: list[object] = []
+
+    async def collect(_delta: dict[str, str]) -> None:
+        return None
+
+    await provider.chat(
+        [{"role": "user", "content": "问题"}],
+        on_content_delta=collect,
+        on_request=observed.append,
+    )
+
+    assert observed[0].properties["stream"] is True
+    assert client.responses.calls[0]["stream"] is True
+
+
+@pytest.mark.asyncio
 async def test_responses_request_uses_full_typed_input_and_tools() -> None:
     response = _ns(
         output=[

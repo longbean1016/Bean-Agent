@@ -62,6 +62,8 @@ from agent.provider import (
     ProviderRequestSnapshot,
     ProviderUsage,
     RequestPrefixGuardRejected,
+    WireProtocolError,
+    WireTransportError,
 )
 from agent.provider_cache import ProviderCachePolicy
 from agent.skills import SkillSnapshotView, SkillsLoader, collect_skill_mentions
@@ -427,13 +429,20 @@ class Pipeline:
                     else CacheInvalidationReason.INPUT_MISMATCH
                 ),
             )
+        guard_restored = self._prompt_cache_diagnostics.restore_state(
+            session_key,
+            reference.request_guard,
+        )
+        if not guard_restored:
+            self._context_snapshots.clear(session_key)
+            logger.warning(
+                "Reference Context 缺少请求前缀锚点 session=%s",
+                session_key,
+            )
+            return None, CacheInvalidationReason.REFERENCE_MISSING
         self._context_snapshots.restore(reference.snapshot)
         self._shell_environment_baselines[session_key] = (
             reference.shell_environment_baseline
-        )
-        self._prompt_cache_diagnostics.restore_state(
-            session_key,
-            reference.request_guard,
         )
         return reference, None
 
@@ -1438,11 +1447,19 @@ class Pipeline:
                             surface_seq=surface_tail_seq,
                             commit=False,
                         )
+                        _log_prompt_cache_guard(
+                            session_key=message.session_key,
+                            iteration=iteration,
+                            epoch_id=preview.epoch_id,
+                            reason=preview.invalidation_reason,
+                        )
                         if (
                             not guard_rebuild_attempted
                             and preview.invalidation_reason in {
                                 CacheInvalidationReason.HISTORY_SHORTENED,
                                 CacheInvalidationReason.INPUT_MISMATCH,
+                                CacheInvalidationReason.CACHE_POLICY_CHANGED,
+                                CacheInvalidationReason.REQUEST_OPTIONS_CHANGED,
                             }
                         ):
                             guard_rebuild_attempted = True
@@ -1596,6 +1613,12 @@ class Pipeline:
                 except RequestPrefixGuardRejected:
                     # 最终前缀已断裂时，当前动态 frame 不能继续按旧 delta
                     # 复用；清空投影基线并重新生成一次完整 Snapshot。
+                    if iteration == 1:
+                        # 本 Turn 尚未产生模型/工具消息；同步重置进程内 surface
+                        # 投影，避免 Reference Context 记录与最终 payload 不一致。
+                        llm_user_content = None
+                        llm_context_frame = ""
+                        llm_surface_messages.clear()
                     self._context_snapshots.clear(message.session_key)
                     (
                         prepared_prompt,
@@ -1607,6 +1630,27 @@ class Pipeline:
                         context=context,
                     )
                     continue
+                except (WireProtocolError, WireTransportError):
+                    if (
+                        request_diagnostic is not None
+                        and self._prompt_cache_log is not None
+                    ):
+                        try:
+                            self._prompt_cache_log.write(
+                                session_key=message.session_key,
+                                turn_id=turn_id,
+                                iteration=iteration,
+                                prompt_tokens=None,
+                                hit_tokens=None,
+                                diagnostics=request_diagnostic,
+                            )
+                        except OSError as error:
+                            logger.warning(
+                                "Prompt Cache 失败请求日志写入失败: session=%s error=%s",
+                                message.session_key,
+                                error,
+                            )
+                    raise
                 except ContextLengthError:
                     if (
                         self._context_compactor is not None
@@ -2700,6 +2744,24 @@ def _log_prompt_cache_usage(
         hit_tokens,
         prompt_tokens,
         rate,
+    )
+
+
+def _log_prompt_cache_guard(
+    *,
+    session_key: str,
+    iteration: int,
+    epoch_id: str,
+    reason: CacheInvalidationReason | None,
+) -> None:
+    """在发送前留下无敏感 Guard 轨迹，传输失败时仍可定位缓存代际。"""
+
+    logger.info(
+        "prompt_cache_guard: session=%s iteration=%d epoch=%s reason=%s",
+        session_key,
+        iteration,
+        epoch_id,
+        reason.value if reason is not None else "none",
     )
 
 

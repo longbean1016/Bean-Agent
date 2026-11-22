@@ -125,7 +125,14 @@ class RequestPrefixGuardState:
         if (
             version != 1
             or not isinstance(raw_messages, list)
-            or any(not isinstance(item, str) for item in raw_messages)
+            or any(
+                (
+                    not isinstance(item, str)
+                    or len(item) != 64
+                    or any(character not in "0123456789abcdef" for character in item)
+                )
+                for item in raw_messages
+            )
         ):
             return None
         expires_at: float | None = None
@@ -223,7 +230,7 @@ class PromptCacheDiagnostics:
             else list(tools or [])
         )
         message_fingerprints = tuple(
-            canonical_json(item)
+            _hash_value(item)
             for item in normalized_messages
         )
         header_hash = canonical_header_hash(header) if header is not None else ""
