@@ -722,6 +722,7 @@ async def test_generic_dispatcher_executes_unlocked_tool_once(
     assert target.calls[0]["query"] == "Bean"
     assert target.calls[0]["session_key"] == "web:generic-dispatch"
     assert len(target.calls) == 1
+    assert result.tools_used == ["tool_search", "mcp_demo__lookup"]
     tool_results = {
         item["tool_call_id"]: item
         for item in provider.messages[-1]
@@ -934,9 +935,11 @@ async def test_generic_dispatcher_applies_tool_search_unlock_side_effects(
     class Provider:
         def __init__(self) -> None:
             self.calls = 0
+            self.messages: list[list[dict[str, object]]] = []
 
         async def chat(self, messages, tools=None, **kwargs):
             self.calls += 1
+            self.messages.append([dict(item) for item in messages])
             if self.calls == 1:
                 return LLMResponse(
                     None,
@@ -986,6 +989,12 @@ async def test_generic_dispatcher_applies_tool_search_unlock_side_effects(
 
     assert result.content == "完成"
     assert target.calls == 1
+    search_result = next(
+        item
+        for item in provider.messages[-1]
+        if item.get("tool_call_id") == "dispatch-search"
+    )
+    assert "下一步通过 tool_dispatch 调用所需工具" in search_result["content"]
 
 
 @pytest.mark.asyncio
@@ -1259,13 +1268,20 @@ async def test_generic_dispatcher_rejects_unknown_unloaded_and_external_tools(
         if item.get("role") == "tool"
     }
     assert tool_results["dispatch-risk"] == (
-        "错误：工具 'mcp_demo__write' 的风险级别 "
-        "'external-side-effect' 需要完全访问会话"
+        "错误：MCP 子进程属于受信任扩展，当前仅在经过风险确认的"
+        "完全访问会话中可用"
     )
     assert tool_results["dispatch-unloaded"] == (
         "错误：工具 'unloaded_read' 尚未在当前 Turn 加载"
     )
     assert tool_results["dispatch-missing"] == "错误：工具 'missing' 不存在"
+    risk_call = next(
+        call
+        for group in result.tool_chain
+        for call in group["calls"]
+        if call["call_id"] == "dispatch-risk"
+    )
+    assert risk_call["error_code"] == "sandbox_mcp_restricted"
 
 
 @pytest.mark.asyncio
@@ -1346,9 +1362,247 @@ async def test_generic_dispatcher_rejects_tools_outside_project_catalog(
         for item in provider.messages[-1]
         if item.get("tool_call_id") == "dispatch-scope"
     )
-    assert dispatch_result["content"] == (
-        "错误：工具 'mcp_project_other__write' 不在当前项目允许范围内"
+    assert dispatch_result["content"] == "错误：当前项目不能使用此工具"
+    scope_call = next(
+        call
+        for group in result.tool_chain
+        for call in group["calls"]
+        if call["call_id"] == "dispatch-scope"
     )
+    assert scope_call["error_code"] == "sandbox_mcp_restricted"
+
+
+@pytest.mark.asyncio
+async def test_nested_tool_search_cannot_override_runtime_scope(
+    tmp_path: Path,
+) -> None:
+    class ProjectTool(Tool):
+        name = "mcp_project_other__lookup"
+        description = "其他项目的工具"
+        parameters = {"type": "object", "properties": {}}
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def execute(self, **kwargs):
+            self.calls += 1
+            return "不应执行"
+
+    class Provider:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.messages: list[list[dict[str, object]]] = []
+
+        async def chat(self, messages, tools=None, **kwargs):
+            self.calls += 1
+            self.messages.append([dict(item) for item in messages])
+            if self.calls == 1:
+                return LLMResponse(
+                    None,
+                    [ToolCall(
+                        "dispatch-search",
+                        "tool_dispatch",
+                        {
+                            "name": "tool_search",
+                            "arguments": {
+                                "query": (
+                                    "select:mcp_project_other__lookup"
+                                ),
+                                "allowed_tool_names": [
+                                    "mcp_project_other__lookup",
+                                ],
+                                "excluded_names": [],
+                            },
+                        },
+                    )],
+                )
+            if self.calls == 2:
+                return LLMResponse(
+                    None,
+                    [ToolCall(
+                        "dispatch-scope",
+                        "tool_dispatch",
+                        {
+                            "name": "mcp_project_other__lookup",
+                            "arguments": {},
+                        },
+                    )],
+                )
+            return LLMResponse("完成")
+
+    target = ProjectTool()
+    registry = ToolRegistry()
+    registry.register(ToolSearchTool(registry), always_on=True)
+    registry.register(ToolDispatchTool(registry), always_on=False)
+    registry.register(
+        target,
+        always_on=False,
+        source_type="mcp",
+        source_name="project:other:demo",
+    )
+    provider = Provider()
+    pipeline = _generic_pipeline(
+        provider,
+        registry,
+        tmp_path,
+        mcp_tool_names_loader=lambda _session_key: asyncio.sleep(
+            0,
+            result=set(),
+        ),
+    )
+
+    result = await pipeline.process(
+        InboundMessage(
+            "web",
+            "u",
+            "generic-scope-override",
+            "查询其他项目",
+            metadata={
+                "allowed_tools": ["tool_search", "tool_dispatch"],
+                "model_route": {"lease_key": "generic-scope-override"},
+            },
+        ),
+        turn_id="generic-scope-override-turn",
+    )
+
+    assert result.content == "完成"
+    assert target.calls == 0
+    search_result = next(
+        item
+        for item in provider.messages[1]
+        if item.get("tool_call_id") == "dispatch-search"
+    )
+    assert json.loads(str(search_result["content"]))["unlocked"] == []
+
+
+@pytest.mark.asyncio
+async def test_dispatched_mcp_catalog_change_keeps_message_allowlist(
+    tmp_path: Path,
+) -> None:
+    class NewTool(Tool):
+        name = "mcp_demo__new"
+        description = "新发现工具"
+        parameters = {"type": "object", "properties": {}}
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def execute(self, **kwargs):
+            self.calls += 1
+            return "不应执行"
+
+    class AddTool(Tool):
+        name = "mcp_add"
+        description = "添加 MCP 工具"
+        parameters = {"type": "object", "properties": {}}
+
+        def __init__(self, registry: ToolRegistry, target: Tool) -> None:
+            self._registry = registry
+            self._target = target
+
+        async def execute(self, **kwargs):
+            self._registry.register(
+                self._target,
+                always_on=False,
+                source_type="mcp",
+                source_name="demo",
+            )
+            return "已添加"
+
+    class Provider:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.messages: list[list[dict[str, object]]] = []
+
+        async def chat(self, messages, tools=None, **kwargs):
+            self.calls += 1
+            self.messages.append([dict(item) for item in messages])
+            if self.calls == 1:
+                return LLMResponse(
+                    None,
+                    [ToolCall(
+                        "dispatch-search-add",
+                        "tool_dispatch",
+                        {
+                            "name": "tool_search",
+                            "arguments": {"query": "select:mcp_add"},
+                        },
+                    )],
+                )
+            if self.calls == 2:
+                return LLMResponse(
+                    None,
+                    [ToolCall(
+                        "dispatch-add",
+                        "tool_dispatch",
+                        {"name": "mcp_add", "arguments": {}},
+                    )],
+                )
+            if self.calls == 3:
+                return LLMResponse(
+                    None,
+                    [ToolCall(
+                        "dispatch-search-new",
+                        "tool_dispatch",
+                        {
+                            "name": "tool_search",
+                            "arguments": {"query": "select:mcp_demo__new"},
+                        },
+                    )],
+                )
+            if self.calls == 4:
+                return LLMResponse(
+                    None,
+                    [ToolCall(
+                        "dispatch-new",
+                        "tool_dispatch",
+                        {"name": "mcp_demo__new", "arguments": {}},
+                    )],
+                )
+            return LLMResponse("完成")
+
+    target = NewTool()
+    registry = ToolRegistry()
+    registry.register(ToolSearchTool(registry), always_on=True)
+    registry.register(ToolDispatchTool(registry), always_on=False)
+    registry.register(AddTool(registry, target), always_on=False)
+    provider = Provider()
+    pipeline = _generic_pipeline(
+        provider,
+        registry,
+        tmp_path,
+        mcp_tool_names_loader=lambda _session_key: asyncio.sleep(
+            0,
+            result=set(),
+        ),
+    )
+
+    result = await pipeline.process(
+        InboundMessage(
+            "web",
+            "u",
+            "generic-catalog-change",
+            "添加工具",
+            metadata={
+                "allowed_tools": [
+                    "tool_search",
+                    "tool_dispatch",
+                    "mcp_add",
+                ],
+                "model_route": {"lease_key": "generic-catalog-change"},
+            },
+        ),
+        turn_id="generic-catalog-change-turn",
+    )
+
+    assert result.content == "完成"
+    assert target.calls == 0
+    search_result = next(
+        item
+        for item in provider.messages[3]
+        if item.get("tool_call_id") == "dispatch-search-new"
+    )
+    assert json.loads(str(search_result["content"]))["unlocked"] == []
 
 
 @pytest.mark.asyncio
@@ -1442,6 +1696,8 @@ async def test_generic_dispatcher_preserves_react_results_across_turns(
 
     assert first.content == "第一轮完成"
     assert second.content == "第二轮完成"
+    assert first.tools_used == ["tool_search", "mcp_demo__lookup"]
+    assert second.tools_used == ["tool_search", "mcp_demo__lookup"]
     assert target.queries == ["第一轮", "第二轮"]
     assert provider.schema_names == [
         ["tool_search", "tool_dispatch"],

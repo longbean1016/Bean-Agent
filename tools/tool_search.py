@@ -50,6 +50,7 @@ class ToolSearchTool(Tool):
         allowed_risk: list[str] | None = None,
         excluded_names: Iterable[str] | None = None,
         allowed_tool_names: Iterable[str] | None = None,
+        _generic_dispatch_mode: bool = False,
         **_: Any,
     ) -> str:
         """返回稳定 JSON，避免工具自身持有任何会话或 Turn 状态。"""
@@ -64,7 +65,13 @@ class ToolSearchTool(Tool):
         if not text:
             return self._render(tip="query 不能为空")
         if text.casefold().startswith("select:"):
-            return self._select(text[7:], excluded, allowed_risk, allowed_names)
+            return self._select(
+                text[7:],
+                excluded,
+                allowed_risk,
+                allowed_names,
+                generic_dispatch_mode=_generic_dispatch_mode,
+            )
 
         matched = self._registry.search(
             text,
@@ -74,7 +81,11 @@ class ToolSearchTool(Tool):
             allowed_names=allowed_names,
         )
         unlocked = [item["name"] for item in matched]
-        return self._render(matched=matched, unlocked=unlocked)
+        return self._render(
+            matched=matched,
+            unlocked=unlocked,
+            generic_dispatch_mode=_generic_dispatch_mode,
+        )
 
     def _select(
         self,
@@ -82,6 +93,8 @@ class ToolSearchTool(Tool):
         excluded: set[str],
         allowed_risk: list[str] | None,
         allowed_names: set[str] | None,
+        *,
+        generic_dispatch_mode: bool,
     ) -> str:
         requested = [name.strip() for name in names_text.split(",") if name.strip()]
         already_loaded: list[str] = []
@@ -125,6 +138,7 @@ class ToolSearchTool(Tool):
             unlocked=unlocked,
             already_loaded=already_loaded,
             tip="; ".join(tips),
+            generic_dispatch_mode=generic_dispatch_mode,
         )
 
     @staticmethod
@@ -134,6 +148,7 @@ class ToolSearchTool(Tool):
         unlocked: list[str] | None = None,
         already_loaded: list[str] | None = None,
         tip: str = "",
+        generic_dispatch_mode: bool = False,
     ) -> str:
         result: dict[str, Any] = {
             "matched": matched or [],
@@ -141,7 +156,11 @@ class ToolSearchTool(Tool):
             "already_loaded": already_loaded or [],
         }
         if unlocked:
-            result["next_action"] = "unlocked 中的工具已加载，下一步直接调用所需工具"
+            result["next_action"] = (
+                "unlocked 中的工具已加载，下一步通过 tool_dispatch 调用所需工具"
+                if generic_dispatch_mode
+                else "unlocked 中的工具已加载，下一步直接调用所需工具"
+            )
         if tip:
             result["tip"] = tip
         return json.dumps(result, ensure_ascii=False, indent=2)

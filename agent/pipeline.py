@@ -414,18 +414,14 @@ class Pipeline:
         )
         resolved_tool_schema_policy = tool_schema_policy or ToolSchemaPolicy()
         dispatch_allowed_tool_catalog = allowed_tool_catalog
-        if (
-            resolved_tool_schema_policy.mode is ToolSchemaMode.GENERIC_DISPATCHER
-            and allowed_tools is not None
-        ):
+        if resolved_tool_schema_policy.mode is ToolSchemaMode.GENERIC_DISPATCHER:
             # 通用调度只把稳定控制入口暴露给模型；消息级允许集合仍需
             # 与项目目录取交集，防止搜索或调度越过既有工具权限边界。
-            catalog = (
-                allowed_tool_catalog
-                if allowed_tool_catalog is not None
-                else self._tools.get_registered_names()
+            dispatch_allowed_tool_catalog = _generic_dispatcher_allowed_names(
+                self._tools,
+                allowed_tools,
+                allowed_tool_catalog,
             )
-            dispatch_allowed_tool_catalog = set(allowed_tools) & catalog
         if resolved_tool_schema_policy.mode is ToolSchemaMode.GENERIC_DISPATCHER:
             if not self._tools.has_tool(TOOL_DISPATCH_NAME):
                 raise ValueError(
@@ -464,6 +460,8 @@ class Pipeline:
         if resolved_tool_schema_policy.mode is ToolSchemaMode.GENERIC_DISPATCHER:
             searchable_tool_catalog = dispatch_allowed_tool_catalog
         else:
+            # 调度入口只由 generic 能力发现；默认模式即使没有项目过滤，
+            # 也必须从搜索目录中排除该隐藏工具。
             searchable_catalog_source = (
                 allowed_tool_catalog
                 if allowed_tool_catalog is not None
@@ -1462,6 +1460,9 @@ class Pipeline:
                         "错误：通用调度工具未在当前 Provider 模式启用"
                     )
                     direct_execution_error_code = "tool_dispatch_unavailable"
+                execution_error_code = (
+                    direct_execution_error_code or "tool_not_visible"
+                )
                 if call.name not in tool_view.visible_names or direct_execution_error:
                     # 即使工具不在当前可见集合，也要发出完整生命周期；否则
                     # 前端只会看到模型返回后突然出现的错误结果，无法解释耗时。
@@ -1525,10 +1526,7 @@ class Pipeline:
                                 "duration_ms": tool_duration_ms,
                                 "result_kind": result_kind,
                                 "is_truncated": is_truncated,
-                                "error_code": (
-                                    direct_execution_error_code
-                                    or "tool_not_visible"
-                                ),
+                                "error_code": execution_error_code,
                             },
                         )
                     sync_surface_snapshot()
@@ -1545,9 +1543,7 @@ class Pipeline:
                         timing={
                             "result_kind": result_kind,
                             "is_truncated": is_truncated,
-                            "error_code": (
-                                direct_execution_error_code or "tool_not_visible"
-                            ),
+                            "error_code": execution_error_code,
                         },
                     )
                     self._tool_monotonic_starts.get(turn_id, {}).pop(call.id, None)
@@ -1564,9 +1560,7 @@ class Pipeline:
                             tool_duration_ms,
                             result_kind=result_kind,
                             is_truncated=is_truncated,
-                            error_code=(
-                                direct_execution_error_code or "tool_not_visible"
-                            ),
+                            error_code=execution_error_code,
                         ))
                     group["calls"].append({
                         "call_id": call.id,
@@ -1580,9 +1574,7 @@ class Pipeline:
                         "duration_ms": tool_duration_ms,
                         "result_kind": result_kind,
                         "is_truncated": is_truncated,
-                        "error_code": (
-                            direct_execution_error_code or "tool_not_visible"
-                        ),
+                        "error_code": execution_error_code,
                     })
                     tools_used.append(call.name)
                     continue
@@ -1649,6 +1641,10 @@ class Pipeline:
                         else ""
                     ),
                 }
+                execution_context["_generic_dispatch_mode"] = (
+                    resolved_tool_schema_policy.mode
+                    is ToolSchemaMode.GENERIC_DISPATCHER
+                )
                 if effective_tool_name == "tool_search":
                     # 搜索工具需要知道哪些 Schema 已在当前 Turn 可见，但不能
                     # 持有 View 本身，否则状态会重新泄漏到全局工具实例。
@@ -1657,27 +1653,50 @@ class Pipeline:
                         execution_context["allowed_tool_names"] = set(
                             searchable_tool_catalog
                         )
-                tool_meta = self._tools.get_metadata(call.name)
+                tool_meta = self._tools.get_metadata(effective_tool_name)
                 mcp_restricted = (
                     self._sandbox_guard is not None
                     and (
-                        (tool_meta is not None and tool_meta.source_type == "mcp")
-                        or call.name == "mcp_add"
+                        (
+                            tool_meta is not None
+                            and (
+                                tool_meta.source_type == "mcp"
+                                or tool_meta.risk == "external-side-effect"
+                            )
+                        )
+                        or effective_tool_name == "mcp_add"
                     )
                     and self._sandbox_guard.policy(message.session_key).mode
                     != "danger-full-access"
                 )
+                target_scope = (
+                    dispatch_allowed_tool_catalog
+                    if (
+                        resolved_tool_schema_policy.mode
+                        is ToolSchemaMode.GENERIC_DISPATCHER
+                        and call.name == TOOL_DISPATCH_NAME
+                    )
+                    else allowed_tool_catalog
+                )
                 tool_scope_restricted = (
-                    allowed_tool_catalog is not None
-                    and call.name not in allowed_tool_catalog
+                    target_scope is not None
+                    and effective_tool_name
+                    not in {"tool_search", TOOL_DISPATCH_NAME}
+                    and effective_tool_name not in target_scope
                 )
                 if tool_scope_restricted:
                     raw_result = "错误：当前项目不能使用此工具"
                 elif mcp_restricted:
-                    raw_result = (
-                        "错误：MCP 子进程属于受信任扩展，当前仅在经过风险确认的"
-                        "完全访问会话中可用"
-                    )
+                    if (
+                        tool_meta is not None
+                        and tool_meta.source_type == "mcp"
+                    ) or effective_tool_name == "mcp_add":
+                        raw_result = (
+                            "错误：MCP 子进程属于受信任扩展，当前仅在经过风险确认的"
+                            "完全访问会话中可用"
+                        )
+                    else:
+                        raw_result = "错误：当前会话不能执行外部副作用工具"
                 else:
                     raw_result = await self._tools.execute(
                         call.name,
@@ -1694,7 +1713,13 @@ class Pipeline:
                         self._tools,
                         project_mcp_tools,
                     )
-                    dispatch_allowed_tool_catalog = allowed_tool_catalog
+                    dispatch_allowed_tool_catalog = (
+                        _generic_dispatcher_allowed_names(
+                            self._tools,
+                            allowed_tools,
+                            allowed_tool_catalog,
+                        )
+                    )
                     if (
                         resolved_tool_schema_policy.mode
                         is ToolSchemaMode.GENERIC_DISPATCHER
@@ -1731,8 +1756,19 @@ class Pipeline:
                         payload = json.loads(result.text)
                         unlocked = payload.get("unlocked", [])
                         if isinstance(unlocked, list):
+                            allowed_unlocked = [
+                                name
+                                for name in unlocked
+                                if (
+                                    isinstance(name, str)
+                                    and (
+                                        searchable_tool_catalog is None
+                                        or name in searchable_tool_catalog
+                                    )
+                                )
+                            ]
                             added = tool_view.unlock(
-                                name for name in unlocked if isinstance(name, str)
+                                allowed_unlocked
                             )
                             if added:
                                 # 动态 section 必须立即反映新可见工具；顶层 schema
@@ -2355,6 +2391,19 @@ def _allowed_tool_names(tools: ToolRegistry, project_mcp_tools: set[str]) -> set
             or name in project_mcp_tools
         )
     }
+
+
+def _generic_dispatcher_allowed_names(
+    tools: ToolRegistry,
+    requested_names: list[str] | None,
+    catalog: set[str] | None,
+) -> set[str] | None:
+    """重新计算消息级允许集合；目录变化不能扩大原始调用范围。"""
+
+    if requested_names is None:
+        return catalog
+    source = catalog if catalog is not None else tools.get_registered_names()
+    return set(requested_names) & source
 
 
 __all__ = ["Pipeline"]
