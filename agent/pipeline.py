@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import time
@@ -432,6 +433,8 @@ class Pipeline:
             str(saved.get("protocol") or "") == current.protocol
             and str(saved.get("schema_hash") or "") == current.schema_hash
         ):
+            # 协议和完整 schema 指纹一致时才能延续同一 Schema/Cache Epoch；
+            # 任一变化都必须显式换代，不能继续复用旧缓存域。
             restored = planner.restore(
                 schema_epoch=saved_epoch,
                 cache_epoch_id=str(saved.get("cache_epoch") or ""),
@@ -443,6 +446,31 @@ class Pipeline:
             )
         self._remember_tool_schema_plan(session_key, restored)
 
+    def _context_cache_domain(
+        self,
+        *,
+        provider: ProviderApi,
+        prepared: PreparedPrompt,
+        tool_schema_plan: ToolSchemaPlan | None = None,
+    ) -> dict[str, Any]:
+        stable_text = "\n\n---\n\n".join(
+            section.content
+            for section in prepared.stable_sections
+        )
+        return {
+            "provider": str(getattr(provider, "provider_name", "") or ""),
+            "model": str(getattr(provider, "model", "") or ""),
+            "wire_api": str(getattr(provider, "wire_api", "") or ""),
+            "stable_prefix_hash": hashlib.sha256(
+                stable_text.encode("utf-8")
+            ).hexdigest(),
+            "tool_schema_hash": (
+                tool_schema_plan.schema_hash
+                if tool_schema_plan is not None
+                else ""
+            ),
+        }
+
     async def _persist_reference_context(
         self,
         *,
@@ -451,6 +479,7 @@ class Pipeline:
         history_anchor: list[dict[str, Any]],
         shell_environment_baseline: str,
         tool_schema: dict[str, Any],
+        cache_domain: dict[str, Any],
     ) -> None:
         writer = self._reference_context_writer
         if writer is None:
@@ -460,6 +489,7 @@ class Pipeline:
             history_messages=history_anchor,
             shell_environment_baseline=shell_environment_baseline,
             tool_schema=tool_schema,
+            cache_domain=cache_domain,
         )
         try:
             await writer(session_key, payload)
@@ -790,6 +820,24 @@ class Pipeline:
             session_key=message.session_key,
             context=context,
         )
+        current_cache_domain = self._context_cache_domain(
+            provider=provider,
+            prepared=prepared_prompt,
+            tool_schema_plan=tool_schema_planner.current,
+        )
+        if (
+            restored_reference is not None
+            and restored_reference.cache_domain != current_cache_domain
+        ):
+            # 仅 history 连续不足以证明缓存前缀连续；Provider、模型、协议
+            # 或稳定 system 前缀变化时必须丢弃旧基线并完整重建。
+            self._context_snapshots.clear(message.session_key)
+            rebuilt_delta = self._context_snapshots.resolve(
+                session_key=message.session_key,
+                generation=context_generation,
+                sections=pending_dynamic_sections,
+            )
+            initial_dynamic_sections = rebuilt_delta.prompt_sections()
         current_content = await build_current_user_content(
             message.content,
             message.media,
@@ -1398,6 +1446,11 @@ class Pipeline:
                             )
                         ),
                         tool_schema=tool_schema_plan.cache_identity(),
+                        cache_domain=self._context_cache_domain(
+                            provider=provider,
+                            prepared=prepared_prompt,
+                            tool_schema_plan=tool_schema_plan,
+                        ),
                     )
                     if request_diagnostic is None:
                         # 测试 Provider 或旧适配器可能忽略诊断回调；仍以送入

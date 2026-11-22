@@ -22,11 +22,16 @@ from session.manager import SessionManager
 
 
 class Memory:
+    bean = "Bean-A"
+
     async def retrieve_for_turn(self, message):
         return "稳定记忆"
 
     def read_self(self) -> str:
         return ""
+
+    def read_bean(self) -> str:
+        return f"# Bean\n{self.bean}"
 
     def get_memory_context(self) -> str:
         return ""
@@ -86,6 +91,7 @@ def _pipeline(
     *,
     history: list[dict[str, Any]],
     storage: dict[str, dict[str, Any]],
+    memory: Memory | None = None,
 ) -> Pipeline:
     async def load_history(
         session_key: str,
@@ -110,7 +116,7 @@ def _pipeline(
             MessageEnvelopeBuilder(),
         ),
         workspace=str(tmp_path),
-        memory=Memory(),
+        memory=memory or Memory(),
         history_loader=load_history,
         reference_context_loader=load_reference,
         reference_context_writer=save_reference,
@@ -285,6 +291,91 @@ async def test_history_mismatch_and_corrupt_reference_use_full_snapshot(
 
 
 @pytest.mark.asyncio
+async def test_malformed_reference_version_falls_back_without_error(
+    tmp_path: Path,
+) -> None:
+    storage: dict[str, dict[str, Any]] = {}
+    history: list[dict[str, Any]] = []
+    registry = ToolRegistry()
+    registry.register(EchoTool(), always_on=True)
+
+    first_provider = CapturingProvider("回答1")
+    first_pipeline = _pipeline(
+        first_provider,
+        registry,
+        tmp_path,
+        history=history,
+        storage=storage,
+    )
+    await first_pipeline.process(
+        InboundMessage("web", "u", "reference-version", "第一问"),
+        turn_id="reference-version-1",
+    )
+    _advance_history(history, first_provider.messages[0], "回答1")
+    storage["web:reference-version"]["version"] = "bad"
+
+    second_provider = CapturingProvider("回答2")
+    second_pipeline = _pipeline(
+        second_provider,
+        registry,
+        tmp_path,
+        history=history,
+        storage=storage,
+    )
+    await second_pipeline.process(
+        InboundMessage("web", "u", "reference-version", "第二问"),
+        turn_id="reference-version-2",
+    )
+
+    assert len(_frames(second_provider.messages[0])) == 2
+
+
+@pytest.mark.asyncio
+async def test_stable_prefix_change_invalidates_reference_context(
+    tmp_path: Path,
+) -> None:
+    storage: dict[str, dict[str, Any]] = {}
+    history: list[dict[str, Any]] = []
+    registry = ToolRegistry()
+    registry.register(EchoTool(), always_on=True)
+    first_memory = Memory()
+
+    first_provider = CapturingProvider("回答1")
+    first_pipeline = _pipeline(
+        first_provider,
+        registry,
+        tmp_path,
+        history=history,
+        storage=storage,
+        memory=first_memory,
+    )
+    await first_pipeline.process(
+        InboundMessage("web", "u", "reference-prefix", "第一问"),
+        turn_id="reference-prefix-1",
+    )
+    _advance_history(history, first_provider.messages[0], "回答1")
+
+    changed_memory = Memory()
+    changed_memory.bean = "Bean-B"
+    second_provider = CapturingProvider("回答2")
+    second_pipeline = _pipeline(
+        second_provider,
+        registry,
+        tmp_path,
+        history=history,
+        storage=storage,
+        memory=changed_memory,
+    )
+    await second_pipeline.process(
+        InboundMessage("web", "u", "reference-prefix", "第二问"),
+        turn_id="reference-prefix-2",
+    )
+
+    assert "Bean-B" in str(second_provider.messages[0][0]["content"])
+    assert len(_frames(second_provider.messages[0])) == 2
+
+
+@pytest.mark.asyncio
 async def test_restart_continues_tool_schema_epoch(
     tmp_path: Path,
 ) -> None:
@@ -446,12 +537,12 @@ async def test_persisted_new_generation_builds_once_after_compaction(
 async def test_reference_context_recovers_through_real_session_lifecycle(
     tmp_path: Path,
 ) -> None:
-    sessions = SessionManager(tmp_path)
     registry = ToolRegistry()
     registry.register(EchoTool(), always_on=True)
-    provider = CapturingProvider("回答")
-    pipeline = Pipeline(
-        provider,
+    first_sessions = SessionManager(tmp_path)
+    first_provider = CapturingProvider("回答1")
+    first_pipeline = Pipeline(
+        first_provider,
         registry,
         EventBus(),
         PromptAssembler(
@@ -460,26 +551,62 @@ async def test_reference_context_recovers_through_real_session_lifecycle(
         ),
         workspace=str(tmp_path),
         memory=Memory(),
-        history_loader=sessions.load_history,
-        surface_loader=sessions.load_surface,
-        surface_appender=sessions.append_surface,
-        reference_context_loader=sessions.load_reference_context,
-        reference_context_writer=sessions.save_reference_context,
+        history_loader=first_sessions.load_history,
+        surface_loader=first_sessions.load_surface,
+        surface_appender=first_sessions.append_surface,
+        reference_context_loader=first_sessions.load_reference_context,
+        reference_context_writer=first_sessions.save_reference_context,
     )
-    bus = MessageBus()
-    loop = AgentLoop(bus, EventBus(), pipeline, sessions)
-
+    first_bus = MessageBus()
+    first_loop = AgentLoop(
+        first_bus,
+        EventBus(),
+        first_pipeline,
+        first_sessions,
+    )
     try:
-        await bus.publish_inbound(
+        await first_bus.publish_inbound(
             InboundMessage("web", "u", "reference-real", "第一问")
         )
-        await loop.run_once()
-        await bus.publish_inbound(
+        await first_loop.run_once()
+    finally:
+        await first_sessions.close()
+
+    second_sessions = SessionManager(tmp_path)
+    second_provider = CapturingProvider("回答2")
+    second_pipeline = Pipeline(
+        second_provider,
+        registry,
+        EventBus(),
+        PromptAssembler(
+            SystemPromptBuilder(default_prompt_blocks(), SectionCache()),
+            MessageEnvelopeBuilder(),
+        ),
+        workspace=str(tmp_path),
+        memory=Memory(),
+        history_loader=second_sessions.load_history,
+        surface_loader=second_sessions.load_surface,
+        surface_appender=second_sessions.append_surface,
+        reference_context_loader=second_sessions.load_reference_context,
+        reference_context_writer=second_sessions.save_reference_context,
+    )
+    second_bus = MessageBus()
+    second_loop = AgentLoop(
+        second_bus,
+        EventBus(),
+        second_pipeline,
+        second_sessions,
+    )
+    try:
+        await second_bus.publish_inbound(
             InboundMessage("web", "u", "reference-real", "第二问")
         )
-        await loop.run_once()
+        await second_loop.run_once()
 
-        assert len(_frames(provider.messages[1])) == 1
-        assert sessions.store.get_reference_context("web:reference-real") is not None
+        assert len(_frames(second_provider.messages[0])) == 1
+        assert (
+            second_sessions.store.get_reference_context("web:reference-real")
+            is not None
+        )
     finally:
-        await sessions.close()
+        await second_sessions.close()
