@@ -241,6 +241,7 @@ class ReferenceContext:
     shell_environment_baseline: str
     tool_schema: dict[str, Any]
     cache_domain: dict[str, Any]
+    request_guard: dict[str, Any]
 
 
 def encode_reference_context(
@@ -250,6 +251,7 @@ def encode_reference_context(
     shell_environment_baseline: str,
     tool_schema: dict[str, Any],
     cache_domain: dict[str, Any],
+    request_guard: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """生成可持久化 Reference Context，包含恢复所需的动态 section 文本。"""
 
@@ -262,6 +264,7 @@ def encode_reference_context(
         "shell_environment_baseline": str(shell_environment_baseline or ""),
         "tool_schema": dict(tool_schema),
         "cache_domain": dict(cache_domain),
+        "request_guard": dict(request_guard or {}),
         "sections": [
             {
                 "name": section.name,
@@ -324,6 +327,7 @@ def decode_reference_context(
         ))
     tool_schema = payload.get("tool_schema")
     cache_domain = payload.get("cache_domain")
+    request_guard = payload.get("request_guard")
     snapshot = ContextSnapshot(
         session_key=session_key,
         generation=generation,
@@ -342,6 +346,11 @@ def decode_reference_context(
         cache_domain=(
             dict(cache_domain)
             if isinstance(cache_domain, dict)
+            else {}
+        ),
+        request_guard=(
+            dict(request_guard)
+            if isinstance(request_guard, dict)
             else {}
         ),
     ), "ok"

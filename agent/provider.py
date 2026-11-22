@@ -43,7 +43,7 @@ _PAYLOAD_SNAPSHOT_SEQ = itertools.count(1)
 StreamDelta = dict[str, str]
 StreamCallback = Callable[[StreamDelta], Awaitable[None]]
 UsageCallback = Callable[["ProviderUsage"], Awaitable[None]]
-RequestObserver = Callable[[list[dict[str, Any]], list[dict[str, Any]]], None]
+RequestObserver = Callable[["ProviderRequestSnapshot"], None]
 
 # 不同 OpenAI 兼容服务返回的错误类型并不统一，因此上下文超限不能只看
 # status_code。这里集中维护已知文本特征，后续 Pipeline 可据此触发历史裁剪。
@@ -150,6 +150,14 @@ class WireTransportError(RuntimeError):
     def __init__(self, message: str, *, status_code: int | None = None) -> None:
         super().__init__(message)
         self.status_code = status_code
+
+
+class RequestPrefixGuardRejected(RuntimeError):
+    """最终请求未延续旧前缀，调用方应先重建完整上下文。"""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(f"Request Prefix Guard 拒绝: {reason}")
+        self.reason = reason
 
 
 class ProviderStrategy:
@@ -482,6 +490,16 @@ class OpenAIReasoningStrategy(ProviderStrategy):
 
 
 @dataclass(frozen=True, slots=True)
+class ProviderRequestSnapshot:
+    """协议归一化后的最终请求域，供发送前 Guard 检查。"""
+
+    protocol: str
+    messages: tuple[dict[str, Any], ...]
+    tools: tuple[dict[str, Any], ...]
+    properties: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
 class WireAPIRequest:
     """协议 adapter 接收的供应商无关调用请求。"""
 
@@ -590,10 +608,18 @@ class ChatCompletionsWireAdapter:
         if on_request is not None:
             try:
                 # 该观察点必须位于全部协议归一化之后，Guard 才能检查真实 payload。
-                on_request(
-                    list(wire_request["messages"]),
-                    list(wire_request.get("tools") or []),
-                )
+                on_request(ProviderRequestSnapshot(
+                    protocol=self.protocol,
+                    messages=tuple(wire_request["messages"]),
+                    tools=tuple(wire_request.get("tools") or []),
+                    properties={
+                        key: value
+                        for key, value in wire_request.items()
+                        if key not in {"messages", "tools"}
+                    },
+                ))
+            except RequestPrefixGuardRejected:
+                raise
             except Exception as error:
                 # 诊断回调不能改变模型请求结果。
                 logger.warning("LLM 请求诊断回调失败 error=%s", error)
@@ -846,7 +872,18 @@ class ResponsesWireAdapter:
                     if instructions else []
                 )
                 observed.extend(input_items)
-                on_request(observed, converted_tools)
+                on_request(ProviderRequestSnapshot(
+                    protocol=self.protocol,
+                    messages=tuple(observed),
+                    tools=tuple(converted_tools),
+                    properties={
+                        key: value
+                        for key, value in body.items()
+                        if key not in {"instructions", "input", "tools"}
+                    },
+                ))
+            except RequestPrefixGuardRejected:
+                raise
             except Exception as error:
                 # 诊断失败不能改变真实模型请求。
                 logger.warning("LLM 请求诊断回调失败 error=%s", error)
@@ -1977,6 +2014,8 @@ __all__ = [
     "LLMProvider",
     "OpenAIReasoningStrategy",
     "LLMResponse",
+    "ProviderRequestSnapshot",
+    "RequestPrefixGuardRejected",
     "ProviderStrategy",
     "ToolCall",
     "WireProtocolError",
