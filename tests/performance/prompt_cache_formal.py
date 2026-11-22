@@ -87,6 +87,21 @@ async def run_formal(
         summary.variant: summary.warm_main_token_hit_rate
         for summary in summaries
     }
+    c_vs_b_token_delta = (
+        (warm_token_by_variant.get("C") or 0.0)
+        - (warm_token_by_variant.get("B") or 0.0)
+    )
+    warm_request_by_variant = {
+        summary.variant: summary.warm_main_request_hit_rate
+        for summary in summaries
+    }
+    c_vs_b_request_delta = (
+        warm_request_by_variant.get("C")
+        - warm_request_by_variant.get("B")
+        if warm_request_by_variant.get("C") is not None
+        and warm_request_by_variant.get("B") is not None
+        else None
+    )
     acceptance = {
         "all_requests_successful": successful == total_planned,
         "warm_main_request_hits_100pct": all(
@@ -99,11 +114,18 @@ async def run_formal(
             (warm_token_by_variant.get("B") or 0.0)
             >= (warm_token_by_variant.get("A") or 0.0)
         ),
-        "c_token_hit_not_below_b": (
-            (warm_token_by_variant.get("C") or 0.0)
-            >= (warm_token_by_variant.get("B") or 0.0)
-        ),
         "d_capability_declared": False,
+    }
+    c_capability = {
+        "current_default_wire_api": config.wire_api,
+        "c_uses_distinct_wire_api": False,
+        "warm_token_hit_delta_vs_b": c_vs_b_token_delta,
+        "warm_request_hit_delta_vs_b": c_vs_b_request_delta,
+        "status": "not_applicable",
+        "reason": (
+            "B and C both use Responses under the current Codex "
+            "configuration; there is no separate C capability delta"
+        ),
     }
     report = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -128,6 +150,7 @@ async def run_formal(
         "successful_requests": successful,
         "summaries": [asdict(summary) for summary in summaries],
         "acceptance": acceptance,
+        "c_vs_b_capability": c_capability,
         "limitations": [
             "ordinary conversation scenario only",
             "D skipped: previous_response_id capability is not declared",
