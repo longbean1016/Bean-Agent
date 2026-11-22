@@ -258,6 +258,15 @@ class ToolRegistry:
                 merged["_tool_dispatch_context"] = context[
                     "_tool_dispatch_context"
                 ]
+            for protected_key in (
+                "allowed_tool_names",
+                "excluded_names",
+                "_generic_dispatch_mode",
+            ):
+                if context and protected_key in context:
+                    # 搜索范围和调度模式来自 Pipeline 的运行时快照；
+                    # 目标工具参数不能覆盖它们来扩大动态目录。
+                    merged[protected_key] = context[protected_key]
             return await tool.execute(**merged)
         except Exception as error:
             logger.error("工具 %s 执行出错: %s", name, error, exc_info=True)

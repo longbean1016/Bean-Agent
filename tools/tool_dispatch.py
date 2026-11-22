@@ -11,18 +11,32 @@ from tools.registry import ToolRegistry
 TOOL_DISPATCH_NAME = "tool_dispatch"
 
 
+def _parse_dispatch_command(
+    name: object,
+    arguments: object,
+) -> tuple[str, dict[str, Any], str]:
+    target_name = str(name or "").strip()
+    if not target_name:
+        return "", {}, "缺少目标工具名称"
+    if arguments is None:
+        target_arguments: dict[str, Any] = {}
+    elif isinstance(arguments, dict):
+        target_arguments = arguments
+    else:
+        return "", {}, "目标工具参数必须是 JSON 对象"
+    return target_name, target_arguments, ""
+
+
 def resolve_dispatch_arguments(
     arguments: dict[str, Any],
 ) -> tuple[str, dict[str, Any]] | None:
     """解析调度包装参数；非法形状留给调度工具返回稳定错误。"""
 
-    target_name = str(arguments.get("name") or "").strip()
-    if not target_name:
-        return None
-    target_arguments = arguments.get("arguments")
-    if target_arguments is None:
-        target_arguments = {}
-    if not isinstance(target_arguments, dict):
+    target_name, target_arguments, error = _parse_dispatch_command(
+        arguments.get("name"),
+        arguments.get("arguments"),
+    )
+    if error:
         return None
     return target_name, target_arguments
 
@@ -61,15 +75,13 @@ class ToolDispatchTool(Tool):
         _tool_dispatch_context: dict[str, Any] | None = None,
         **context: Any,
     ) -> str | ToolResult:
-        target_name = str(name or "").strip()
-        if not target_name:
-            return self._error("缺少目标工具名称")
+        target_name, target_arguments, argument_error = (
+            _parse_dispatch_command(name, arguments)
+        )
+        if argument_error:
+            return self._error(argument_error)
         if target_name == self.name:
             return self._error("通用调度工具不能递归调用自身")
-
-        target_arguments = arguments if arguments is not None else {}
-        if not isinstance(target_arguments, dict):
-            return self._error("目标工具参数必须是 JSON 对象")
 
         dispatch_context = (
             _tool_dispatch_context
