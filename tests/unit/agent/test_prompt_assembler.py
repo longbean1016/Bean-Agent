@@ -6,7 +6,14 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 
 from agent.prompt_assembler import MessageEnvelopeBuilder, PromptAssembler
-from agent.prompt_block import SectionCache, SystemPromptBuilder, TurnContext, default_prompt_blocks
+from agent.prompt_block import (
+    PromptChangeScope,
+    PromptPlacement,
+    SectionCache,
+    SystemPromptBuilder,
+    TurnContext,
+    default_prompt_blocks,
+)
 
 
 class Memory:
@@ -25,6 +32,103 @@ class Skills:
     def load_skills_for_context(self, names: list[str]) -> str:
         bodies = {"base": "始终遵循基础流程", "review": "检查行为回归"}
         return "\n".join(bodies[name] for name in names if name in bodies)
+
+
+class PlacementBlock:
+    def __init__(
+        self,
+        *,
+        label: str,
+        content: str,
+        placement: PromptPlacement,
+        change_scope: PromptChangeScope,
+        priority: int,
+    ) -> None:
+        self.label = label
+        self._content = content
+        self.placement = placement
+        self.change_scope = change_scope
+        self.priority = priority
+
+    def render(
+        self,
+        ctx: TurnContext,
+        cached_signature: str | None = None,
+    ) -> str:
+        return self._content
+
+    def cache_signature(self, ctx: TurnContext) -> str | None:
+        return None
+
+
+def test_placement_controls_request_layers_without_a_name_whitelist() -> None:
+    assembler = PromptAssembler(
+        SystemPromptBuilder([
+            PlacementBlock(
+                label="new_dynamic",
+                content="本轮动态内容",
+                placement=PromptPlacement.TURN_DYNAMIC,
+                change_scope=PromptChangeScope.TURN,
+                priority=-100,
+            ),
+            PlacementBlock(
+                label="release",
+                content="全局稳定内容",
+                placement=PromptPlacement.GLOBAL_STABLE,
+                change_scope=PromptChangeScope.RELEASE,
+                priority=100,
+            ),
+            PlacementBlock(
+                label="generation",
+                content="代际稳定内容",
+                placement=PromptPlacement.GENERATION_STABLE,
+                change_scope=PromptChangeScope.GENERATION,
+                priority=10,
+            ),
+            PlacementBlock(
+                label="session",
+                content="会话稳定内容",
+                placement=PromptPlacement.SESSION_STABLE,
+                change_scope=PromptChangeScope.SESSION,
+                priority=20,
+            ),
+            PlacementBlock(
+                label="stable_tail",
+                content="稳定层末尾",
+                placement=PromptPlacement.STABLE_TAIL,
+                change_scope=PromptChangeScope.SESSION,
+                priority=5,
+            ),
+        ]),
+        MessageEnvelopeBuilder(),
+    )
+
+    result = assembler.assemble(
+        turn_ctx=TurnContext(
+            workspace="D:/workspace",
+            channel="web",
+            chat_id="c",
+        ),
+        history=[{"role": "assistant", "content": "保留历史"}],
+        current_message="当前问题",
+    )
+
+    system = str(result.messages[0]["content"])
+    assert system.index("全局稳定内容") < system.index("会话稳定内容")
+    assert system.index("会话稳定内容") < system.index("代际稳定内容")
+    assert system.index("代际稳定内容") < system.index("稳定层末尾")
+    assert "本轮动态内容" not in system
+    assert result.messages[1] == {"role": "assistant", "content": "保留历史"}
+    assert "本轮动态内容" in str(result.messages[2]["content"])
+    assert result.messages[-1]["role"] == "user"
+    assert "当前问题" in str(result.messages[-1]["content"])
+    assert [item.name for item in result.debug_breakdown[:5]] == [
+        "release",
+        "session",
+        "generation",
+        "stable_tail",
+        "new_dynamic",
+    ]
 
 
 def test_static_prefix_cache_and_dynamic_context_frame_are_separated() -> None:
