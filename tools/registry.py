@@ -253,6 +253,11 @@ class ToolRegistry:
             if context and "_skills_view" in context:
                 # 会话快照是运行时身份，不能被模型参数覆盖后退回实时磁盘读取。
                 merged["_skills_view"] = context["_skills_view"]
+            if context and "_tool_dispatch_context" in context:
+                # 通用调度范围属于运行时身份，模型只能提供目标参数，不能扩大可调用集合。
+                merged["_tool_dispatch_context"] = context[
+                    "_tool_dispatch_context"
+                ]
             return await tool.execute(**merged)
         except Exception as error:
             logger.error("工具 %s 执行出错: %s", name, error, exc_info=True)

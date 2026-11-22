@@ -15,6 +15,7 @@ from model_settings.models import ModelProfile
 class ToolSchemaMode(str, Enum):
     EXPLICIT_EPOCH = "explicit_epoch"
     ALLOWED_TOOLS = "allowed_tools"
+    GENERIC_DISPATCHER = "generic_dispatcher"
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,6 +143,9 @@ class ToolSchemaPlanner:
 
         names = tuple(dict.fromkeys(str(item) for item in schema_order))
         previous = self.current
+        if self._policy.mode is ToolSchemaMode.GENERIC_DISPATCHER:
+            # 通用调度模式只暴露稳定入口，目录扩容不应改写请求最前方 schema。
+            return previous
         if names == previous.schema_names:
             return previous
         self.current = self._build(
@@ -161,7 +165,10 @@ class ToolSchemaPlanner:
     ) -> ToolSchemaPlan:
         visible = tuple(dict.fromkeys(str(item) for item in visible_order))
         previous = self.current
-        if self._policy.mode is ToolSchemaMode.ALLOWED_TOOLS:
+        if self._policy.mode in {
+            ToolSchemaMode.ALLOWED_TOOLS,
+            ToolSchemaMode.GENERIC_DISPATCHER,
+        }:
             schema_names = previous.schema_names
             schema_epoch = previous.schema_epoch
             cache_epoch_id = previous.cache_epoch_id
@@ -233,6 +240,11 @@ def resolve_tool_schema_policy(profile: ModelProfile) -> ToolSchemaPolicy:
                 allowed_tools_field=field,
                 protocol=profile.protocol,
             )
+    elif mode == ToolSchemaMode.GENERIC_DISPATCHER.value:
+        return ToolSchemaPolicy(
+            mode=ToolSchemaMode.GENERIC_DISPATCHER,
+            protocol=profile.protocol,
+        )
     return ToolSchemaPolicy(protocol=profile.protocol)
 
 

@@ -37,6 +37,7 @@ from agent.tool_schema_plan import ToolSchemaMode, ToolSchemaPolicy
 from session.manager import SessionManager
 from tools.base import Tool
 from tools.registry import ToolRegistry
+from tools.tool_dispatch import ToolDispatchTool
 from tools.tool_search import ToolSearchTool
 
 
@@ -515,6 +516,725 @@ async def test_allowed_tools_plan_keeps_schema_stable_during_unlock(
     )[1]
     assert provider.tool_payloads[1][1]["function"]["name"] == "mcp_demo__lookup"
     assert provider.tool_payloads[1][1]["function"]["description"] == "查询演示记录"
+
+
+@pytest.mark.asyncio
+async def test_generic_dispatcher_keeps_tool_schema_stable_during_unlock(
+    tmp_path: Path,
+) -> None:
+    class HiddenTool(Tool):
+        name = "mcp_demo__lookup"
+        description = "查询演示记录"
+        parameters = {"type": "object", "properties": {}}
+
+        async def execute(self, **kwargs):
+            return "record"
+
+    class DispatchTool(Tool):
+        name = "tool_dispatch"
+        description = "调度已加载工具"
+        parameters = {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "arguments": {"type": "object"},
+            },
+            "required": ["name"],
+        }
+
+        async def execute(self, **kwargs):
+            return "dispatched"
+
+    class AlwaysOnTool(Tool):
+        name = "echo"
+        description = "普通常驻工具"
+        parameters = {"type": "object", "properties": {}}
+
+        async def execute(self, **kwargs):
+            return "echo"
+
+    class Provider:
+        def __init__(self) -> None:
+            self.schema_names: list[list[str]] = []
+            self.plans: list[object] = []
+
+        async def chat(self, messages, tools=None, **kwargs):
+            self.schema_names.append([
+                item["function"]["name"] for item in tools or []
+            ])
+            self.plans.append(kwargs["tool_schema_plan"])
+            if len(self.schema_names) == 1:
+                return LLMResponse(
+                    None,
+                    [ToolCall("search", "tool_search", {"query": "演示"})],
+                )
+            return LLMResponse("完成")
+
+    class Manager:
+        def __init__(self, provider, policy) -> None:
+            self.provider = provider
+            self.policy = policy
+
+        async def acquire(self, metadata):
+            return SimpleNamespace(
+                provider=self.provider,
+                route=SimpleNamespace(tool_schema_policy=self.policy),
+            )
+
+        async def release(self, lease):
+            return None
+
+    registry = ToolRegistry()
+    registry.register(ToolSearchTool(registry), always_on=True)
+    registry.register(DispatchTool(), always_on=False)
+    registry.register(AlwaysOnTool(), always_on=True)
+    registry.register(
+        HiddenTool(),
+        always_on=False,
+        risk="read-only",
+        source_type="mcp",
+        source_name="demo",
+    )
+    provider = Provider()
+    pipeline = Pipeline(
+        provider,
+        registry,
+        EventBus(),
+        PromptAssembler(
+            SystemPromptBuilder(default_prompt_blocks(), SectionCache()),
+            MessageEnvelopeBuilder(),
+        ),
+        workspace=str(tmp_path),
+        provider_manager=Manager(
+            provider,
+            ToolSchemaPolicy(mode=ToolSchemaMode.GENERIC_DISPATCHER),
+        ),
+    )
+
+    result = await pipeline.process(
+        InboundMessage(
+            "web",
+            "u",
+            "generic-plan",
+            "查询演示记录",
+            metadata={"model_route": {"lease_key": "generic-plan"}},
+        ),
+        turn_id="generic-plan-turn",
+    )
+
+    assert result.content == "完成"
+    assert provider.schema_names == [
+        ["tool_search", "tool_dispatch"],
+        ["tool_search", "tool_dispatch"],
+    ]
+    assert [plan.schema_epoch for plan in provider.plans] == [0, 0]
+    assert len({plan.cache_epoch for plan in provider.plans}) == 1
+
+
+@pytest.mark.asyncio
+async def test_generic_dispatcher_executes_unlocked_tool_once(
+    tmp_path: Path,
+) -> None:
+    class HiddenTool(Tool):
+        name = "mcp_demo__lookup"
+        description = "查询演示记录"
+        parameters = {
+            "type": "object",
+            "properties": {"query": {"type": "string"}},
+            "required": ["query"],
+        }
+
+        def __init__(self) -> None:
+            self.calls: list[dict[str, object]] = []
+
+        async def execute(self, **kwargs):
+            self.calls.append(dict(kwargs))
+            return "目标结果"
+
+    class Provider:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.messages: list[list[dict[str, object]]] = []
+            self.schema_names: list[list[str]] = []
+
+        async def chat(self, messages, tools=None, **kwargs):
+            self.calls += 1
+            self.messages.append([dict(item) for item in messages])
+            self.schema_names.append([
+                item["function"]["name"] for item in tools or []
+            ])
+            if self.calls == 1:
+                return LLMResponse(
+                    None,
+                    [ToolCall("search", "tool_search", {"query": "演示"})],
+                )
+            if self.calls == 2:
+                return LLMResponse(
+                    None,
+                    [ToolCall(
+                        "dispatch",
+                        "tool_dispatch",
+                        {
+                            "name": "mcp_demo__lookup",
+                            "arguments": {"query": "Bean"},
+                        },
+                    )],
+                )
+            return LLMResponse("完成")
+
+    class Manager:
+        def __init__(self, provider, policy) -> None:
+            self.provider = provider
+            self.policy = policy
+
+        async def acquire(self, metadata):
+            return SimpleNamespace(
+                provider=self.provider,
+                route=SimpleNamespace(tool_schema_policy=self.policy),
+            )
+
+        async def release(self, lease):
+            return None
+
+    target = HiddenTool()
+    registry = ToolRegistry()
+    registry.register(ToolSearchTool(registry), always_on=True)
+    registry.register(ToolDispatchTool(registry), always_on=False)
+    registry.register(target, always_on=False)
+    provider = Provider()
+    pipeline = Pipeline(
+        provider,
+        registry,
+        EventBus(),
+        PromptAssembler(
+            SystemPromptBuilder(default_prompt_blocks(), SectionCache()),
+            MessageEnvelopeBuilder(),
+        ),
+        workspace=str(tmp_path),
+        provider_manager=Manager(
+            provider,
+            ToolSchemaPolicy(mode=ToolSchemaMode.GENERIC_DISPATCHER),
+        ),
+    )
+
+    result = await pipeline.process(
+        InboundMessage(
+            "web",
+            "u",
+            "generic-dispatch",
+            "查询演示记录",
+            metadata={"model_route": {"lease_key": "generic-dispatch"}},
+        ),
+        turn_id="generic-dispatch-turn",
+    )
+
+    assert result.content == "完成"
+    assert provider.schema_names == [
+        ["tool_search", "tool_dispatch"],
+        ["tool_search", "tool_dispatch"],
+        ["tool_search", "tool_dispatch"],
+    ]
+    assert target.calls[0]["query"] == "Bean"
+    assert target.calls[0]["session_key"] == "web:generic-dispatch"
+    assert len(target.calls) == 1
+    tool_results = {
+        item["tool_call_id"]: item
+        for item in provider.messages[-1]
+        if item.get("role") == "tool"
+    }
+    assert tool_results["dispatch"] == {
+        "role": "tool",
+        "tool_call_id": "dispatch",
+        "content": "目标结果",
+    }
+
+
+@pytest.mark.asyncio
+async def test_generic_dispatcher_rejects_invalid_arguments_before_execution(
+    tmp_path: Path,
+) -> None:
+    class HiddenTool(Tool):
+        name = "mcp_demo__lookup"
+        description = "查询演示记录"
+        parameters = {
+            "type": "object",
+            "properties": {"query": {"type": "string"}},
+            "required": ["query"],
+        }
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def execute(self, **kwargs):
+            self.calls += 1
+            return "不应执行"
+
+    class Provider:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.messages: list[list[dict[str, object]]] = []
+
+        async def chat(self, messages, tools=None, **kwargs):
+            self.calls += 1
+            self.messages.append([dict(item) for item in messages])
+            if self.calls == 1:
+                return LLMResponse(
+                    None,
+                    [ToolCall("search", "tool_search", {"query": "演示"})],
+                )
+            if self.calls == 2:
+                return LLMResponse(
+                    None,
+                    [ToolCall(
+                        "dispatch-invalid",
+                        "tool_dispatch",
+                        {
+                            "name": "mcp_demo__lookup",
+                            "arguments": {},
+                        },
+                    )],
+                )
+            return LLMResponse("已处理错误")
+
+    class Manager:
+        def __init__(self, provider, policy) -> None:
+            self.provider = provider
+            self.policy = policy
+
+        async def acquire(self, metadata):
+            return SimpleNamespace(
+                provider=self.provider,
+                route=SimpleNamespace(tool_schema_policy=self.policy),
+            )
+
+        async def release(self, lease):
+            return None
+
+    target = HiddenTool()
+    registry = ToolRegistry()
+    registry.register(ToolSearchTool(registry), always_on=True)
+    registry.register(ToolDispatchTool(registry), always_on=False)
+    registry.register(target, always_on=False)
+    provider = Provider()
+    pipeline = Pipeline(
+        provider,
+        registry,
+        EventBus(),
+        PromptAssembler(
+            SystemPromptBuilder(default_prompt_blocks(), SectionCache()),
+            MessageEnvelopeBuilder(),
+        ),
+        workspace=str(tmp_path),
+        provider_manager=Manager(
+            provider,
+            ToolSchemaPolicy(mode=ToolSchemaMode.GENERIC_DISPATCHER),
+        ),
+    )
+
+    result = await pipeline.process(
+        InboundMessage(
+            "web",
+            "u",
+            "generic-invalid",
+            "查询演示记录",
+            metadata={"model_route": {"lease_key": "generic-invalid"}},
+        ),
+        turn_id="generic-invalid-turn",
+    )
+
+    assert result.content == "已处理错误"
+    assert target.calls == 0
+    dispatch_result = next(
+        item
+        for item in provider.messages[-1]
+        if item.get("tool_call_id") == "dispatch-invalid"
+    )
+    assert dispatch_result["content"] == (
+        "错误：工具 'mcp_demo__lookup' 参数无效：缺少必填字段：query"
+    )
+    call = next(
+        call
+        for group in result.tool_chain
+        for call in group["calls"]
+        if call["call_id"] == "dispatch-invalid"
+    )
+    assert call["status"] == "error"
+    assert call["error_code"] == "tool_error"
+
+
+@pytest.mark.asyncio
+async def test_generic_dispatcher_rejects_unknown_unloaded_and_external_tools(
+    tmp_path: Path,
+) -> None:
+    class RecordingTool(Tool):
+        name = "recording"
+        description = "记录工具"
+        parameters = {"type": "object", "properties": {}}
+
+        def __init__(self, name: str) -> None:
+            self.name = name
+            self.calls = 0
+
+        async def execute(self, **kwargs):
+            self.calls += 1
+            return "不应执行"
+
+    class Provider:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.messages: list[list[dict[str, object]]] = []
+
+        async def chat(self, messages, tools=None, **kwargs):
+            self.calls += 1
+            self.messages.append([dict(item) for item in messages])
+            if self.calls == 1:
+                return LLMResponse(
+                    None,
+                    [ToolCall(
+                        "search",
+                        "tool_search",
+                        {"query": "select:mcp_demo__write"},
+                    )],
+                )
+            if self.calls == 2:
+                return LLMResponse(
+                    None,
+                    [
+                        ToolCall(
+                            "dispatch-risk",
+                            "tool_dispatch",
+                            {"name": "mcp_demo__write", "arguments": {}},
+                        ),
+                        ToolCall(
+                            "dispatch-unloaded",
+                            "tool_dispatch",
+                            {"name": "unloaded_read", "arguments": {}},
+                        ),
+                        ToolCall(
+                            "dispatch-missing",
+                            "tool_dispatch",
+                            {"name": "missing", "arguments": {}},
+                        ),
+                    ],
+                )
+            return LLMResponse("已处理")
+
+    class Manager:
+        def __init__(self, provider, policy) -> None:
+            self.provider = provider
+            self.policy = policy
+
+        async def acquire(self, metadata):
+            return SimpleNamespace(
+                provider=self.provider,
+                route=SimpleNamespace(tool_schema_policy=self.policy),
+            )
+
+        async def release(self, lease):
+            return None
+
+    external = RecordingTool("mcp_demo__write")
+    unloaded = RecordingTool("unloaded_read")
+    registry = ToolRegistry()
+    registry.register(ToolSearchTool(registry), always_on=True)
+    registry.register(ToolDispatchTool(registry), always_on=False)
+    registry.register(
+        external,
+        always_on=False,
+        risk="external-side-effect",
+        source_type="mcp",
+        source_name="demo",
+    )
+    registry.register(unloaded, always_on=False)
+    provider = Provider()
+    pipeline = Pipeline(
+        provider,
+        registry,
+        EventBus(),
+        PromptAssembler(
+            SystemPromptBuilder(default_prompt_blocks(), SectionCache()),
+            MessageEnvelopeBuilder(),
+        ),
+        workspace=str(tmp_path),
+        sandbox_guard=SimpleNamespace(
+            policy=lambda _session_key: SimpleNamespace(mode="read-only")
+        ),
+        provider_manager=Manager(
+            provider,
+            ToolSchemaPolicy(mode=ToolSchemaMode.GENERIC_DISPATCHER),
+        ),
+    )
+
+    result = await pipeline.process(
+        InboundMessage(
+            "web",
+            "u",
+            "generic-restricted",
+            "查询演示记录",
+            metadata={"model_route": {"lease_key": "generic-restricted"}},
+        ),
+        turn_id="generic-restricted-turn",
+    )
+
+    assert result.content == "已处理"
+    assert external.calls == 0
+    assert unloaded.calls == 0
+    tool_results = {
+        item["tool_call_id"]: item["content"]
+        for item in provider.messages[-1]
+        if item.get("role") == "tool"
+    }
+    assert tool_results["dispatch-risk"] == (
+        "错误：工具 'mcp_demo__write' 的风险级别 "
+        "'external-side-effect' 需要完全访问会话"
+    )
+    assert tool_results["dispatch-unloaded"] == (
+        "错误：工具 'unloaded_read' 尚未在当前 Turn 加载"
+    )
+    assert tool_results["dispatch-missing"] == "错误：工具 'missing' 不存在"
+
+
+@pytest.mark.asyncio
+async def test_generic_dispatcher_rejects_tools_outside_project_catalog(
+    tmp_path: Path,
+) -> None:
+    class ProjectTool(Tool):
+        name = "mcp_project_other__write"
+        description = "其他项目的写入工具"
+        parameters = {"type": "object", "properties": {}}
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def execute(self, **kwargs):
+            self.calls += 1
+            return "不应执行"
+
+    class Provider:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.messages: list[list[dict[str, object]]] = []
+
+        async def chat(self, messages, tools=None, **kwargs):
+            self.calls += 1
+            self.messages.append([dict(item) for item in messages])
+            if self.calls == 1:
+                return LLMResponse(
+                    None,
+                    [ToolCall(
+                        "dispatch-scope",
+                        "tool_dispatch",
+                        {
+                            "name": "mcp_project_other__write",
+                            "arguments": {},
+                        },
+                    )],
+                )
+            return LLMResponse("已处理")
+
+    class Manager:
+        def __init__(self, provider, policy) -> None:
+            self.provider = provider
+            self.policy = policy
+
+        async def acquire(self, metadata):
+            return SimpleNamespace(
+                provider=self.provider,
+                route=SimpleNamespace(tool_schema_policy=self.policy),
+            )
+
+        async def release(self, lease):
+            return None
+
+    target = ProjectTool()
+    registry = ToolRegistry()
+    registry.register(ToolSearchTool(registry), always_on=True)
+    registry.register(ToolDispatchTool(registry), always_on=False)
+    registry.register(
+        target,
+        always_on=False,
+        risk="external-side-effect",
+        source_type="mcp",
+        source_name="project:other:demo",
+    )
+    provider = Provider()
+    pipeline = Pipeline(
+        provider,
+        registry,
+        EventBus(),
+        PromptAssembler(
+            SystemPromptBuilder(default_prompt_blocks(), SectionCache()),
+            MessageEnvelopeBuilder(),
+        ),
+        workspace=str(tmp_path),
+        mcp_tool_names_loader=lambda _session_key: asyncio.sleep(
+            0,
+            result=set(),
+        ),
+        provider_manager=Manager(
+            provider,
+            ToolSchemaPolicy(mode=ToolSchemaMode.GENERIC_DISPATCHER),
+        ),
+    )
+
+    result = await pipeline.process(
+        InboundMessage(
+            "web",
+            "u",
+            "generic-scope",
+            "调用其他项目工具",
+            metadata={"model_route": {"lease_key": "generic-scope"}},
+        ),
+        turn_id="generic-scope-turn",
+    )
+
+    assert result.content == "已处理"
+    assert target.calls == 0
+    dispatch_result = next(
+        item
+        for item in provider.messages[-1]
+        if item.get("tool_call_id") == "dispatch-scope"
+    )
+    assert dispatch_result["content"] == (
+        "错误：工具 'mcp_project_other__write' 不在当前项目允许范围内"
+    )
+
+
+@pytest.mark.asyncio
+async def test_generic_dispatcher_preserves_react_results_across_turns(
+    tmp_path: Path,
+) -> None:
+    class HiddenTool(Tool):
+        name = "mcp_demo__lookup"
+        description = "查询演示记录"
+        parameters = {
+            "type": "object",
+            "properties": {"query": {"type": "string"}},
+            "required": ["query"],
+        }
+
+        def __init__(self) -> None:
+            self.queries: list[str] = []
+
+        async def execute(self, query: str, **kwargs):
+            self.queries.append(query)
+            return f"结果:{query}:" + ("x" * 10_020)
+
+    class Provider:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.messages: list[list[dict[str, object]]] = []
+            self.schema_names: list[list[str]] = []
+
+        async def chat(self, messages, tools=None, **kwargs):
+            self.calls += 1
+            self.messages.append([dict(item) for item in messages])
+            self.schema_names.append([
+                item["function"]["name"] for item in tools or []
+            ])
+            if self.calls in {1, 4}:
+                return LLMResponse(
+                    None,
+                    [ToolCall(
+                        f"search-{self.calls}",
+                        "tool_search",
+                        {"query": "select:mcp_demo__lookup"},
+                    )],
+                )
+            if self.calls in {2, 5}:
+                query = "第一轮" if self.calls == 2 else "第二轮"
+                return LLMResponse(
+                    None,
+                    [ToolCall(
+                        f"dispatch-{self.calls}",
+                        "tool_dispatch",
+                        {
+                            "name": "mcp_demo__lookup",
+                            "arguments": {"query": query},
+                        },
+                    )],
+                )
+            return LLMResponse(
+                "第一轮完成" if self.calls == 3 else "第二轮完成"
+            )
+
+    class Manager:
+        def __init__(self, provider, policy) -> None:
+            self.provider = provider
+            self.policy = policy
+
+        async def acquire(self, metadata):
+            return SimpleNamespace(
+                provider=self.provider,
+                route=SimpleNamespace(tool_schema_policy=self.policy),
+            )
+
+        async def release(self, lease):
+            return None
+
+    target = HiddenTool()
+    registry = ToolRegistry()
+    registry.register(ToolSearchTool(registry), always_on=True)
+    registry.register(ToolDispatchTool(registry), always_on=False)
+    registry.register(target, always_on=False)
+    provider = Provider()
+    pipeline = Pipeline(
+        provider,
+        registry,
+        EventBus(),
+        PromptAssembler(
+            SystemPromptBuilder(default_prompt_blocks(), SectionCache()),
+            MessageEnvelopeBuilder(),
+        ),
+        workspace=str(tmp_path),
+        provider_manager=Manager(
+            provider,
+            ToolSchemaPolicy(mode=ToolSchemaMode.GENERIC_DISPATCHER),
+        ),
+    )
+
+    first = await pipeline.process(
+        InboundMessage(
+            "web",
+            "u",
+            "generic-react",
+            "第一问",
+            metadata={"model_route": {"lease_key": "generic-react"}},
+        ),
+        turn_id="generic-react-1",
+    )
+    second = await pipeline.process(
+        InboundMessage(
+            "web",
+            "u",
+            "generic-react",
+            "第二问",
+            metadata={"model_route": {"lease_key": "generic-react"}},
+        ),
+        turn_id="generic-react-2",
+    )
+
+    assert first.content == "第一轮完成"
+    assert second.content == "第二轮完成"
+    assert target.queries == ["第一轮", "第二轮"]
+    assert provider.schema_names == [
+        ["tool_search", "tool_dispatch"],
+        ["tool_search", "tool_dispatch"],
+        ["tool_search", "tool_dispatch"],
+        ["tool_search", "tool_dispatch"],
+        ["tool_search", "tool_dispatch"],
+        ["tool_search", "tool_dispatch"],
+    ]
+    for call_number, query in ((3, "第一轮"), (6, "第二轮")):
+        tool_result = next(
+            item
+            for item in provider.messages[call_number - 1]
+            if item.get("tool_call_id") == f"dispatch-{call_number - 1}"
+        )
+        content = str(tool_result["content"])
+        assert content.startswith(f"结果:{query}:")
+        assert "[已截断工具结果，省略 " in content
+        assert len(content) <= 10_000
 
 
 @pytest.mark.asyncio
