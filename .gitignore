@@ -42,6 +42,7 @@ Thumbs.db
 
 # 本地 Agent 规范与实现参考文档
 AGENTS.md
+/GLOSSARY.md
 refrence/
 docs/
 
