@@ -52,6 +52,7 @@ class PromptBlock(Protocol):
     label: str
     placement: "PromptPlacement"
     change_scope: "PromptChangeScope"
+    is_static: bool
     def render(self, ctx: TurnContext, cached_signature: str | None = None) -> str | None: ...
     def cache_signature(self, ctx: TurnContext) -> str | None: ...
 
@@ -81,6 +82,16 @@ _PLACEMENT_ORDER = {
     PromptPlacement.GENERATION_STABLE: 2,
     PromptPlacement.STABLE_TAIL: 3,
     PromptPlacement.TURN_DYNAMIC: 4,
+}
+
+# 每个位置只接受与缓存边界一致的变化范围；错配时必须在组装前失败，
+# 不能让高频内容静默进入稳定前缀。
+_ALLOWED_CHANGE_SCOPES = {
+    PromptPlacement.GLOBAL_STABLE: {PromptChangeScope.RELEASE},
+    PromptPlacement.SESSION_STABLE: {PromptChangeScope.SESSION},
+    PromptPlacement.GENERATION_STABLE: {PromptChangeScope.GENERATION},
+    PromptPlacement.STABLE_TAIL: {PromptChangeScope.SESSION},
+    PromptPlacement.TURN_DYNAMIC: {PromptChangeScope.TURN},
 }
 
 
@@ -125,19 +136,9 @@ class SectionCache:
 class _Block:
     priority = 0
     label = ""
-    placement = PromptPlacement.GLOBAL_STABLE
-    change_scope = PromptChangeScope.RELEASE
+    is_static = False
 
     def cache_signature(self, ctx: TurnContext) -> str | None: return None
-
-    @property
-    def is_static(self) -> bool:
-        """兼容旧诊断；实际分类由 placement 和 change_scope 决定。"""
-
-        return self.change_scope in {
-            PromptChangeScope.RELEASE,
-            PromptChangeScope.SESSION,
-        }
 
 
 class BeanPromptBlock(_Block):
@@ -161,7 +162,7 @@ class BeanPromptBlock(_Block):
 
 
 class BehaviorRulesPromptBlock(_Block):
-    priority, label = 15, "behavior_rules"
+    priority, label, is_static = 15, "behavior_rules", True
     placement, change_scope = PromptPlacement.GLOBAL_STABLE, PromptChangeScope.RELEASE
     def render(self, ctx: TurnContext, cached_signature: str | None = None) -> str:
         return (
@@ -183,7 +184,7 @@ class BehaviorRulesPromptBlock(_Block):
 class ProcessCommunicationPromptBlock(_Block):
     """约束用户可见的过程说明，不介入工具选择或结果生成。"""
 
-    priority, label = 16, "process_communication"
+    priority, label, is_static = 16, "process_communication", True
     placement, change_scope = PromptPlacement.GLOBAL_STABLE, PromptChangeScope.RELEASE
 
     def render(self, ctx: TurnContext, cached_signature: str | None = None) -> str:
@@ -201,7 +202,7 @@ class ProcessCommunicationPromptBlock(_Block):
 
 
 class SkillsCatalogPromptBlock(_Block):
-    priority, label = 20, "skills_catalog"
+    priority, label, is_static = 20, "skills_catalog", True
     placement, change_scope = PromptPlacement.SESSION_STABLE, PromptChangeScope.SESSION
     def render(self, ctx: TurnContext, cached_signature: str | None = None) -> str | None:
         summary = cached_signature if cached_signature is not None else (
@@ -249,6 +250,31 @@ class SessionContextPromptBlock(_Block):
         return f"{session}\n\n{ctx.shell_environment}" if ctx.shell_environment else session
 
 
+class CheckpointSummaryPromptBlock(_Block):
+    """把 generation 级 checkpoint 摘要纳入 L2 固定顺序。"""
+
+    priority, label = 40, "checkpoint_summary"
+    placement, change_scope = (
+        PromptPlacement.GENERATION_STABLE,
+        PromptChangeScope.GENERATION,
+    )
+
+    def render(
+        self,
+        ctx: TurnContext,
+        cached_signature: str | None = None,
+    ) -> str | None:
+        summary = ctx.checkpoint_summary.strip()
+        if not summary:
+            return None
+        return (
+            "<session-context-compaction>\n"
+            "以下是已归档历史的上下文摘要；与当前用户原文冲突时以原文为准。\n"
+            f"{summary}\n"
+            "</session-context-compaction>"
+        )
+
+
 class ActiveToolsPromptBlock(_Block):
     priority, label = 50, "active_tools"
     placement, change_scope = PromptPlacement.TURN_DYNAMIC, PromptChangeScope.TURN
@@ -290,6 +316,15 @@ class RetrievedMemoryPromptBlock(_Block):
 
 class SystemPromptBuilder:
     def __init__(self, blocks: list[PromptBlock], cache: SectionCache | None = None) -> None:
+        for block in blocks:
+            placement = getattr(block, "placement", None)
+            change_scope = getattr(block, "change_scope", None)
+            if placement not in _PLACEMENT_ORDER:
+                raise ValueError(f"PromptBlock {block.label} 缺少合法 placement")
+            if change_scope not in _ALLOWED_CHANGE_SCOPES[placement]:
+                raise ValueError(
+                    f"PromptBlock {block.label} 的 change_scope 与 placement 不兼容"
+                )
         self._blocks = sorted(
             blocks,
             key=lambda block: (_PLACEMENT_ORDER[block.placement], block.priority),
@@ -303,10 +338,7 @@ class SystemPromptBuilder:
         for block in self._blocks:
             if block.label in disabled:
                 continue
-            cacheable = block.change_scope in {
-                PromptChangeScope.RELEASE,
-                PromptChangeScope.SESSION,
-            }
+            cacheable = bool(block.is_static)
             signature = block.cache_signature(ctx) if cacheable else None
             content = self._cache.get(ctx.workspace, block.label, signature) if signature else None
             cache_hit = content is not None
@@ -337,11 +369,12 @@ class SystemPromptBuilder:
 
 
 def default_prompt_blocks() -> list[PromptBlock]:
-    return [BeanPromptBlock(), BehaviorRulesPromptBlock(), ProcessCommunicationPromptBlock(), SkillsCatalogPromptBlock(), SelfModelPromptBlock(), LongTermMemoryPromptBlock(), SessionContextPromptBlock(), DeferredToolsHintBlock(), ActiveToolsPromptBlock(), ActiveSkillsPromptBlock(), RetrievedMemoryPromptBlock()]
+    return [BeanPromptBlock(), BehaviorRulesPromptBlock(), ProcessCommunicationPromptBlock(), SkillsCatalogPromptBlock(), SelfModelPromptBlock(), LongTermMemoryPromptBlock(), CheckpointSummaryPromptBlock(), SessionContextPromptBlock(), DeferredToolsHintBlock(), ActiveToolsPromptBlock(), ActiveSkillsPromptBlock(), RetrievedMemoryPromptBlock()]
 
 
 __all__ = [
     "BeanPromptBlock",
+    "CheckpointSummaryPromptBlock",
     "DeferredToolsHintBlock",
     "ProcessCommunicationPromptBlock",
     "PromptChangeScope",
