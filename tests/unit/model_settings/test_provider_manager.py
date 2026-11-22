@@ -17,7 +17,12 @@ class Discovery:
         return []
 
 
-def setup(tmp_path: Path, *, protocol: str = "chat_completions"):
+def setup(
+    tmp_path: Path,
+    *,
+    protocol: str = "chat_completions",
+    capabilities_json: dict[str, object] | None = None,
+):
     store = ModelSettingsStore(tmp_path / "models.db")
     secrets = MemorySecretStore()
     connection = store.save_connection(ModelConnection(
@@ -27,6 +32,7 @@ def setup(tmp_path: Path, *, protocol: str = "chat_completions"):
         "one", "reasoner", "Reasoner", context_window=64000, max_output_tokens=8000,
         supports_reasoning=True, reasoning_options=("low", "high"), adapter="deepseek",
         metadata_source="models.dev:deepseek", protocol=protocol,
+        capabilities_json=dict(capabilities_json or {}),
     ))
     secrets.set(connection.secret_ref, "secret-value")
     settings = ModelSettingsService(
@@ -74,6 +80,38 @@ async def test_responses_protocol_is_frozen_from_model_profile(tmp_path: Path) -
 
     assert lease.provider.wire_api == "responses"
     await manager.release(lease)
+    await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_session_cache_policy_is_frozen_without_using_session_as_key(
+    tmp_path: Path,
+) -> None:
+    _store, settings, manager, _connection, _profile = setup(
+        tmp_path,
+        capabilities_json={
+            "prompt_cache": {
+                "key_policy": "session",
+                "protocols": {
+                    "chat_completions": {
+                        "supports_cache_key": True,
+                    },
+                },
+            },
+        },
+    )
+
+    frozen = manager.freeze(
+        settings,
+        session_key="web:alpha",
+        requested=ModelRoute("one", "reasoner"),
+    )
+    cache_policy = frozen.metadata()["prompt_cache_policy"]
+    cache_key = cache_policy["request_fields"]["prompt_cache_key"]
+
+    assert cache_key.startswith("bean-")
+    assert cache_key != "web:alpha"
+    assert cache_policy["cache_key"] == cache_key
     await manager.close()
 
 
