@@ -147,6 +147,9 @@ class WebEventMapper:
                 "total_input_tokens": event.total_input_tokens,
                 "cache_hit_rate": event.cache_hit_rate,
                 "total_output_tokens": event.total_output_tokens,
+                "request_hit_rate": event.request_hit_rate,
+                "available_request_count": event.available_request_count,
+                "unavailable_request_count": event.unavailable_request_count,
             })
         if isinstance(event, SessionUpdated):
             return _mapped(event.session_key, {
@@ -342,6 +345,17 @@ class WebEventMapper:
                 else None
             ),
             "total_output_tokens": _non_negative_int(snapshot.get("total_output_tokens")),
+            "request_hit_rate": (
+                float(snapshot["request_hit_rate"])
+                if snapshot.get("request_hit_rate") is not None
+                else None
+            ),
+            "available_request_count": _non_negative_int(
+                snapshot.get("available_request_count")
+            ),
+            "unavailable_request_count": _non_negative_int(
+                snapshot.get("unavailable_request_count")
+            ),
         }
         return _mapped(session_key, payload)
 

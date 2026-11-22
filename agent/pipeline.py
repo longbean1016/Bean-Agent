@@ -1485,6 +1485,7 @@ class Pipeline:
                             turn_id,
                             iteration,
                             usage,
+                            request_diagnostic,
                         )
 
                     response = await provider.chat(
@@ -1702,6 +1703,7 @@ class Pipeline:
                 turn_id,
                 iteration,
                 response,
+                request_diagnostic,
             )
             _log_prompt_cache_usage(
                 session_key=message.session_key,
@@ -2603,28 +2605,51 @@ class Pipeline:
         turn_id: str,
         iteration: int,
         response: LLMResponse,
+        request_diagnostic: PromptCacheRequestDiagnostics,
     ) -> None:
         usage = getattr(response, "usage", None)
-        if not isinstance(usage, ProviderUsage):
-            return
-        await self._record_session_usage_values(session_key, turn_id, iteration, usage)
+        await self._record_session_usage_values(
+            session_key,
+            turn_id,
+            iteration,
+            usage if isinstance(usage, ProviderUsage) else None,
+            request_diagnostic,
+        )
 
     async def _record_session_usage_values(
         self,
         session_key: str,
         turn_id: str,
         iteration: int,
-        usage: ProviderUsage,
+        usage: ProviderUsage | None,
+        request_diagnostic: PromptCacheRequestDiagnostics | None,
     ) -> None:
         """持久化一次模型调用的最新归一化 usage 样本。"""
 
         if self._session_usage_writer is None:
             return
         values = {
-            "uncached_input_tokens": max(0, int(usage.uncached_input_tokens)),
-            "cache_read_tokens": max(0, int(usage.cache_read_tokens)),
-            "cache_write_tokens": max(0, int(usage.cache_write_tokens)),
-            "output_tokens": max(0, int(usage.output_tokens)),
+            "usage_status": "available" if usage is not None else "unavailable",
+            "uncached_input_tokens": (
+                max(0, int(usage.uncached_input_tokens))
+                if usage is not None else 0
+            ),
+            "cache_read_tokens": (
+                max(0, int(usage.cache_read_tokens))
+                if usage is not None else 0
+            ),
+            "cache_write_tokens": (
+                max(0, int(usage.cache_write_tokens))
+                if usage is not None else 0
+            ),
+            "output_tokens": (
+                max(0, int(usage.output_tokens))
+                if usage is not None else 0
+            ),
+            "metadata": _usage_trajectory_metadata(
+                iteration=iteration,
+                diagnostic=request_diagnostic,
+            ),
         }
         try:
             aggregate = await self._session_usage_writer(
@@ -2649,6 +2674,16 @@ class Pipeline:
                     if aggregate.get("cache_hit_rate") is not None else None
                 ),
                 total_output_tokens=int(aggregate.get("total_output_tokens") or 0),
+                request_hit_rate=(
+                    float(aggregate["request_hit_rate"])
+                    if aggregate.get("request_hit_rate") is not None else None
+                ),
+                available_request_count=int(
+                    aggregate.get("available_request_count") or 0
+                ),
+                unavailable_request_count=int(
+                    aggregate.get("unavailable_request_count") or 0
+                ),
             ))
         except Exception:
             logger.exception("广播会话模型用量失败 session=%s", session_key)
@@ -2763,6 +2798,49 @@ def _log_prompt_cache_guard(
         epoch_id,
         reason.value if reason is not None else "none",
     )
+
+
+def _usage_trajectory_metadata(
+    *,
+    iteration: int,
+    diagnostic: PromptCacheRequestDiagnostics | None,
+) -> dict[str, Any]:
+    """从 Guard 诊断提取结构化 request metadata，不写入 Prompt 正文。"""
+
+    guard_state = diagnostic.guard_state if diagnostic is not None else None
+    reason = (
+        diagnostic.invalidation_reason
+        if diagnostic is not None
+        else None
+    )
+    if reason is CacheInvalidationReason.CACHE_EXPIRED:
+        request_type = "cache_expired"
+    elif reason is CacheInvalidationReason.GENERATION_CHANGED:
+        request_type = "post_compaction"
+    elif diagnostic is None:
+        request_type = "cold_start"
+    elif reason is None:
+        request_type = "warm_main"
+    else:
+        request_type = "cold_start"
+    return {
+        "provider": guard_state.provider if guard_state is not None else "",
+        "model": guard_state.model if guard_state is not None else "",
+        "wire_api": (
+            guard_state.protocol if guard_state is not None else ""
+        ),
+        "cache_epoch": (
+            diagnostic.epoch_id if diagnostic is not None else ""
+        ),
+        "generation": (
+            guard_state.generation if guard_state is not None else 0
+        ),
+        "request_type": request_type,
+        "request_kind": "main" if iteration == 1 else "react",
+        "cache_invalidation_reason": (
+            reason.value if reason is not None else None
+        ),
+    }
 
 
 def _provider_pressure_tokens(response: LLMResponse) -> int | None:

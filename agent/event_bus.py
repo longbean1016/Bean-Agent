@@ -93,6 +93,9 @@ class SessionUsageUpdated:
     total_input_tokens: int
     cache_hit_rate: float | None
     total_output_tokens: int
+    request_hit_rate: float | None = None
+    available_request_count: int = 0
+    unavailable_request_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)

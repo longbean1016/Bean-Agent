@@ -1288,6 +1288,14 @@ class SessionStore:
 
         return self._get_session_usage_sync(session_key)
 
+    def get_session_usage_trajectory(
+        self,
+        session_key: str,
+    ) -> list[dict[str, Any]]:
+        """按请求序号读取逐请求 usage 轨迹。"""
+
+        return self._get_session_usage_trajectory_sync(session_key)
+
     def close(self) -> None:
         """幂等关闭 SQLite 连接。"""
 
@@ -1466,10 +1474,13 @@ class SessionStore:
                     session_key                  TEXT NOT NULL,
                     turn_id                     TEXT NOT NULL,
                     iteration                   INTEGER NOT NULL,
+                    request_seq                 INTEGER NOT NULL DEFAULT 0,
                     uncached_input_tokens      INTEGER NOT NULL DEFAULT 0,
                     cache_read_tokens          INTEGER NOT NULL DEFAULT 0,
                     cache_write_tokens         INTEGER NOT NULL DEFAULT 0,
                     output_tokens              INTEGER NOT NULL DEFAULT 0,
+                    usage_status               TEXT NOT NULL DEFAULT 'available',
+                    metadata_json              TEXT NOT NULL DEFAULT '{}',
                     updated_at                 TEXT NOT NULL,
                     PRIMARY KEY (session_key, turn_id, iteration),
                     FOREIGN KEY (session_key) REFERENCES sessions(key)
@@ -1562,6 +1573,38 @@ class SessionStore:
                 self._conn.execute(
                     "ALTER TABLE surface_events ADD COLUMN source_event_seqs TEXT"
                 )
+            usage_columns = {
+                str(row["name"])
+                for row in self._conn.execute("PRAGMA table_info(session_usage)")
+            }
+            if "request_seq" not in usage_columns:
+                self._conn.execute(
+                    "ALTER TABLE session_usage ADD COLUMN request_seq INTEGER NOT NULL DEFAULT 0"
+                )
+            if "usage_status" not in usage_columns:
+                self._conn.execute(
+                    "ALTER TABLE session_usage ADD COLUMN usage_status TEXT NOT NULL DEFAULT 'available'"
+                )
+            if "metadata_json" not in usage_columns:
+                self._conn.execute(
+                    "ALTER TABLE session_usage ADD COLUMN metadata_json TEXT NOT NULL DEFAULT '{}'"
+                )
+            self._conn.execute(
+                """
+                UPDATE session_usage AS current
+                SET request_seq = (
+                    SELECT COUNT(*)
+                    FROM session_usage AS prior
+                    WHERE prior.session_key = current.session_key
+                      AND prior.rowid <= current.rowid
+                )
+                WHERE request_seq = 0
+                """
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_session_usage_request_seq "
+                "ON session_usage(session_key, request_seq)"
+            )
             try:
                 self._conn.executescript(
                     """
@@ -2990,32 +3033,68 @@ class SessionStore:
                 "output_tokens",
             )
         }
+        usage_status = str(usage.get("usage_status") or "available").strip().lower()
+        if usage_status not in {"available", "unavailable"}:
+            usage_status = "unavailable"
+        metadata = usage.get("metadata")
+        metadata_json = json.dumps(
+            metadata if isinstance(metadata, dict) else {},
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
+        )
         safe_iteration = max(1, int(iteration))
         with self._lock:
             self._ensure_open()
             if self._conn.execute("SELECT 1 FROM sessions WHERE key = ?", (key,)).fetchone() is None:
                 raise ValueError(f"session usage session 不存在: {key}")
+            existing = self._conn.execute(
+                """
+                SELECT request_seq
+                FROM session_usage
+                WHERE session_key = ? AND turn_id = ? AND iteration = ?
+                """,
+                (key, clean_turn, safe_iteration),
+            ).fetchone()
+            if existing is not None:
+                request_seq = max(0, int(existing["request_seq"] or 0))
+            else:
+                next_row = self._conn.execute(
+                    """
+                    SELECT COALESCE(MAX(request_seq), 0) + 1 AS next_seq
+                    FROM session_usage WHERE session_key = ?
+                    """,
+                    (key,),
+                ).fetchone()
+                request_seq = max(1, int(next_row["next_seq"] or 1))
             self._conn.execute(
                 """
                 INSERT INTO session_usage(
-                    session_key, turn_id, iteration, uncached_input_tokens,
-                    cache_read_tokens, cache_write_tokens, output_tokens, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    session_key, turn_id, iteration, request_seq,
+                    uncached_input_tokens, cache_read_tokens, cache_write_tokens,
+                    output_tokens, usage_status, metadata_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(session_key, turn_id, iteration) DO UPDATE SET
                     uncached_input_tokens = excluded.uncached_input_tokens,
                     cache_read_tokens = excluded.cache_read_tokens,
                     cache_write_tokens = excluded.cache_write_tokens,
                     output_tokens = excluded.output_tokens,
+                    usage_status = excluded.usage_status,
+                    metadata_json = excluded.metadata_json,
                     updated_at = excluded.updated_at
                 """,
                 (
                     key,
                     clean_turn,
                     safe_iteration,
+                    request_seq,
                     values["uncached_input_tokens"],
                     values["cache_read_tokens"],
                     values["cache_write_tokens"],
                     values["output_tokens"],
+                    usage_status,
+                    metadata_json,
                     _now_iso(),
                 ),
             )
@@ -3036,31 +3115,42 @@ class SessionStore:
             return self._aggregate_session_usage_locked(key)
 
     def _aggregate_session_usage_locked(self, key: str) -> dict[str, Any]:
-        row = self._conn.execute(
+        rows = self._conn.execute(
             """
-            SELECT
-                COALESCE(SUM(uncached_input_tokens), 0) AS uncached,
-                COALESCE(SUM(cache_read_tokens), 0) AS cache_read,
-                COALESCE(SUM(cache_write_tokens), 0) AS cache_write,
-                COALESCE(SUM(output_tokens), 0) AS output
-            FROM session_usage WHERE session_key = ?
+            SELECT *
+            FROM session_usage
+            WHERE session_key = ?
+            ORDER BY request_seq, updated_at
             """,
             (key,),
-        ).fetchone()
-        uncached = int(row["uncached"] or 0)
-        cache_read = int(row["cache_read"] or 0)
-        cache_write = int(row["cache_write"] or 0)
-        output = int(row["output"] or 0)
-        total_input = uncached + cache_read + cache_write
-        # 输入总量包含缓存读写；命中率只有存在输入时才有定义。
-        return {
-            "total_uncached_input_tokens": uncached,
-            "total_cache_read_tokens": cache_read,
-            "total_cache_write_tokens": cache_write,
-            "total_input_tokens": total_input,
-            "cache_hit_rate": (cache_read / total_input if total_input else None),
-            "total_output_tokens": output,
-        }
+        ).fetchall()
+        scenarios: dict[str, list[dict[str, Any]]] = {}
+        for row in rows:
+            metadata = _load_json_object(row["metadata_json"])
+            request_type = str(metadata.get("request_type") or "unknown")
+            scenarios.setdefault(request_type, []).append({
+                **dict(row),
+                "metadata": metadata,
+            })
+        return _aggregate_usage_rows(rows, scenarios)
+
+    def _get_session_usage_trajectory_sync(
+        self,
+        session_key: str,
+    ) -> list[dict[str, Any]]:
+        key = self._validate_session_key(session_key)
+        with self._lock:
+            self._ensure_open()
+            rows = self._conn.execute(
+                """
+                SELECT *
+                FROM session_usage
+                WHERE session_key = ?
+                ORDER BY request_seq, updated_at
+                """,
+                (key,),
+            ).fetchall()
+        return [_usage_trajectory_row(row) for row in rows]
 
     def _message_to_history(
         self,
@@ -3543,6 +3633,90 @@ def _load_json_dict_list(value: object) -> list[dict[str, Any]]:
     except (TypeError, json.JSONDecodeError):
         return []
     return [dict(item) for item in loaded if isinstance(item, dict)] if isinstance(loaded, list) else []
+
+
+def _usage_trajectory_row(row: sqlite3.Row) -> dict[str, Any]:
+    """将一行 usage 还原为轨迹条目；不可用样本不伪装成零命中。"""
+
+    metadata = _load_json_object(row["metadata_json"])
+    available = str(row["usage_status"]) == "available"
+    uncached = int(row["uncached_input_tokens"] or 0)
+    cache_read = int(row["cache_read_tokens"] or 0)
+    cache_write = int(row["cache_write_tokens"] or 0)
+    output = int(row["output_tokens"] or 0)
+    return {
+        "session_key": str(row["session_key"]),
+        "turn_id": str(row["turn_id"]),
+        "iteration": int(row["iteration"]),
+        "request_seq": int(row["request_seq"]),
+        "usage_status": "available" if available else "unavailable",
+        "normalized_input_tokens": (
+            uncached + cache_read + cache_write if available else None
+        ),
+        "uncached_input_tokens": uncached if available else None,
+        "cache_read_tokens": cache_read if available else None,
+        "cache_write_tokens": cache_write if available else None,
+        "output_tokens": output if available else None,
+        **metadata,
+        "updated_at": str(row["updated_at"]),
+    }
+
+
+def _aggregate_usage_rows(
+    rows: list[sqlite3.Row],
+    scenarios: dict[str, list[dict[str, Any]]],
+) -> dict[str, Any]:
+    """聚合真实 usage；unavailable 仅计入覆盖情况，不进入命中率分母。"""
+
+    overall = _summarize_usage_rows([dict(row) for row in rows])
+    scenario_results = {
+        name: _summarize_usage_rows(items)
+        for name, items in sorted(scenarios.items())
+    }
+    return {
+        "total_uncached_input_tokens": overall["total_uncached_input_tokens"],
+        "total_cache_read_tokens": overall["total_cache_read_tokens"],
+        "total_cache_write_tokens": overall["total_cache_write_tokens"],
+        "total_input_tokens": overall["total_input_tokens"],
+        "cache_hit_rate": overall["cache_hit_rate"],
+        "total_output_tokens": overall["total_output_tokens"],
+        "request_hit_rate": overall["request_hit_rate"],
+        "available_request_count": overall["available_request_count"],
+        "unavailable_request_count": overall["unavailable_request_count"],
+        "scenarios": scenario_results,
+    }
+
+
+def _summarize_usage_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    available = [
+        row for row in rows
+        if str(row.get("usage_status") or "") == "available"
+    ]
+    uncached = sum(int(row.get("uncached_input_tokens") or 0) for row in available)
+    cache_read = sum(int(row.get("cache_read_tokens") or 0) for row in available)
+    cache_write = sum(int(row.get("cache_write_tokens") or 0) for row in available)
+    output = sum(int(row.get("output_tokens") or 0) for row in available)
+    total_input = uncached + cache_read + cache_write
+    hit_requests = sum(
+        1 for row in available
+        if int(row.get("cache_read_tokens") or 0) > 0
+    )
+    return {
+        "request_count": len(rows),
+        "available_request_count": len(available),
+        "unavailable_request_count": len(rows) - len(available),
+        "total_uncached_input_tokens": uncached,
+        "total_cache_read_tokens": cache_read,
+        "total_cache_write_tokens": cache_write,
+        "total_input_tokens": total_input,
+        "cache_hit_rate": (
+            cache_read / total_input if total_input > 0 else None
+        ),
+        "request_hit_rate": (
+            hit_requests / len(available) if available else None
+        ),
+        "total_output_tokens": output,
+    }
 
 
 def _prepare_matches_checkpoint(

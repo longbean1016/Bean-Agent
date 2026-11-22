@@ -395,6 +395,20 @@ class SessionManager:
                 session.metadata["reference_context"] = deepcopy(snapshot)
             return deepcopy(snapshot)
 
+    async def load_session_usage_trajectory(
+        self,
+        session_key: str,
+    ) -> list[dict[str, Any]]:
+        """读取按请求序号排列的真实缓存 usage 轨迹。"""
+
+        self._ensure_open()
+        key = self._validate_session_key(session_key)
+        async with self._lock_for(key):
+            return await asyncio.to_thread(
+                self._store.get_session_usage_trajectory,
+                key,
+            )
+
     async def save_skill_snapshot(
         self,
         session_key: str,
