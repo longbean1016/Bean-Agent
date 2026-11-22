@@ -10,6 +10,10 @@ from typing import Any
 from agent.config_models import LLMConfig
 from agent.model_capabilities import resolve_context_window
 from agent.provider import LLMProvider, supported_wire_apis
+from agent.provider_cache import (
+    ProviderCachePolicy,
+    resolve_provider_cache_policy,
+)
 from model_settings.adapters import AdapterRegistry
 from model_settings.models import CapabilityProbe, ModelConnection, ModelProfile, ModelRoute
 from model_settings.secrets import SecretStore
@@ -28,6 +32,7 @@ class FrozenModelRoute:
     effective_reasoning_effort: str | None
     runtime_id: str
     cache_key: str
+    prompt_cache_policy: ProviderCachePolicy
     connection_name: str = ""
     model_display_name: str = ""
 
@@ -44,6 +49,7 @@ class FrozenModelRoute:
             "effective_reasoning_effort": self.effective_reasoning_effort,
             "model_runtime_id": self.runtime_id,
             "lease_key": self.cache_key,
+            "prompt_cache_policy": self.prompt_cache_policy.to_dict(),
         }
         if self.connection_name:
             metadata["connection_name"] = self.connection_name
@@ -114,6 +120,10 @@ class ProviderManager:
             effective_reasoning_effort=effective_effort,
             runtime_id=runtime_id,
             cache_key=key,
+            prompt_cache_policy=resolve_provider_cache_policy(
+                profile,
+                session_key=session_key,
+            ),
             connection_name=connection.name,
             model_display_name=profile.display_name,
         )

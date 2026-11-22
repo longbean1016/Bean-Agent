@@ -20,6 +20,7 @@ from agent.provider import (
     WireProtocolError,
     create_vision_provider,
 )
+from agent.provider_cache import ProviderCachePolicy
 
 
 def _ns(**values: Any) -> SimpleNamespace:
@@ -164,6 +165,34 @@ async def test_malformed_wire_response_is_normalized_without_retry() -> None:
         await provider.complete([{"role": "user", "content": "问题"}])
 
     assert len(client.completions.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_chat_wire_serializes_resolved_cache_policy_fields() -> None:
+    response = _ns(
+        choices=[_ns(message=_ns(content="完成", tool_calls=[]))],
+        usage=None,
+    )
+    client = _Client(response)
+    provider = _provider(client)
+    policy = ProviderCachePolicy(
+        protocol="chat_completions",
+        cache_key="shared-prefix",
+        retention="24h",
+        request_fields={
+            "prompt_cache_key": "shared-prefix",
+            "prompt_cache_retention": "24h",
+        },
+    )
+
+    await provider.complete(
+        [{"role": "user", "content": "问题"}],
+        prompt_cache_policy=policy,
+    )
+
+    request = client.completions.calls[0]
+    assert request["prompt_cache_key"] == "shared-prefix"
+    assert request["prompt_cache_retention"] == "24h"
 
 
 def test_create_vision_provider_builds_independent_configured_client(

@@ -30,6 +30,7 @@ from agent.prompt_cache_log import PromptCacheLogWriter
 from agent.prompt_assembler import MessageEnvelopeBuilder, PromptAssembler
 from agent.prompt_block import SectionCache, SystemPromptBuilder, default_prompt_blocks
 from agent.provider import ContextLengthError, LLMResponse, ToolCall
+from agent.provider_cache import ProviderCachePolicy
 from agent.skills import SkillsLoader
 from session.manager import SessionManager
 from tools.base import Tool
@@ -785,6 +786,89 @@ async def test_pipeline_wire_api_change_starts_new_cache_epoch(
     ]
     assert rows[0]["epoch_id"] != rows[1]["epoch_id"]
     assert rows[1]["common_prefix_messages"] == 0
+
+
+@pytest.mark.asyncio
+async def test_pipeline_forwards_frozen_cache_policy_and_changes_epoch(
+    tmp_path: Path,
+) -> None:
+    class Provider:
+        model = "cache-model"
+        provider_name = "cache-provider"
+        wire_api = "chat_completions"
+        context_window = 100_000
+        max_tokens = 100
+
+        def __init__(self) -> None:
+            self.calls: list[dict[str, object]] = []
+
+        async def chat(self, messages, tools=None, **kwargs):
+            self.calls.append(dict(kwargs))
+            return LLMResponse(
+                "完成",
+                cache_prompt_tokens=100,
+                cache_hit_tokens=0,
+            )
+
+    class Manager:
+        def __init__(self, provider, policy) -> None:
+            self.provider = provider
+            self.policy = policy
+
+        async def acquire(self, metadata):
+            return SimpleNamespace(
+                provider=self.provider,
+                route=SimpleNamespace(prompt_cache_policy=self.policy),
+            )
+
+        async def release(self, lease):
+            return None
+
+    provider = Provider()
+    manager = Manager(
+        provider,
+        ProviderCachePolicy(
+            protocol="chat_completions",
+            cache_key="key-a",
+            request_fields={"prompt_cache_key": "key-a"},
+        ),
+    )
+    pipeline = Pipeline(
+        provider,
+        ToolRegistry(),
+        EventBus(),
+        PromptAssembler(
+            SystemPromptBuilder(default_prompt_blocks(), SectionCache()),
+            MessageEnvelopeBuilder(),
+        ),
+        workspace=str(tmp_path),
+        prompt_cache_log=PromptCacheLogWriter(tmp_path),
+        provider_manager=manager,
+    )
+    message = InboundMessage(
+        "web",
+        "u",
+        "c",
+        "相同请求",
+        metadata={"model_route": {"lease_key": "route-a"}},
+    )
+
+    await pipeline.process(message, turn_id="cache-policy-a")
+    manager.policy = ProviderCachePolicy(
+        protocol="chat_completions",
+        cache_key="key-b",
+        request_fields={"prompt_cache_key": "key-b"},
+    )
+    await pipeline.process(message, turn_id="cache-policy-b")
+
+    assert provider.calls[0]["prompt_cache_policy"].cache_key == "key-a"
+    assert provider.calls[1]["prompt_cache_policy"].cache_key == "key-b"
+    path = next((tmp_path / "logs" / "prompt-cache").glob("*.log"))
+    rows = [
+        json.loads(line)
+        for line in path.read_text(encoding="utf-8").splitlines()
+    ]
+    assert rows[0]["epoch_id"] != rows[1]["epoch_id"]
 
 
 @pytest.mark.asyncio

@@ -25,6 +25,7 @@ from openai import AsyncOpenAI
 from agent.config_models import LLMConfig, VisionConfig
 from agent.context_budget import estimate_payload_tokens, estimate_tokens
 from agent.model_capabilities import resolve_context_window
+from agent.provider_cache import ProviderCachePolicy
 
 logger = logging.getLogger(__name__)
 
@@ -487,6 +488,7 @@ class WireAPIRequest:
     extra_body: dict[str, Any]
     disable_thinking: bool
     system_prompt: str
+    prompt_cache_policy: ProviderCachePolicy | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -565,6 +567,10 @@ class ChatCompletionsWireAdapter:
             model_id=request.model,
             disable_thinking=request.disable_thinking,
         )
+        if request.prompt_cache_policy is not None:
+            wire_request.update(
+                dict(request.prompt_cache_policy.request_fields)
+            )
         if on_request is not None:
             try:
                 # 该观察点必须位于全部协议归一化之后，Guard 才能检查真实 payload。
@@ -804,6 +810,8 @@ class ResponsesWireAdapter:
         if converted_tools:
             body["tools"] = converted_tools
             body["tool_choice"] = _responses_tool_choice(request.tool_choice)
+        if request.prompt_cache_policy is not None:
+            body.update(dict(request.prompt_cache_policy.request_fields))
 
         if on_request is not None:
             try:
@@ -1451,6 +1459,7 @@ class LLMProvider:
         on_content_delta: StreamCallback | None = None,
         on_usage: UsageCallback | None = None,
         on_request: RequestObserver | None = None,
+        prompt_cache_policy: ProviderCachePolicy | None = None,
     ) -> LLMResponse:
         """调用模型；传入增量回调时使用流式接口，否则返回普通响应。
 
@@ -1470,6 +1479,12 @@ class LLMProvider:
         adapter = self._wire_adapter
         if adapter is None:
             raise ValueError(f"不支持的 Wire API: {self._wire_api or '<empty>'}")
+        if (
+            prompt_cache_policy is not None
+            and prompt_cache_policy.protocol
+            and prompt_cache_policy.protocol != self._wire_api
+        ):
+            raise ValueError("Provider Cache Policy 与 Wire API 不匹配")
         return await adapter.send(
             client=self._client,
             strategy=strategy,
@@ -1486,6 +1501,7 @@ class LLMProvider:
                     self._force_disable_thinking or disable_thinking
                 ),
                 system_prompt=self._system_prompt,
+                prompt_cache_policy=prompt_cache_policy,
             ),
             runtime=WireRuntimeOptions(
                 base_url=self._base_url,
@@ -1509,6 +1525,7 @@ class LLMProvider:
         tool_choice: str | dict[str, Any] = "auto",
         extra_body: dict[str, Any] | None = None,
         disable_thinking: bool = False,
+        prompt_cache_policy: ProviderCachePolicy | None = None,
     ) -> LLMResponse:
         """执行一次明确的非流式调用。
 
@@ -1524,6 +1541,7 @@ class LLMProvider:
             tool_choice=tool_choice,
             extra_body=extra_body,
             disable_thinking=disable_thinking,
+            prompt_cache_policy=prompt_cache_policy,
         )
 
     async def close(self) -> None:

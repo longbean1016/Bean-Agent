@@ -42,6 +42,7 @@ from agent.prompt_cache_diagnostics import (
 )
 from agent.prompt_cache_log import PromptCacheLogWriter
 from agent.provider import ContextLengthError, LLMResponse, ProviderUsage
+from agent.provider_cache import ProviderCachePolicy
 from agent.skills import SkillSnapshotView, SkillsLoader, collect_skill_mentions
 from agent.tool_projection import (
     project_result_preview,
@@ -63,6 +64,7 @@ class ProviderApi(Protocol):
 
 class ProviderLeaseApi(Protocol):
     provider: ProviderApi
+    route: Any
 
 
 class ProviderManagerApi(Protocol):
@@ -312,7 +314,17 @@ class Pipeline:
             return await self._process_with_provider(message, turn_id=turn_id, provider=self._provider)
         lease = await self._provider_manager.acquire(route)
         try:
-            return await self._process_with_provider(message, turn_id=turn_id, provider=lease.provider)
+            cache_policy = getattr(
+                getattr(lease, "route", None),
+                "prompt_cache_policy",
+                None,
+            )
+            return await self._process_with_provider(
+                message,
+                turn_id=turn_id,
+                provider=lease.provider,
+                prompt_cache_policy=cache_policy,
+            )
         finally:
             await self._provider_manager.release(lease)
 
@@ -322,6 +334,7 @@ class Pipeline:
         *,
         turn_id: str,
         provider: ProviderApi,
+        prompt_cache_policy: ProviderCachePolicy | None = None,
     ) -> PipelineResult:
         turn_started_at = datetime.now(_LOCAL_TZ).isoformat()
         presentation = TurnPresentation(turn_started_at)
@@ -788,6 +801,7 @@ class Pipeline:
                             assembled.messages,
                             tool_schemas,
                             tool_choice="auto",
+                            prompt_cache_policy=prompt_cache_policy,
                         )
                     )[:16]
                     if llm_context_frame:
@@ -972,6 +986,7 @@ class Pipeline:
                                 sent_messages,
                                 sent_tools,
                                 tool_choice="auto",
+                                prompt_cache_policy=prompt_cache_policy,
                             ),
                             surface_seq=surface_tail_seq,
                         )
@@ -995,6 +1010,7 @@ class Pipeline:
                         on_content_delta=on_delta,
                         on_usage=on_usage,
                         on_request=on_request,
+                        prompt_cache_policy=prompt_cache_policy,
                     )
                     if request_diagnostic is None:
                         # 测试 Provider 或旧适配器可能忽略诊断回调；仍以送入
@@ -1008,6 +1024,7 @@ class Pipeline:
                                 model_messages,
                                 tool_schemas,
                                 tool_choice="auto",
+                                prompt_cache_policy=prompt_cache_policy,
                             ),
                             surface_seq=surface_tail_seq,
                         )
@@ -1178,6 +1195,7 @@ class Pipeline:
                                 sent_tools,
                                 tool_choice="none",
                                 max_tokens=_SUMMARY_MAX_TOKENS,
+                                prompt_cache_policy=prompt_cache_policy,
                             ),
                             surface_seq=surface_tail_seq,
                         )
@@ -1189,6 +1207,7 @@ class Pipeline:
                         tools=[],
                         tool_choice="none",
                         on_request=on_retry_request,
+                        prompt_cache_policy=prompt_cache_policy,
                     )
                     if retry_diagnostic is not None:
                         request_diagnostic = retry_diagnostic
@@ -1203,6 +1222,7 @@ class Pipeline:
                                 [],
                                 tool_choice="none",
                                 max_tokens=_SUMMARY_MAX_TOKENS,
+                                prompt_cache_policy=prompt_cache_policy,
                             ),
                             surface_seq=surface_tail_seq,
                         )
@@ -2003,6 +2023,7 @@ def _request_header_identity(
     *,
     tool_choice: str,
     max_tokens: int | None = None,
+    prompt_cache_policy: ProviderCachePolicy | None = None,
 ) -> dict[str, Any]:
     """提取影响缓存域的 header；正文仍只通过消息哈希诊断。"""
 
@@ -2016,6 +2037,11 @@ def _request_header_identity(
         "model": str(getattr(provider, "model", "") or ""),
         # Wire API 是缓存域的一部分；同一模型切换协议必须开启新的诊断 epoch。
         "wire_api": str(getattr(provider, "wire_api", "") or ""),
+        "prompt_cache_policy": (
+            dict(prompt_cache_policy.request_fields)
+            if prompt_cache_policy is not None
+            else {}
+        ),
         "system": system,
         "tools": tools,
         "options": {

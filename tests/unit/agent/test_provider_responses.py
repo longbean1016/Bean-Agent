@@ -19,6 +19,7 @@ from agent.provider import (
     LLMProvider,
     WireProtocolError,
 )
+from agent.provider_cache import ProviderCachePolicy
 
 
 def _ns(**values: Any) -> SimpleNamespace:
@@ -198,6 +199,42 @@ async def test_responses_mock_http_serializes_full_request() -> None:
     assert result.content == "完成"
     assert captured[0]["input"] == [{"role": "user", "content": "问题"}]
     await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_responses_wire_serializes_protocol_cache_fields() -> None:
+    response = _ns(
+        output=[
+            _ns(
+                type="message",
+                role="assistant",
+                content=[_ns(type="output_text", text="完成")],
+            )
+        ],
+        usage=None,
+    )
+    client = _Client(response)
+    provider = _provider(client)
+    policy = ProviderCachePolicy(
+        protocol="responses",
+        cache_key="shared-prefix",
+        retention="24h",
+        request_fields={
+            "prompt_cache_key": "shared-prefix",
+            "prompt_cache_retention": "24h",
+            "cache_control": {"type": "ephemeral"},
+        },
+    )
+
+    await provider.complete(
+        [{"role": "user", "content": "问题"}],
+        prompt_cache_policy=policy,
+    )
+
+    request = client.responses.calls[0]
+    assert request["prompt_cache_key"] == "shared-prefix"
+    assert request["prompt_cache_retention"] == "24h"
+    assert request["cache_control"] == {"type": "ephemeral"}
 
 
 @pytest.mark.asyncio
