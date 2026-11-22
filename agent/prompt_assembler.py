@@ -6,17 +6,15 @@ from dataclasses import dataclass
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from agent.prompt_block import PromptSectionMeta, PromptSectionRender, SystemPromptBuilder, TurnContext
+from agent.prompt_block import (
+    PromptPlacement,
+    PromptSectionMeta,
+    PromptSectionRender,
+    SystemPromptBuilder,
+    TurnContext,
+)
 
-# 工具、激活 Skill 与检索结果会随本轮变化，必须作为本轮 frame 追加并持久化。
-# 人格、规则、Skill 目录、自我认知、长期记忆和会话环境属于低频变化，
-# 放在 system 前缀里复用；它们变化时只重建一次前缀，频率远低于每轮动态内容。
-_FRAME_SECTIONS = {
-    "deferred_tools_hint",
-    "active_tools",
-    "active_skills",
-    "retrieved_memory",
-}
+# 动态内容的位置由区块自己的 placement 决定，新增 section 不再需要修改集中名称表。
 _FRAME_START = '<system-reminder data-system-context-frame="true">'
 _LOCAL_TZ = ZoneInfo("Asia/Shanghai")
 
@@ -87,8 +85,14 @@ class PromptAssembler:
 
     def assemble(self, *, turn_ctx: TurnContext, history: list[dict[str, object]], current_message: object, message_timestamp: datetime | None = None, disabled_sections: set[str] | None = None) -> PromptAssemblyResult:
         built = self._builder.build(turn_ctx, disabled_sections=disabled_sections)
-        stable = [item for item in built.sections if item.name not in _FRAME_SECTIONS]
-        dynamic = [item for item in built.sections if item.name in _FRAME_SECTIONS]
+        stable = [
+            item for item in built.sections
+            if item.placement is not PromptPlacement.TURN_DYNAMIC
+        ]
+        dynamic = [
+            item for item in built.sections
+            if item.placement is PromptPlacement.TURN_DYNAMIC
+        ]
         system_prompt = "\n\n---\n\n".join(item.content for item in stable)
         messages = self._envelope_builder.build(
             history=history,

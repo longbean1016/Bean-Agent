@@ -13,7 +13,14 @@ from agent.event_bus import EventBus
 from agent.message_bus import InboundMessage, MessageBus
 from agent.pipeline import Pipeline
 from agent.prompt_assembler import MessageEnvelopeBuilder, PromptAssembler
-from agent.prompt_block import SectionCache, SystemPromptBuilder, default_prompt_blocks
+from agent.prompt_block import (
+    PromptChangeScope,
+    PromptPlacement,
+    SectionCache,
+    SystemPromptBuilder,
+    TurnContext,
+    default_prompt_blocks,
+)
 from agent.provider import LLMResponse, ToolCall
 from session.manager import SessionManager
 from tools.base import Tool
@@ -52,6 +59,57 @@ class ToolProvider(CapturingProvider):
                 [ToolCall("call-1", "echo", {"text": "工具输入"})],
             )
         return LLMResponse("工具后回答")
+
+
+class CustomDynamicBlock:
+    priority = -100
+    label = "custom_dynamic"
+    placement = PromptPlacement.TURN_DYNAMIC
+    change_scope = PromptChangeScope.TURN
+
+    def render(
+        self,
+        ctx: TurnContext,
+        cached_signature: str | None = None,
+    ) -> str:
+        return "未来新增的动态区块"
+
+    def cache_signature(self, ctx: TurnContext) -> str | None:
+        return None
+
+
+@pytest.mark.asyncio
+async def test_pipeline_provider_payload_uses_declared_layer_order(
+    tmp_path: Path,
+) -> None:
+    sessions = SessionManager(tmp_path)
+    provider = CapturingProvider()
+    pipeline = Pipeline(
+        provider,
+        ToolRegistry(),
+        EventBus(),
+        PromptAssembler(
+            SystemPromptBuilder(
+                [*default_prompt_blocks(), CustomDynamicBlock()],
+                SectionCache(),
+            ),
+            MessageEnvelopeBuilder(),
+        ),
+        workspace=str(tmp_path),
+        history_loader=sessions.load_history,
+    )
+    bus = MessageBus()
+    loop = AgentLoop(bus, EventBus(), pipeline, sessions)
+
+    await bus.publish_inbound(InboundMessage("web", "u", "c", "当前问题"))
+    await loop.run_once()
+
+    request = provider.messages[0]
+    assert [item["role"] for item in request] == ["system", "user", "user"]
+    assert "未来新增的动态区块" not in str(request[0]["content"])
+    assert "未来新增的动态区块" in str(request[1]["content"])
+    assert "当前问题" in str(request[2]["content"])
+    await sessions.close()
 
 
 @pytest.mark.asyncio
