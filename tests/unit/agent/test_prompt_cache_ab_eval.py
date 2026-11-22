@@ -23,6 +23,11 @@ from tests.performance.prompt_cache_scenarios import (
     _frame,
     _tool_schema_hash,
 )
+from tests.performance.beanagent_end_to_end import (
+    LongStablePromptBlock,
+    StubEmbedder,
+    _summarize as summarize_e2e,
+)
 
 
 def _row(
@@ -187,3 +192,47 @@ def test_scenario_matrix_has_stable_tool_schema_and_required_cases() -> None:
     )
     assert _tool_schema_hash(TOOLS) == _tool_schema_hash(list(TOOLS))
     assert _tool_schema_hash(TOOLS) != _tool_schema_hash(list(reversed(TOOLS)))
+
+
+def test_e2e_stable_block_and_stub_embedder_are_deterministic() -> None:
+    block = LongStablePromptBlock()
+    first = block.render(None)
+    second = block.render(None)
+    embedder = StubEmbedder()
+
+    assert first == second
+    assert len(first) > 10_000
+    assert len(embedder._vector("same")) == 1024
+    assert embedder._vector("same") == embedder._vector("same")
+
+
+def test_e2e_summary_uses_only_available_provider_usage() -> None:
+    rows = [
+        {
+            "variant": "B",
+            "usage_status": "available",
+            "request_type": "warm_main",
+            "normalized_input_tokens": 100,
+            "cache_read_tokens": 90,
+            "request_hit": True,
+            "provider": "custom",
+            "model": "model",
+            "wire_api": "responses",
+            "cache_epoch": "epoch",
+        },
+        {
+            "variant": "B",
+            "usage_status": "unavailable",
+            "request_type": "warm_main",
+            "normalized_input_tokens": None,
+            "cache_read_tokens": None,
+            "request_hit": None,
+        },
+    ]
+
+    summary = summarize_e2e(rows, "B")
+
+    assert summary["requests"] == 2
+    assert summary["warm_main_requests"] == 1
+    assert summary["warm_main_token_hit_rate"] == 0.9
+    assert summary["warm_main_request_hit_rate"] == 1.0
