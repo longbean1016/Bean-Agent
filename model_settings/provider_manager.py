@@ -9,7 +9,7 @@ from typing import Any
 
 from agent.config_models import LLMConfig
 from agent.model_capabilities import resolve_context_window
-from agent.provider import LLMProvider
+from agent.provider import LLMProvider, supported_wire_apis
 from model_settings.adapters import AdapterRegistry
 from model_settings.models import CapabilityProbe, ModelConnection, ModelProfile, ModelRoute
 from model_settings.secrets import SecretStore
@@ -278,6 +278,11 @@ class ProviderManager:
     def _create_provider(
         self, connection: ModelConnection, profile: ModelProfile, route: ModelRoute, runtime_id: str
     ) -> LLMProvider:
+        protocol = str(profile.protocol or "").strip()
+        if protocol not in supported_wire_apis():
+            raise ModelSettingsValidationError(
+                f"不支持的 Wire API: {protocol or '<empty>'}"
+            )
         api_key = self._secrets.get(connection.secret_ref) or ""
         if not api_key:
             raise ModelSettingsValidationError("连接尚未配置 API Key")
@@ -323,6 +328,7 @@ class ProviderManager:
             config,
             strategy=self._adapters.create(profile.adapter),
             runtime_id=runtime_id,
+            wire_api=protocol,
         )
 
 

@@ -8,7 +8,7 @@ from model_settings.catalog import ModelCatalogService
 from model_settings.models import ModelConnection, ModelProfile, ModelRoute
 from model_settings.provider_manager import ModelInvocationTestError, ProviderManager
 from model_settings.secrets import MemorySecretStore
-from model_settings.service import ModelSettingsService
+from model_settings.service import ModelSettingsService, ModelSettingsValidationError
 from model_settings.store import ModelSettingsStore
 
 
@@ -17,7 +17,7 @@ class Discovery:
         return []
 
 
-def setup(tmp_path: Path):
+def setup(tmp_path: Path, *, protocol: str = "chat_completions"):
     store = ModelSettingsStore(tmp_path / "models.db")
     secrets = MemorySecretStore()
     connection = store.save_connection(ModelConnection(
@@ -26,7 +26,7 @@ def setup(tmp_path: Path):
     profile = store.save_model(ModelProfile(
         "one", "reasoner", "Reasoner", context_window=64000, max_output_tokens=8000,
         supports_reasoning=True, reasoning_options=("low", "high"), adapter="deepseek",
-        metadata_source="models.dev:deepseek",
+        metadata_source="models.dev:deepseek", protocol=protocol,
     ))
     secrets.set(connection.secret_ref, "secret-value")
     settings = ModelSettingsService(
@@ -42,6 +42,20 @@ def setup(tmp_path: Path):
         },
     ))
     return store, settings, manager, connection, profile
+
+
+def test_unsupported_wire_api_is_rejected_before_provider_creation(tmp_path: Path) -> None:
+    _store, settings, manager, _connection, _profile = setup(
+        tmp_path,
+        protocol="unsupported_wire",
+    )
+
+    with pytest.raises(ModelSettingsValidationError, match="不支持的 Wire API"):
+        manager.freeze(
+            settings,
+            session_key="web:s",
+            requested=ModelRoute("one", "reasoner"),
+        )
 
 
 @pytest.mark.asyncio
