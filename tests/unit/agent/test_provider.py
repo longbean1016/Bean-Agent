@@ -17,6 +17,7 @@ from agent.provider import (
     ContentSafetyError,
     ContextLengthError,
     LLMProvider,
+    WireProtocolError,
     create_vision_provider,
 )
 
@@ -152,6 +153,17 @@ async def test_unknown_wire_api_fails_before_provider_request() -> None:
         await provider.complete([{"role": "user", "content": "问题"}])
 
     assert client.completions.calls == []
+
+
+@pytest.mark.asyncio
+async def test_malformed_wire_response_is_normalized_without_retry() -> None:
+    client = _Client(_ns(choices=[], usage=None))
+    provider = _provider(client)
+
+    with pytest.raises(WireProtocolError, match="choices"):
+        await provider.complete([{"role": "user", "content": "问题"}])
+
+    assert len(client.completions.calls) == 1
 
 
 def test_create_vision_provider_builds_independent_configured_client(
