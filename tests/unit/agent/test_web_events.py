@@ -102,7 +102,19 @@ def test_outbound_message_maps_complete_final_payload() -> None:
             },
         ),
         (
-            SessionUsageUpdated("web:chat", "turn-1", 1, 2, 3, 6, 0.5, 4),
+            SessionUsageUpdated(
+                "web:chat",
+                "turn-1",
+                1,
+                2,
+                3,
+                6,
+                0.5,
+                4,
+                request_hit_rate=0.75,
+                available_request_count=3,
+                unavailable_request_count=1,
+            ),
             {
                 "type": "session.usage.updated",
                 "session_id": "web:chat",
@@ -113,6 +125,9 @@ def test_outbound_message_maps_complete_final_payload() -> None:
                 "total_input_tokens": 6,
                 "cache_hit_rate": 0.5,
                 "total_output_tokens": 4,
+                "request_hit_rate": 0.75,
+                "available_request_count": 3,
+                "unavailable_request_count": 1,
             },
         ),
         (
@@ -331,6 +346,9 @@ def test_snapshot_and_direct_response_helpers_keep_protocol_shapes() -> None:
         "total_input_tokens": 4,
         "cache_hit_rate": None,
         "total_output_tokens": 5,
+        "request_hit_rate": 0.5,
+        "available_request_count": 2,
+        "unavailable_request_count": 1,
     })
     snapshot = mapper.map_active_turn_snapshot(
         "web:chat", {"session_id": "web:chat", "turn_id": "turn-1"}
@@ -344,6 +362,8 @@ def test_snapshot_and_direct_response_helpers_keep_protocol_shapes() -> None:
     assert reset.payloads == ({"type": "context.usage.reset", "session_id": "web:chat"},)
     assert usage.payloads[0]["total_uncached_input_tokens"] == 0
     assert usage.payloads[0]["cache_hit_rate"] is None
+    assert usage.payloads[0]["request_hit_rate"] == 0.5
+    assert usage.payloads[0]["available_request_count"] == 2
     assert snapshot.payloads == ({
         "type": "turn.snapshot",
         "session_id": "web:chat",
