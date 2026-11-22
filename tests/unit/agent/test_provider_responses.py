@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import AsyncIterator
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
+from openai import AsyncOpenAI
 
 from agent.config_models import LLMConfig
-from agent.provider import ContextLengthError, LLMProvider, WireProtocolError
+from agent.provider import (
+    ContentSafetyError,
+    ContextLengthError,
+    LLMProvider,
+    WireProtocolError,
+)
 
 
 def _ns(**values: Any) -> SimpleNamespace:
@@ -151,6 +159,48 @@ async def test_responses_request_uses_full_typed_input_and_tools() -> None:
 
 
 @pytest.mark.asyncio
+async def test_responses_mock_http_serializes_full_request() -> None:
+    captured: list[dict[str, Any]] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith("/responses")
+        captured.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "id": "resp-1",
+                "object": "response",
+                "status": "completed",
+                "output": [{
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "完成"}],
+                }],
+                "usage": {
+                    "input_tokens": 10,
+                    "input_tokens_details": {"cached_tokens": 6},
+                    "output_tokens": 2,
+                },
+            },
+        )
+
+    provider = _provider(_Client())
+    provider._client = AsyncOpenAI(
+        api_key="test-key",
+        base_url="https://gateway.example/v1",
+        http_client=httpx.AsyncClient(
+            transport=httpx.MockTransport(handler),
+        ),
+    )
+
+    result = await provider.complete([{"role": "user", "content": "问题"}])
+
+    assert result.content == "完成"
+    assert captured[0]["input"] == [{"role": "user", "content": "问题"}]
+    await provider.close()
+
+
+@pytest.mark.asyncio
 async def test_responses_stream_aggregates_text_tools_and_usage() -> None:
     stream = _Stream(
         _ns(type="response.output_text.delta", delta="正在"),
@@ -265,3 +315,144 @@ async def test_responses_invalid_output_is_wire_protocol_error() -> None:
 
     with pytest.raises(WireProtocolError, match="Responses"):
         await provider.complete([{"role": "user", "content": "问题"}])
+
+
+@pytest.mark.asyncio
+async def test_responses_stream_requires_completed_event() -> None:
+    provider = _provider(_Client(_Stream(
+        _ns(type="response.output_text.delta", delta="未完成"),
+    )))
+
+    with pytest.raises(WireProtocolError, match="completed"):
+        await provider.chat(
+            [{"role": "user", "content": "问题"}],
+            on_content_delta=AsyncMock(),
+        )
+
+
+@pytest.mark.asyncio
+async def test_responses_incomplete_content_filter_is_safety_error() -> None:
+    response = _ns(
+        status="incomplete",
+        incomplete_details=_ns(reason="content_filter"),
+        output=[],
+        usage=_ns(input_tokens=10, output_tokens=0),
+    )
+    provider = _provider(_Client(response))
+
+    with pytest.raises(ContentSafetyError, match="content_filter"):
+        await provider.complete([{"role": "user", "content": "问题"}])
+
+
+@pytest.mark.asyncio
+async def test_responses_stream_incomplete_content_filter_is_safety_error() -> None:
+    provider = _provider(_Client(_Stream(
+        _ns(
+            type="response.incomplete",
+            response=_ns(
+                status="incomplete",
+                incomplete_details=_ns(reason="content_filter"),
+                usage=_ns(input_tokens=10, output_tokens=0),
+            ),
+        )
+    )))
+
+    with pytest.raises(ContentSafetyError, match="content_filter"):
+        await provider.chat(
+            [{"role": "user", "content": "问题"}],
+            on_content_delta=AsyncMock(),
+        )
+
+
+@pytest.mark.asyncio
+async def test_responses_previous_response_id_is_omitted_by_default() -> None:
+    response = _ns(
+        output=[
+            _ns(
+                type="message",
+                role="assistant",
+                content=[_ns(type="output_text", text="完成")],
+            )
+        ],
+        usage=None,
+    )
+    client = _Client(response)
+    provider = _provider(
+        client,
+        extra_body={"previous_response_id": "resp_previous"},
+    )
+
+    await provider.complete([{"role": "user", "content": "问题"}])
+
+    assert "previous_response_id" not in client.responses.calls[0]
+
+
+@pytest.mark.asyncio
+async def test_responses_preserves_non_leading_developer_message_order() -> None:
+    response = _ns(
+        output=[
+            _ns(
+                type="message",
+                role="assistant",
+                content=[_ns(type="output_text", text="完成")],
+            )
+        ],
+        usage=None,
+    )
+    client = _Client(response)
+    provider = _provider(client)
+
+    await provider.complete([
+        {"role": "system", "content": "全局规则"},
+        {"role": "user", "content": "第一轮"},
+        {"role": "developer", "content": "追加规则"},
+    ])
+
+    request = client.responses.calls[0]
+    assert request["instructions"] == "全局规则"
+    assert request["input"] == [
+        {"role": "user", "content": "第一轮"},
+        {"role": "developer", "content": "追加规则"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_responses_preserves_image_detail_and_converts_tool_choice() -> None:
+    response = _ns(
+        output=[
+            _ns(
+                type="message",
+                role="assistant",
+                content=[_ns(type="output_text", text="完成")],
+            )
+        ],
+        usage=None,
+    )
+    client = _Client(response)
+    provider = _provider(client)
+
+    await provider.complete(
+        [{
+            "role": "user",
+            "content": [{
+                "type": "image_url",
+                "image_url": {
+                    "url": "data:image/png;base64,AAAA",
+                    "detail": "high",
+                },
+            }],
+        }],
+        tools=[{
+            "type": "function",
+            "function": {"name": "lookup", "parameters": {"type": "object"}},
+        }],
+        tool_choice={"type": "function", "function": {"name": "lookup"}},
+    )
+
+    request = client.responses.calls[0]
+    assert request["input"][0]["content"] == [{
+        "type": "input_image",
+        "image_url": "data:image/png;base64,AAAA",
+        "detail": "high",
+    }]
+    assert request["tool_choice"] == {"type": "function", "name": "lookup"}

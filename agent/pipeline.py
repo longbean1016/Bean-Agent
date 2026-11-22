@@ -2014,6 +2014,8 @@ def _request_header_identity(
     return {
         "provider": str(getattr(provider, "provider_name", "") or ""),
         "model": str(getattr(provider, "model", "") or ""),
+        # Wire API 是缓存域的一部分；同一模型切换协议必须开启新的诊断 epoch。
+        "wire_api": str(getattr(provider, "wire_api", "") or ""),
         "system": system,
         "tools": tools,
         "options": {

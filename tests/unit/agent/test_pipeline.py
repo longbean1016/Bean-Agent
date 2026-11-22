@@ -738,6 +738,56 @@ async def test_pipeline_persists_each_provider_cache_result_for_session(
 
 
 @pytest.mark.asyncio
+async def test_pipeline_wire_api_change_starts_new_cache_epoch(
+    tmp_path: Path,
+) -> None:
+    class WireProvider:
+        wire_api = "chat_completions"
+        model = "same-model"
+        provider_name = "same-provider"
+        context_window = 100_000
+        max_tokens = 100
+
+        async def chat(self, messages, tools=None, **kwargs):
+            return LLMResponse(
+                "完成",
+                cache_prompt_tokens=100,
+                cache_hit_tokens=0,
+            )
+
+    provider = WireProvider()
+    pipeline = Pipeline(
+        provider,
+        ToolRegistry(),
+        EventBus(),
+        PromptAssembler(
+            SystemPromptBuilder(default_prompt_blocks(), SectionCache()),
+            MessageEnvelopeBuilder(),
+        ),
+        workspace=str(tmp_path),
+        prompt_cache_log=PromptCacheLogWriter(tmp_path),
+    )
+
+    await pipeline.process(
+        InboundMessage("web", "u", "c", "相同请求"),
+        turn_id="wire-chat",
+    )
+    provider.wire_api = "responses"
+    await pipeline.process(
+        InboundMessage("web", "u", "c", "相同请求"),
+        turn_id="wire-responses",
+    )
+
+    path = next((tmp_path / "logs" / "prompt-cache").glob("*.log"))
+    rows = [
+        json.loads(line)
+        for line in path.read_text(encoding="utf-8").splitlines()
+    ]
+    assert rows[0]["epoch_id"] != rows[1]["epoch_id"]
+    assert rows[1]["common_prefix_messages"] == 0
+
+
+@pytest.mark.asyncio
 async def test_pipeline_runs_tool_loop_and_emits_lifecycle_events() -> None:
     tools = ToolRegistry()
     tools.register(EchoTool())
