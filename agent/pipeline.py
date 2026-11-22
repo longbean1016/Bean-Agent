@@ -1220,15 +1220,20 @@ class Pipeline:
                     last_message = assembled.messages[-1]
                     if last_message.get("role") == "user":
                         llm_user_content = deepcopy(last_message.get("content"))
-                    for candidate in reversed(assembled.messages[:-1]):
+                    attempt_context_frame = ""
+                    dynamic_window = assembled.messages[
+                        1 + len(history_for_attempt):-1
+                    ]
+                    for candidate in reversed(dynamic_window):
                         content = candidate.get("content")
                         if (
                             candidate.get("role") == "user"
                             and isinstance(content, str)
                             and content.startswith("<system-reminder data-system-context-frame=\"true\">")
                         ):
-                            llm_context_frame = content
+                            attempt_context_frame = content
                             break
+                    llm_context_frame = attempt_context_frame
                     if not llm_surface_messages:
                         if llm_context_frame:
                             llm_surface_messages.append({
