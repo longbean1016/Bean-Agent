@@ -13,7 +13,14 @@ from typing import Any, Protocol
 from zoneinfo import ZoneInfo
 
 from agent.attachment_content import build_current_user_content
-from agent.context_snapshot import ContextSnapshotTracker
+from agent.context_snapshot import (
+    ContextSnapshot,
+    ContextSnapshotTracker,
+    ReferenceContext,
+    decode_reference_context,
+    encode_reference_context,
+    reference_history_matches,
+)
 from agent.context_budget import (
     estimate_payload_breakdown,
     estimate_payload_tokens,
@@ -100,6 +107,8 @@ WorkspaceLoader = Callable[[str], Awaitable[str | None]]
 SkillSnapshotLoader = Callable[[str], Awaitable[dict[str, Any] | None]]
 SkillSnapshotWriter = Callable[[str, dict[str, Any]], Awaitable[dict[str, Any] | None]]
 McpToolNamesLoader = Callable[[str], Awaitable[set[str]]]
+ReferenceContextLoader = Callable[[str], Awaitable[dict[str, Any] | None]]
+ReferenceContextWriter = Callable[[str, dict[str, Any]], Awaitable[Any]]
 
 logger = logging.getLogger(__name__)
 
@@ -247,6 +256,8 @@ class Pipeline:
         skill_snapshot_writer: SkillSnapshotWriter | None = None,
         mcp_tool_names_loader: McpToolNamesLoader | None = None,
         shell_environment_loader: Callable[[str], Awaitable[str]] | None = None,
+        reference_context_loader: ReferenceContextLoader | None = None,
+        reference_context_writer: ReferenceContextWriter | None = None,
     ) -> None:
         self._provider = provider
         self._tools = tools
@@ -278,6 +289,8 @@ class Pipeline:
         self._skill_snapshot_writer = skill_snapshot_writer
         self._mcp_tool_names_loader = mcp_tool_names_loader
         self._shell_environment_loader = shell_environment_loader
+        self._reference_context_loader = reference_context_loader
+        self._reference_context_writer = reference_context_writer
         # 中断快照只服务于当前进程内的停止/续跑语义，不进入 Session 或长期记忆。
         self._interrupt_snapshots: dict[str, dict[str, Any]] = {}
         # 工具起点的单调时钟只保存在进程内，用于取消/异常时补算终态耗时；
@@ -343,6 +356,120 @@ class Pipeline:
             delta.prompt_sections(),
             dynamic_sections,
         )
+
+    async def _load_valid_reference_context(
+        self,
+        *,
+        session_key: str,
+        generation: int,
+        history: list[dict[str, Any]],
+    ) -> ReferenceContext | None:
+        """恢复前验证会话、generation 和 history 锚点，失败即清空增量基线。"""
+
+        loader = self._reference_context_loader
+        if loader is None:
+            return None
+        try:
+            payload = await loader(session_key)
+        except Exception as error:
+            logger.warning(
+                "读取 Reference Context 失败 session=%s error=%s",
+                session_key,
+                error,
+            )
+            self._context_snapshots.clear(session_key)
+            return None
+        reference, reason = decode_reference_context(
+            payload,
+            session_key=session_key,
+        )
+        if reference is None:
+            self._context_snapshots.clear(session_key)
+            if payload is not None:
+                logger.warning(
+                    "Reference Context 不可用 session=%s reason=%s",
+                    session_key,
+                    reason,
+                )
+            return None
+        if reference.generation != generation:
+            self._context_snapshots.clear(session_key)
+            return None
+        matches, history_reason = reference_history_matches(
+            reference,
+            history,
+        )
+        if not matches:
+            self._context_snapshots.clear(session_key)
+            logger.info(
+                "Reference Context 历史不可复用 session=%s reason=%s",
+                session_key,
+                history_reason,
+            )
+            return None
+        self._context_snapshots.restore(reference.snapshot)
+        self._shell_environment_baselines[session_key] = (
+            reference.shell_environment_baseline
+        )
+        return reference
+
+    def _restore_reference_tool_schema(
+        self,
+        *,
+        session_key: str,
+        reference: ReferenceContext | None,
+        planner: ToolSchemaPlanner,
+    ) -> None:
+        if reference is None or not reference.tool_schema:
+            return
+        saved = reference.tool_schema
+        try:
+            saved_epoch = max(0, int(saved.get("schema_epoch") or 0))
+        except (TypeError, ValueError):
+            return
+        current = planner.current
+        if (
+            str(saved.get("protocol") or "") == current.protocol
+            and str(saved.get("schema_hash") or "") == current.schema_hash
+        ):
+            restored = planner.restore(
+                schema_epoch=saved_epoch,
+                cache_epoch_id=str(saved.get("cache_epoch") or ""),
+            )
+        else:
+            restored = planner.restore(
+                schema_epoch=saved_epoch + 1,
+                cache_epoch_id="",
+            )
+        self._remember_tool_schema_plan(session_key, restored)
+
+    async def _persist_reference_context(
+        self,
+        *,
+        session_key: str,
+        snapshot: ContextSnapshot,
+        history_anchor: list[dict[str, Any]],
+        shell_environment_baseline: str,
+        tool_schema: dict[str, Any],
+    ) -> None:
+        writer = self._reference_context_writer
+        if writer is None:
+            return
+        payload = encode_reference_context(
+            snapshot=snapshot,
+            history_messages=history_anchor,
+            shell_environment_baseline=shell_environment_baseline,
+            tool_schema=tool_schema,
+        )
+        try:
+            await writer(session_key, payload)
+        except Exception as error:
+            # 持久化失败只让下次恢复回退完整快照，不能破坏已经成功的请求。
+            logger.warning(
+                "写入 Reference Context 失败 session=%s error=%s",
+                session_key,
+                error,
+            )
 
     async def _resolve_workspace_skills(self, session_key: str) -> SkillsLoader | None:
         if self._skills is None:
@@ -609,6 +736,19 @@ class Pipeline:
             read_snapshot = getattr(self._memory, "prompt_snapshot", None)
             if callable(read_snapshot):
                 memory_snapshot = read_snapshot(message.session_key)
+        reference_generation = int(
+            getattr(memory_snapshot, "generation", 0) or 0
+        )
+        restored_reference = await self._load_valid_reference_context(
+            session_key=message.session_key,
+            generation=reference_generation,
+            history=history,
+        )
+        self._restore_reference_tool_schema(
+            session_key=message.session_key,
+            reference=restored_reference,
+            planner=tool_schema_planner,
+        )
         current_shell_environment = (
             await self._shell_environment_loader(message.session_key)
             if self._shell_environment_loader is not None and "shell" in names
@@ -1231,7 +1371,7 @@ class Pipeline:
                         prompt_cache_policy=prompt_cache_policy,
                         tool_schema_plan=tool_schema_plan,
                     )
-                    self._context_snapshots.commit(
+                    persisted_snapshot = self._context_snapshots.commit(
                         session_key=message.session_key,
                         generation=context_generation,
                         sections=pending_dynamic_sections,
@@ -1241,6 +1381,24 @@ class Pipeline:
                             message.session_key
                         ] = pending_shell_environment_baseline
                         pending_shell_environment_baseline = None
+                    # 下一轮 history 必须完整延续上一请求的持久化前缀；
+                    # 当前 Turn 的输入已包含初始 frame、Context Delta 和工具结果。
+                    history_anchor = [
+                        *deepcopy(history_for_attempt),
+                        *deepcopy(llm_surface_messages),
+                    ]
+                    await self._persist_reference_context(
+                        session_key=message.session_key,
+                        snapshot=persisted_snapshot,
+                        history_anchor=history_anchor,
+                        shell_environment_baseline=(
+                            self._shell_environment_baselines.get(
+                                message.session_key,
+                                shell_environment_baseline,
+                            )
+                        ),
+                        tool_schema=tool_schema_plan.cache_identity(),
+                    )
                     if request_diagnostic is None:
                         # 测试 Provider 或旧适配器可能忽略诊断回调；仍以送入
                         # 适配器的完整数组建立基线，但不伪称已捕获最终规范化值。

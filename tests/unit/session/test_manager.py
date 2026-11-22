@@ -601,3 +601,23 @@ async def test_skill_snapshot_round_trips_through_session_metadata(tmp_path: Pat
     await manager.clear_skill_snapshot("web:skills")
     assert await manager.load_skill_snapshot("web:skills") is None
     await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_reference_context_round_trips_through_session_metadata(
+    tmp_path: Path,
+) -> None:
+    manager = SessionManager(tmp_path)
+    snapshot = {
+        "version": 1,
+        "session_key": "web:reference",
+        "generation": 3,
+        "sections": [],
+    }
+
+    await manager.save_reference_context("web:reference", snapshot)
+    assert await manager.load_reference_context("web:reference") == snapshot
+
+    manager.invalidate("web:reference")
+    assert await manager.load_reference_context("web:reference") == snapshot
+    await manager.close()

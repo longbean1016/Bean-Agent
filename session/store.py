@@ -1255,6 +1255,23 @@ class SessionStore:
 
         return self._get_context_usage_sync(session_key)
 
+    def save_reference_context(
+        self,
+        session_key: str,
+        snapshot: dict[str, Any],
+    ) -> None:
+        """保存可恢复的动态上下文基线和 history 前缀锚点。"""
+
+        self._save_reference_context_sync(session_key, snapshot)
+
+    def get_reference_context(
+        self,
+        session_key: str,
+    ) -> dict[str, Any] | None:
+        """读取 Reference Context；损坏内容由上层验证并安全回退。"""
+
+        return self._get_reference_context_sync(session_key)
+
     def save_session_usage(
         self,
         session_key: str,
@@ -2326,6 +2343,8 @@ class SessionStore:
             # 旧快照，普通 metadata upsert 必须始终保留数据库中的最新计量值。
             if "context_usage" in existing:
                 incoming["context_usage"] = existing["context_usage"]
+            if "reference_context" in existing:
+                incoming["reference_context"] = existing["reference_context"]
             payload = json.dumps(incoming, ensure_ascii=False)
             # Consolidation 在后台直接推进 cursor，而 Session 缓存可能仍持有旧值；普通
             # metadata upsert 只允许 cursor 单调前进，显式重置仍由 set_cursor() 负责。
@@ -2896,6 +2915,57 @@ class SessionStore:
         if row is None:
             return None
         value = _load_json_object(row["metadata"]).get("context_usage")
+        return dict(value) if isinstance(value, dict) else None
+
+    def _save_reference_context_sync(
+        self,
+        session_key: str,
+        snapshot: dict[str, Any],
+    ) -> None:
+        key = self._validate_session_key(session_key)
+        if not isinstance(snapshot, dict):
+            raise TypeError("reference context snapshot 必须是对象")
+        with self._lock:
+            self._ensure_open()
+            row = self._conn.execute(
+                "SELECT metadata FROM sessions WHERE key = ?",
+                (key,),
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"reference context session 不存在: {key}")
+            metadata = _load_json_object(row["metadata"])
+            metadata["reference_context"] = dict(snapshot)
+            self._conn.execute(
+                """
+                UPDATE sessions SET metadata = ?, updated_at = ? WHERE key = ?
+                """,
+                (
+                    json.dumps(
+                        metadata,
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                        default=str,
+                    ),
+                    _now_iso(),
+                    key,
+                ),
+            )
+            self._conn.commit()
+
+    def _get_reference_context_sync(
+        self,
+        session_key: str,
+    ) -> dict[str, Any] | None:
+        key = self._validate_session_key(session_key)
+        with self._lock:
+            self._ensure_open()
+            row = self._conn.execute(
+                "SELECT metadata FROM sessions WHERE key = ?",
+                (key,),
+            ).fetchone()
+        if row is None:
+            return None
+        value = _load_json_object(row["metadata"]).get("reference_context")
         return dict(value) if isinstance(value, dict) else None
 
     def _save_session_usage_sync(
