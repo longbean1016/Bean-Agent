@@ -49,12 +49,20 @@ from agent.prompt_assembler import (
 )
 from agent.prompt_block import PromptSectionRender, TurnContext
 from agent.prompt_cache_diagnostics import (
+    CacheInvalidationReason,
     PromptCacheDiagnostics,
     PromptCacheRequestDiagnostics,
+    RequestPrefixGuardInput,
     canonical_header_hash,
 )
 from agent.prompt_cache_log import PromptCacheLogWriter
-from agent.provider import ContextLengthError, LLMResponse, ProviderUsage
+from agent.provider import (
+    ContextLengthError,
+    LLMResponse,
+    ProviderRequestSnapshot,
+    ProviderUsage,
+    RequestPrefixGuardRejected,
+)
 from agent.provider_cache import ProviderCachePolicy
 from agent.skills import SkillSnapshotView, SkillsLoader, collect_skill_mentions
 from agent.tool_projection import (
@@ -364,12 +372,12 @@ class Pipeline:
         session_key: str,
         generation: int,
         history: list[dict[str, Any]],
-    ) -> ReferenceContext | None:
+    ) -> tuple[ReferenceContext | None, CacheInvalidationReason | None]:
         """恢复前验证会话、generation 和 history 锚点，失败即清空增量基线。"""
 
         loader = self._reference_context_loader
         if loader is None:
-            return None
+            return None, None
         try:
             payload = await loader(session_key)
         except Exception as error:
@@ -379,40 +387,55 @@ class Pipeline:
                 error,
             )
             self._context_snapshots.clear(session_key)
-            return None
+            self._prompt_cache_diagnostics.reset(session_key)
+            return None, CacheInvalidationReason.REFERENCE_MISSING
         reference, reason = decode_reference_context(
             payload,
             session_key=session_key,
         )
         if reference is None:
             self._context_snapshots.clear(session_key)
+            self._prompt_cache_diagnostics.reset(session_key)
             if payload is not None:
                 logger.warning(
                     "Reference Context 不可用 session=%s reason=%s",
                     session_key,
                     reason,
                 )
-            return None
+            return None, CacheInvalidationReason.REFERENCE_MISSING
         if reference.generation != generation:
             self._context_snapshots.clear(session_key)
-            return None
+            self._prompt_cache_diagnostics.reset(session_key)
+            return None, CacheInvalidationReason.GENERATION_CHANGED
         matches, history_reason = reference_history_matches(
             reference,
             history,
         )
         if not matches:
             self._context_snapshots.clear(session_key)
+            self._prompt_cache_diagnostics.reset(session_key)
             logger.info(
                 "Reference Context 历史不可复用 session=%s reason=%s",
                 session_key,
                 history_reason,
             )
-            return None
+            return (
+                None,
+                (
+                    CacheInvalidationReason.HISTORY_SHORTENED
+                    if history_reason == "history_shortened"
+                    else CacheInvalidationReason.INPUT_MISMATCH
+                ),
+            )
         self._context_snapshots.restore(reference.snapshot)
         self._shell_environment_baselines[session_key] = (
             reference.shell_environment_baseline
         )
-        return reference
+        self._prompt_cache_diagnostics.restore_state(
+            session_key,
+            reference.request_guard,
+        )
+        return reference, None
 
     def _restore_reference_tool_schema(
         self,
@@ -480,6 +503,7 @@ class Pipeline:
         shell_environment_baseline: str,
         tool_schema: dict[str, Any],
         cache_domain: dict[str, Any],
+        request_guard: dict[str, Any],
     ) -> None:
         writer = self._reference_context_writer
         if writer is None:
@@ -490,6 +514,7 @@ class Pipeline:
             shell_environment_baseline=shell_environment_baseline,
             tool_schema=tool_schema,
             cache_domain=cache_domain,
+            request_guard=request_guard,
         )
         try:
             await writer(session_key, payload)
@@ -769,7 +794,10 @@ class Pipeline:
         reference_generation = int(
             getattr(memory_snapshot, "generation", 0) or 0
         )
-        restored_reference = await self._load_valid_reference_context(
+        (
+            restored_reference,
+            guard_baseline_reason,
+        ) = await self._load_valid_reference_context(
             session_key=message.session_key,
             generation=reference_generation,
             history=history,
@@ -1143,6 +1171,7 @@ class Pipeline:
             nonlocal prepared_prompt, initial_dynamic_sections, context_generation
             nonlocal pending_dynamic_sections
             nonlocal pending_shell_environment_baseline
+            guard_rebuild_attempted = False
             while True:
                 history_for_attempt = history
                 disabled_sections: set[str] = set()
@@ -1378,22 +1407,54 @@ class Pipeline:
                     request_diagnostic: PromptCacheRequestDiagnostics | None = None
 
                     def on_request(
-                        sent_messages: list[dict[str, Any]],
-                        sent_tools: list[dict[str, Any]],
+                        request_snapshot: ProviderRequestSnapshot,
                     ) -> None:
                         nonlocal request_diagnostic, llm_epoch_id
+                        nonlocal guard_rebuild_attempted
+                        sent_messages = list(request_snapshot.messages)
+                        sent_tools = list(request_snapshot.tools)
+                        header = _request_header_identity(
+                            provider,
+                            sent_messages,
+                            sent_tools,
+                            tool_choice="auto",
+                            prompt_cache_policy=prompt_cache_policy,
+                            tool_schema_plan=tool_schema_plan,
+                        )
+                        guard_input = _request_guard_input(
+                            snapshot=request_snapshot,
+                            provider=provider,
+                            header=header,
+                            generation=context_generation,
+                            baseline_reason=guard_baseline_reason,
+                            prompt_cache_policy=prompt_cache_policy,
+                        )
+                        preview = self._prompt_cache_diagnostics.observe(
+                            message.session_key,
+                            sent_messages,
+                            sent_tools,
+                            header=header,
+                            guard_input=guard_input,
+                            surface_seq=surface_tail_seq,
+                            commit=False,
+                        )
+                        if (
+                            not guard_rebuild_attempted
+                            and preview.invalidation_reason in {
+                                CacheInvalidationReason.HISTORY_SHORTENED,
+                                CacheInvalidationReason.INPUT_MISMATCH,
+                            }
+                        ):
+                            guard_rebuild_attempted = True
+                            raise RequestPrefixGuardRejected(
+                                preview.invalidation_reason.value
+                            )
                         request_diagnostic = self._prompt_cache_diagnostics.observe(
                             message.session_key,
                             sent_messages,
                             sent_tools,
-                            header=_request_header_identity(
-                                provider,
-                                sent_messages,
-                                sent_tools,
-                                tool_choice="auto",
-                                prompt_cache_policy=prompt_cache_policy,
-                                tool_schema_plan=tool_schema_plan,
-                            ),
+                            header=header,
+                            guard_input=guard_input,
                             surface_seq=surface_tail_seq,
                         )
                         llm_epoch_id = request_diagnostic.epoch_id
@@ -1429,12 +1490,50 @@ class Pipeline:
                             message.session_key
                         ] = pending_shell_environment_baseline
                         pending_shell_environment_baseline = None
+                    if request_diagnostic is None:
+                        # 测试 Provider 或旧适配器可能忽略诊断回调；仍以送入
+                        # 适配器的完整数组建立基线，但不伪称已捕获最终规范化值。
+                        fallback_snapshot = _fallback_request_snapshot(
+                            provider=provider,
+                            messages=model_messages,
+                            tools=tool_schemas,
+                            tool_choice="auto",
+                            prompt_cache_policy=prompt_cache_policy,
+                        )
+                        fallback_header = _request_header_identity(
+                            provider,
+                            model_messages,
+                            tool_schemas,
+                            tool_choice="auto",
+                            prompt_cache_policy=prompt_cache_policy,
+                            tool_schema_plan=tool_schema_plan,
+                        )
+                        request_diagnostic = self._prompt_cache_diagnostics.observe(
+                            message.session_key,
+                            model_messages,
+                            tool_schemas,
+                            header=fallback_header,
+                            guard_input=_request_guard_input(
+                                snapshot=fallback_snapshot,
+                                provider=provider,
+                                header=fallback_header,
+                                generation=context_generation,
+                                baseline_reason=guard_baseline_reason,
+                                prompt_cache_policy=prompt_cache_policy,
+                            ),
+                            surface_seq=surface_tail_seq,
+                        )
+                        llm_epoch_id = request_diagnostic.epoch_id
+                        sync_surface_snapshot()
                     # 下一轮 history 必须完整延续上一请求的持久化前缀；
                     # 当前 Turn 的输入已包含初始 frame、Context Delta 和工具结果。
                     history_anchor = [
                         *deepcopy(history_for_attempt),
                         *deepcopy(llm_surface_messages),
                     ]
+                    guard_state = self._prompt_cache_diagnostics.state(
+                        message.session_key
+                    )
                     await self._persist_reference_context(
                         session_key=message.session_key,
                         snapshot=persisted_snapshot,
@@ -1451,26 +1550,12 @@ class Pipeline:
                             prepared=prepared_prompt,
                             tool_schema_plan=tool_schema_plan,
                         ),
+                        request_guard=(
+                            guard_state.to_dict()
+                            if guard_state is not None
+                            else {}
+                        ),
                     )
-                    if request_diagnostic is None:
-                        # 测试 Provider 或旧适配器可能忽略诊断回调；仍以送入
-                        # 适配器的完整数组建立基线，但不伪称已捕获最终规范化值。
-                        request_diagnostic = self._prompt_cache_diagnostics.observe(
-                            message.session_key,
-                            model_messages,
-                            tool_schemas,
-                            header=_request_header_identity(
-                                provider,
-                                model_messages,
-                                tool_schemas,
-                                tool_choice="auto",
-                                prompt_cache_policy=prompt_cache_policy,
-                                tool_schema_plan=tool_schema_plan,
-                            ),
-                            surface_seq=surface_tail_seq,
-                        )
-                        llm_epoch_id = request_diagnostic.epoch_id
-                        sync_surface_snapshot()
                     provider_pressure = _provider_pressure_tokens(response)
                     if provider_pressure is not None:
                         measurement = {
@@ -1508,6 +1593,20 @@ class Pipeline:
                     context_retry["history_messages"] = len(history_for_attempt)
                     context_retry["disabled_sections"] = sorted(disabled_sections)
                     return response, request_diagnostic
+                except RequestPrefixGuardRejected:
+                    # 最终前缀已断裂时，当前动态 frame 不能继续按旧 delta
+                    # 复用；清空投影基线并重新生成一次完整 Snapshot。
+                    self._context_snapshots.clear(message.session_key)
+                    (
+                        prepared_prompt,
+                        context_generation,
+                        initial_dynamic_sections,
+                        pending_dynamic_sections,
+                    ) = self._prepare_context_projection(
+                        session_key=message.session_key,
+                        context=context,
+                    )
+                    continue
                 except ContextLengthError:
                     if (
                         self._context_compactor is not None
@@ -1623,22 +1722,32 @@ class Pipeline:
                     retry_tool_schema_plan = tool_schema_planner.current
 
                     def on_retry_request(
-                        sent_messages: list[dict[str, Any]],
-                        sent_tools: list[dict[str, Any]],
+                        request_snapshot: ProviderRequestSnapshot,
                     ) -> None:
                         nonlocal retry_diagnostic, llm_epoch_id
+                        sent_messages = list(request_snapshot.messages)
+                        sent_tools = list(request_snapshot.tools)
+                        retry_header = _request_header_identity(
+                            provider,
+                            sent_messages,
+                            sent_tools,
+                            tool_choice="none",
+                            max_tokens=_SUMMARY_MAX_TOKENS,
+                            prompt_cache_policy=prompt_cache_policy,
+                            tool_schema_plan=retry_tool_schema_plan,
+                        )
                         retry_diagnostic = self._prompt_cache_diagnostics.observe(
                             message.session_key,
                             sent_messages,
                             sent_tools,
-                            header=_request_header_identity(
-                                provider,
-                                sent_messages,
-                                sent_tools,
-                                tool_choice="none",
-                                max_tokens=_SUMMARY_MAX_TOKENS,
+                            header=retry_header,
+                            guard_input=_request_guard_input(
+                                snapshot=request_snapshot,
+                                provider=provider,
+                                header=retry_header,
+                                generation=context_generation,
+                                baseline_reason=guard_baseline_reason,
                                 prompt_cache_policy=prompt_cache_policy,
-                                tool_schema_plan=retry_tool_schema_plan,
                             ),
                             surface_seq=surface_tail_seq,
                         )
@@ -1656,18 +1765,35 @@ class Pipeline:
                     if retry_diagnostic is not None:
                         request_diagnostic = retry_diagnostic
                     else:
+                        retry_fallback = _fallback_request_snapshot(
+                            provider=provider,
+                            messages=[*last_base_messages, *react_messages],
+                            tools=[],
+                            tool_choice="none",
+                            max_tokens=_SUMMARY_MAX_TOKENS,
+                            prompt_cache_policy=prompt_cache_policy,
+                        )
+                        retry_header = _request_header_identity(
+                            provider,
+                            [*last_base_messages, *react_messages],
+                            [],
+                            tool_choice="none",
+                            max_tokens=_SUMMARY_MAX_TOKENS,
+                            prompt_cache_policy=prompt_cache_policy,
+                            tool_schema_plan=retry_tool_schema_plan,
+                        )
                         request_diagnostic = self._prompt_cache_diagnostics.observe(
                             message.session_key,
                             [*last_base_messages, *react_messages],
                             [],
-                            header=_request_header_identity(
-                                provider,
-                                [*last_base_messages, *react_messages],
-                                [],
-                                tool_choice="none",
-                                max_tokens=_SUMMARY_MAX_TOKENS,
+                            header=retry_header,
+                            guard_input=_request_guard_input(
+                                snapshot=retry_fallback,
+                                provider=provider,
+                                header=retry_header,
+                                generation=context_generation,
+                                baseline_reason=guard_baseline_reason,
                                 prompt_cache_policy=prompt_cache_policy,
-                                tool_schema_plan=retry_tool_schema_plan,
                             ),
                             surface_seq=surface_tail_seq,
                         )
@@ -2609,6 +2735,70 @@ def _drop_current_surface_suffix(
     return history[:-len(current)]
 
 
+def _fallback_request_snapshot(
+    *,
+    provider: object,
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]],
+    tool_choice: str,
+    max_tokens: int | None = None,
+    prompt_cache_policy: ProviderCachePolicy | None = None,
+) -> ProviderRequestSnapshot:
+    """为未实现观察回调的旧 Provider 构造等价请求域。"""
+
+    extra_body = getattr(provider, "_extra_body", {})
+    properties: dict[str, Any] = {
+        "model": str(getattr(provider, "model", "") or ""),
+        "max_tokens": (
+            max_tokens
+            if max_tokens is not None
+            else getattr(provider, "max_tokens", None)
+        ),
+        "tool_choice": tool_choice,
+    }
+    if isinstance(extra_body, dict) and extra_body:
+        properties["extra_body"] = dict(extra_body)
+    if prompt_cache_policy is not None:
+        properties.update(prompt_cache_policy.safe_request_fields)
+    return ProviderRequestSnapshot(
+        protocol=str(getattr(provider, "wire_api", "") or ""),
+        messages=tuple(deepcopy(messages)),
+        tools=tuple(deepcopy(tools)),
+        properties=properties,
+    )
+
+
+def _request_guard_input(
+    *,
+    snapshot: ProviderRequestSnapshot,
+    provider: object,
+    header: dict[str, Any],
+    generation: int,
+    baseline_reason: CacheInvalidationReason | None,
+    prompt_cache_policy: ProviderCachePolicy | None,
+) -> RequestPrefixGuardInput:
+    """把最终 Provider 快照与业务缓存域合并为 Guard 输入。"""
+
+    cache_policy = (
+        dict(prompt_cache_policy.safe_request_fields)
+        if prompt_cache_policy is not None
+        else {}
+    )
+    return RequestPrefixGuardInput(
+        messages=snapshot.messages,
+        tools=snapshot.tools,
+        properties=dict(snapshot.properties),
+        provider=str(getattr(provider, "provider_name", "") or ""),
+        model=str(getattr(provider, "model", "") or ""),
+        protocol=snapshot.protocol,
+        cache_policy=cache_policy,
+        stable_prefix_hash=str(header.get("stable_prefix_hash") or ""),
+        generation=max(0, int(generation)),
+        baseline_reason=baseline_reason,
+        observed_at=datetime.now(_LOCAL_TZ),
+    )
+
+
 def _request_header_identity(
     provider: object,
     messages: list[dict[str, Any]],
@@ -2642,6 +2832,7 @@ def _request_header_identity(
             else {}
         ),
         "system": system,
+        "stable_prefix_hash": canonical_header_hash({"system": system}),
         "tools": tools,
         "options": {
             "max_tokens": configured_max_tokens,

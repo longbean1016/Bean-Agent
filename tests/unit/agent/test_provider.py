@@ -17,6 +17,7 @@ from agent.provider import (
     ContentSafetyError,
     ContextLengthError,
     LLMProvider,
+    RequestPrefixGuardRejected,
     WireProtocolError,
     create_vision_provider,
 )
@@ -508,7 +509,7 @@ async def test_request_observer_sees_normalized_provider_messages() -> None:
     )
     client = _Client(response)
     provider = _provider(client, provider="openai", model="gpt-test")
-    observed: list[tuple[list[dict[str, Any]], list[dict[str, Any]]]] = []
+    observed: list[object] = []
 
     await provider.chat(
         [
@@ -516,19 +517,91 @@ async def test_request_observer_sees_normalized_provider_messages() -> None:
             {"role": "system", "content": "规则二"},
             {"role": "user", "content": "问题"},
         ],
-        on_request=lambda messages, tools: observed.append((messages, tools)),
+        on_request=observed.append,
     )
 
-    assert observed == [
-        (
-            [
-                {"role": "system", "content": "规则一\n\n规则二"},
-                {"role": "user", "content": "问题"},
-            ],
-            [],
-        )
-    ]
+    assert len(observed) == 1
+    snapshot = observed[0]
+    assert snapshot.messages == (
+        {"role": "system", "content": "规则一\n\n规则二"},
+        {"role": "user", "content": "问题"},
+    )
+    assert snapshot.tools == ()
     assert "on_request" not in client.completions.calls[-1]
+
+
+@pytest.mark.asyncio
+async def test_request_observer_sees_final_chat_request_domain() -> None:
+    response = _ns(
+        choices=[_ns(message=_ns(content="完成", tool_calls=[]))],
+        usage=None,
+    )
+    client = _Client(response)
+    provider = _provider(client, provider="openai", model="gpt-test")
+    observed: list[object] = []
+    tool = {
+        "type": "function",
+        "function": {
+            "name": "echo",
+            "description": "回显",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    }
+    policy = ProviderCachePolicy(
+        protocol="chat_completions",
+        cache_key="shared",
+        retention="24h",
+        request_fields={
+            "prompt_cache_key": "shared",
+            "prompt_cache_retention": "24h",
+        },
+    )
+
+    await provider.chat(
+        [{"role": "user", "content": "问题"}],
+        [tool],
+        tool_choice="auto",
+        max_tokens=100,
+        extra_body={"service_tier": "priority"},
+        prompt_cache_policy=policy,
+        on_request=observed.append,
+    )
+
+    assert len(observed) == 1
+    snapshot = observed[0]
+    assert snapshot.protocol == "chat_completions"
+    assert snapshot.messages == ({"role": "user", "content": "问题"},)
+    assert snapshot.tools == (tool,)
+    assert snapshot.properties == {
+        "model": "gpt-test",
+        "max_tokens": 100,
+        "tool_choice": "auto",
+        "extra_body": {"service_tier": "priority"},
+        "prompt_cache_key": "shared",
+        "prompt_cache_retention": "24h",
+    }
+    assert "on_request" not in client.completions.calls[-1]
+
+
+@pytest.mark.asyncio
+async def test_request_guard_rejection_stops_request_before_transport() -> None:
+    response = _ns(
+        choices=[_ns(message=_ns(content="不应发送", tool_calls=[]))],
+        usage=None,
+    )
+    client = _Client(response)
+    provider = _provider(client)
+
+    def reject(_snapshot: object) -> None:
+        raise RequestPrefixGuardRejected("input_mismatch")
+
+    with pytest.raises(RequestPrefixGuardRejected, match="input_mismatch"):
+        await provider.chat(
+            [{"role": "user", "content": "问题"}],
+            on_request=reject,
+        )
+
+    assert client.completions.calls == []
 
 
 def test_base_url_removes_completion_endpoint_suffix(

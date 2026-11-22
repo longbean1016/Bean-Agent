@@ -87,6 +87,65 @@ def _provider(client: _Client, **overrides: Any) -> LLMProvider:
 
 
 @pytest.mark.asyncio
+async def test_responses_request_observer_sees_final_request_domain() -> None:
+    response = _ns(
+        output=[
+            _ns(
+                type="message",
+                role="assistant",
+                content=[_ns(type="output_text", text="完成")],
+            )
+        ],
+        usage=None,
+    )
+    client = _Client(response)
+    provider = _provider(client, max_tokens=321)
+    observed: list[object] = []
+    tool = {
+        "type": "function",
+        "function": {
+            "name": "echo",
+            "description": "回显",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    }
+    policy = ProviderCachePolicy(
+        protocol="responses",
+        cache_key="shared",
+        retention="24h",
+        request_fields={
+            "prompt_cache_key": "shared",
+            "prompt_cache_retention": "24h",
+        },
+    )
+
+    await provider.chat(
+        [{"role": "user", "content": "问题"}],
+        [tool],
+        prompt_cache_policy=policy,
+        on_request=observed.append,
+    )
+
+    assert len(observed) == 1
+    snapshot = observed[0]
+    assert snapshot.protocol == "responses"
+    assert snapshot.messages == ({"role": "user", "content": "问题"},)
+    assert snapshot.tools == ({
+        "type": "function",
+        "name": "echo",
+        "description": "回显",
+        "parameters": {"type": "object", "properties": {}},
+    },)
+    assert snapshot.properties == {
+        "model": "responses-model",
+        "max_output_tokens": 321,
+        "tool_choice": "auto",
+        "prompt_cache_key": "shared",
+        "prompt_cache_retention": "24h",
+    }
+
+
+@pytest.mark.asyncio
 async def test_responses_request_uses_full_typed_input_and_tools() -> None:
     response = _ns(
         output=[
