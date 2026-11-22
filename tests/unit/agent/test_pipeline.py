@@ -32,6 +32,7 @@ from agent.prompt_block import SectionCache, SystemPromptBuilder, default_prompt
 from agent.provider import ContextLengthError, LLMResponse, ToolCall
 from agent.provider_cache import ProviderCachePolicy
 from agent.skills import SkillsLoader
+from agent.tool_schema_plan import ToolSchemaMode, ToolSchemaPolicy
 from session.manager import SessionManager
 from tools.base import Tool
 from tools.registry import ToolRegistry
@@ -308,12 +309,14 @@ async def test_tool_search_unlocks_only_the_current_turn_schema() -> None:
     class SearchProvider:
         def __init__(self) -> None:
             self.schema_names: list[list[str]] = []
+            self.plans: list[object] = []
             self.calls = 0
 
         async def chat(self, messages, tools=None, **kwargs):
             self.schema_names.append(
                 [item["function"]["name"] for item in tools or []]
             )
+            self.plans.append(kwargs["tool_schema_plan"])
             self.calls += 1
             if self.calls == 1:
                 return LLMResponse(
@@ -368,6 +371,7 @@ async def test_tool_search_unlocks_only_the_current_turn_schema() -> None:
         ["tool_search", "mcp_demo__lookup"],
         ["tool_search", "mcp_demo__lookup"],
     ]
+    assert [plan.schema_epoch for plan in first_provider.plans] == [0, 1, 1]
 
     second_provider = FinalProvider()
     second = Pipeline(
@@ -382,6 +386,114 @@ async def test_tool_search_unlocks_only_the_current_turn_schema() -> None:
         turn_id="turn-b",
     )
     assert second_provider.schema_names == ["tool_search"]
+
+
+@pytest.mark.asyncio
+async def test_allowed_tools_plan_keeps_schema_stable_during_unlock(
+    tmp_path: Path,
+) -> None:
+    class HiddenTool(Tool):
+        name = "mcp_demo__lookup"
+        description = "查询演示记录"
+        parameters = {"type": "object", "properties": {}}
+
+        async def execute(self, **kwargs):
+            return "record"
+
+    class Provider:
+        model = "tool-model"
+        provider_name = "tool-provider"
+        wire_api = "chat_completions"
+        context_window = 100_000
+        max_tokens = 100
+
+        def __init__(self) -> None:
+            self.schema_names: list[list[str]] = []
+            self.plans: list[object] = []
+
+        async def chat(self, messages, tools=None, **kwargs):
+            self.schema_names.append([
+                item["function"]["name"] for item in tools or []
+            ])
+            self.plans.append(kwargs["tool_schema_plan"])
+            index = len(self.schema_names)
+            if index == 1:
+                return LLMResponse(
+                    None,
+                    [ToolCall("search", "tool_search", {"query": "演示"})],
+                )
+            if index == 2:
+                return LLMResponse(
+                    None,
+                    [ToolCall("lookup", "mcp_demo__lookup", {})],
+                )
+            return LLMResponse("完成")
+
+    class Manager:
+        def __init__(self, provider, policy) -> None:
+            self.provider = provider
+            self.policy = policy
+
+        async def acquire(self, metadata):
+            return SimpleNamespace(
+                provider=self.provider,
+                route=SimpleNamespace(tool_schema_policy=self.policy),
+            )
+
+        async def release(self, lease):
+            return None
+
+    registry = ToolRegistry()
+    registry.register(ToolSearchTool(registry), always_on=True)
+    registry.register(
+        HiddenTool(),
+        always_on=False,
+        risk="read-only",
+        source_type="mcp",
+        source_name="demo",
+    )
+    provider = Provider()
+    pipeline = Pipeline(
+        provider,
+        registry,
+        EventBus(),
+        PromptAssembler(
+            SystemPromptBuilder(default_prompt_blocks(), SectionCache()),
+            MessageEnvelopeBuilder(),
+        ),
+        workspace=str(tmp_path),
+        provider_manager=Manager(
+            provider,
+            ToolSchemaPolicy(
+                mode=ToolSchemaMode.ALLOWED_TOOLS,
+                allowed_tools_field="allowed_tools",
+            ),
+        ),
+    )
+
+    result = await pipeline.process(
+        InboundMessage(
+            "web",
+            "u",
+            "allowed-plan",
+            "查询演示记录",
+            metadata={"model_route": {"lease_key": "tool-plan"}},
+        ),
+        turn_id="allowed-plan-turn",
+    )
+
+    assert result.content == "完成"
+    assert provider.schema_names == [
+        ["tool_search", "mcp_demo__lookup"],
+        ["tool_search", "mcp_demo__lookup"],
+        ["tool_search", "mcp_demo__lookup"],
+    ]
+    assert [plan.schema_epoch for plan in provider.plans] == [0, 0, 0]
+    assert [list(plan.allowed_names) for plan in provider.plans] == [
+        ["tool_search"],
+        ["tool_search", "mcp_demo__lookup"],
+        ["tool_search", "mcp_demo__lookup"],
+    ]
 
 
 @pytest.mark.asyncio

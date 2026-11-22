@@ -21,6 +21,12 @@ from agent.provider import (
     create_vision_provider,
 )
 from agent.provider_cache import ProviderCachePolicy
+from agent.tool_schema_plan import (
+    ToolSchemaMode,
+    ToolSchemaPlan,
+    ToolSchemaPolicy,
+    ToolSchemaPlanner,
+)
 
 
 def _ns(**values: Any) -> SimpleNamespace:
@@ -245,6 +251,46 @@ async def test_cache_policy_cannot_override_core_wire_fields() -> None:
     assert request["model"] == provider.model
     assert request["messages"][0]["content"] == "问题"
     assert request["prompt_cache_key"] == "safe-key"
+
+
+@pytest.mark.asyncio
+async def test_chat_wire_serializes_allowed_tools_without_changing_schema() -> None:
+    response = _ns(
+        choices=[_ns(message=_ns(content="完成", tool_calls=[]))],
+        usage=None,
+    )
+    client = _Client(response)
+    provider = _provider(client)
+    schemas = [{
+        "type": "function",
+        "function": {"name": "tool_search", "parameters": {"type": "object"}},
+    }, {
+        "type": "function",
+        "function": {"name": "hidden", "parameters": {"type": "object"}},
+    }]
+    planner = ToolSchemaPlanner.create(
+        policy=ToolSchemaPolicy(
+            mode=ToolSchemaMode.ALLOWED_TOOLS,
+            allowed_tools_field="allowed_tools",
+        ),
+        schema_order=("tool_search", "hidden"),
+        visible_order=("tool_search",),
+        schema_loader=lambda names: schemas,
+    )
+    plan = planner.update_visible_names(
+        ("tool_search", "hidden"),
+        reason="tool_search_unlocked",
+    )
+
+    await provider.complete(
+        [{"role": "user", "content": "问题"}],
+        tools=schemas,
+        tool_schema_plan=plan,
+    )
+
+    request = client.completions.calls[0]
+    assert request["allowed_tools"] == ["tool_search", "hidden"]
+    assert request["tools"] == schemas
 
 
 def test_create_vision_provider_builds_independent_configured_client(

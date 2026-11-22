@@ -26,6 +26,7 @@ from agent.config_models import LLMConfig, VisionConfig
 from agent.context_budget import estimate_payload_tokens, estimate_tokens
 from agent.model_capabilities import resolve_context_window
 from agent.provider_cache import ProviderCachePolicy
+from agent.tool_schema_plan import ToolSchemaPlan, ToolSchemaMode
 
 logger = logging.getLogger(__name__)
 
@@ -489,6 +490,7 @@ class WireAPIRequest:
     disable_thinking: bool
     system_prompt: str
     prompt_cache_policy: ProviderCachePolicy | None
+    tool_schema_plan: ToolSchemaPlan | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -570,6 +572,14 @@ class ChatCompletionsWireAdapter:
         if request.prompt_cache_policy is not None:
             wire_request.update(
                 request.prompt_cache_policy.safe_request_fields
+            )
+        if (
+            request.tool_schema_plan is not None
+            and request.tool_schema_plan.mode is ToolSchemaMode.ALLOWED_TOOLS
+            and request.tool_schema_plan.allowed_tools_field == "allowed_tools"
+        ):
+            wire_request["allowed_tools"] = list(
+                request.tool_schema_plan.allowed_names
             )
         if on_request is not None:
             try:
@@ -812,6 +822,14 @@ class ResponsesWireAdapter:
             body["tool_choice"] = _responses_tool_choice(request.tool_choice)
         if request.prompt_cache_policy is not None:
             body.update(request.prompt_cache_policy.safe_request_fields)
+        if (
+            request.tool_schema_plan is not None
+            and request.tool_schema_plan.mode is ToolSchemaMode.ALLOWED_TOOLS
+            and request.tool_schema_plan.allowed_tools_field == "allowed_tools"
+        ):
+            body["allowed_tools"] = list(
+                request.tool_schema_plan.allowed_names
+            )
 
         if on_request is not None:
             try:
@@ -1475,6 +1493,7 @@ class LLMProvider:
         on_usage: UsageCallback | None = None,
         on_request: RequestObserver | None = None,
         prompt_cache_policy: ProviderCachePolicy | None = None,
+        tool_schema_plan: ToolSchemaPlan | None = None,
     ) -> LLMResponse:
         """调用模型；传入增量回调时使用流式接口，否则返回普通响应。
 
@@ -1517,6 +1536,7 @@ class LLMProvider:
                 ),
                 system_prompt=self._system_prompt,
                 prompt_cache_policy=prompt_cache_policy,
+                tool_schema_plan=tool_schema_plan,
             ),
             runtime=WireRuntimeOptions(
                 base_url=self._base_url,
@@ -1541,6 +1561,7 @@ class LLMProvider:
         extra_body: dict[str, Any] | None = None,
         disable_thinking: bool = False,
         prompt_cache_policy: ProviderCachePolicy | None = None,
+        tool_schema_plan: ToolSchemaPlan | None = None,
     ) -> LLMResponse:
         """执行一次明确的非流式调用。
 
@@ -1557,6 +1578,7 @@ class LLMProvider:
             extra_body=extra_body,
             disable_thinking=disable_thinking,
             prompt_cache_policy=prompt_cache_policy,
+            tool_schema_plan=tool_schema_plan,
         )
 
     async def close(self) -> None:

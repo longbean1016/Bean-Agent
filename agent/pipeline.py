@@ -50,6 +50,12 @@ from agent.tool_projection import (
     project_tool_chain,
 )
 from agent.tool_runtime import ToolRuntimeView
+from agent.tool_schema_plan import (
+    ToolSchemaMode,
+    ToolSchemaPlan,
+    ToolSchemaPlanner,
+    ToolSchemaPolicy,
+)
 from agent.turn_presentation import TurnPresentation
 from sandbox.guard import SandboxGuard
 from session.store import NewSessionEvent, NewSurfaceEvent
@@ -319,11 +325,17 @@ class Pipeline:
                 "prompt_cache_policy",
                 None,
             )
+            tool_schema_policy = getattr(
+                getattr(lease, "route", None),
+                "tool_schema_policy",
+                None,
+            )
             return await self._process_with_provider(
                 message,
                 turn_id=turn_id,
                 provider=lease.provider,
                 prompt_cache_policy=cache_policy,
+                tool_schema_policy=tool_schema_policy,
             )
         finally:
             await self._provider_manager.release(lease)
@@ -335,6 +347,7 @@ class Pipeline:
         turn_id: str,
         provider: ProviderApi,
         prompt_cache_policy: ProviderCachePolicy | None = None,
+        tool_schema_policy: ToolSchemaPolicy | None = None,
     ) -> PipelineResult:
         turn_started_at = datetime.now(_LOCAL_TZ).isoformat()
         presentation = TurnPresentation(turn_started_at)
@@ -401,6 +414,21 @@ class Pipeline:
                 message.metadata.get("current_user_source_ref") or ""
             ),
             visible_names=initial_tool_names,
+        )
+        resolved_tool_schema_policy = tool_schema_policy or ToolSchemaPolicy()
+        schema_catalog_order = (
+            self._tools.get_registered_order(allowed_tool_catalog)
+            if resolved_tool_schema_policy.mode is ToolSchemaMode.ALLOWED_TOOLS
+            else initial_tool_names
+        )
+        tool_schema_planner = ToolSchemaPlanner.create(
+            policy=resolved_tool_schema_policy,
+            schema_order=schema_catalog_order,
+            visible_order=initial_tool_names,
+            schema_loader=lambda names: self._tools.get_schemas(
+                visible_names=set(names),
+                visible_order=list(names),
+            ),
         )
         # Scheduler soft Turn 与目标 Web 会话隔离；普通 Turn 不设置这些系统字段，
         # 因而继续使用原有历史、记忆、流式事件和工具可见性。
@@ -787,10 +815,8 @@ class Pipeline:
                                 "content": deepcopy(llm_user_content),
                             })
                         sync_surface_snapshot()
-                tool_schemas = self._tools.get_schemas(
-                    visible_names=tool_view.visible_names,
-                    visible_order=tool_view.visible_order,
-                )
+                tool_schema_plan = tool_schema_planner.current
+                tool_schemas = deepcopy(list(tool_schema_plan.schemas))
                 if (
                     (self._surface_appender is not None or self._event_appender is not None)
                     and not surface_turn_initialized
@@ -802,6 +828,7 @@ class Pipeline:
                             tool_schemas,
                             tool_choice="auto",
                             prompt_cache_policy=prompt_cache_policy,
+                            tool_schema_plan=tool_schema_plan,
                         )
                     )[:16]
                     if llm_context_frame:
@@ -987,6 +1014,7 @@ class Pipeline:
                                 sent_tools,
                                 tool_choice="auto",
                                 prompt_cache_policy=prompt_cache_policy,
+                                tool_schema_plan=tool_schema_plan,
                             ),
                             surface_seq=surface_tail_seq,
                         )
@@ -1011,6 +1039,7 @@ class Pipeline:
                         on_usage=on_usage,
                         on_request=on_request,
                         prompt_cache_policy=prompt_cache_policy,
+                        tool_schema_plan=tool_schema_plan,
                     )
                     if request_diagnostic is None:
                         # 测试 Provider 或旧适配器可能忽略诊断回调；仍以送入
@@ -1025,6 +1054,7 @@ class Pipeline:
                                 tool_schemas,
                                 tool_choice="auto",
                                 prompt_cache_policy=prompt_cache_policy,
+                                tool_schema_plan=tool_schema_plan,
                             ),
                             surface_seq=surface_tail_seq,
                         )
@@ -1179,6 +1209,7 @@ class Pipeline:
                     )
                     sync_surface_snapshot()
                     retry_diagnostic: PromptCacheRequestDiagnostics | None = None
+                    retry_tool_schema_plan = tool_schema_planner.current
 
                     def on_retry_request(
                         sent_messages: list[dict[str, Any]],
@@ -1196,6 +1227,7 @@ class Pipeline:
                                 tool_choice="none",
                                 max_tokens=_SUMMARY_MAX_TOKENS,
                                 prompt_cache_policy=prompt_cache_policy,
+                                tool_schema_plan=retry_tool_schema_plan,
                             ),
                             surface_seq=surface_tail_seq,
                         )
@@ -1208,6 +1240,7 @@ class Pipeline:
                         tool_choice="none",
                         on_request=on_retry_request,
                         prompt_cache_policy=prompt_cache_policy,
+                        tool_schema_plan=retry_tool_schema_plan,
                     )
                     if retry_diagnostic is not None:
                         request_diagnostic = retry_diagnostic
@@ -1223,6 +1256,7 @@ class Pipeline:
                                 tool_choice="none",
                                 max_tokens=_SUMMARY_MAX_TOKENS,
                                 prompt_cache_policy=prompt_cache_policy,
+                                tool_schema_plan=retry_tool_schema_plan,
                             ),
                             surface_seq=surface_tail_seq,
                         )
@@ -1520,9 +1554,19 @@ class Pipeline:
                         payload = json.loads(result.text)
                         unlocked = payload.get("unlocked", [])
                         if isinstance(unlocked, list):
-                            tool_view.unlock(
+                            added = tool_view.unlock(
                                 name for name in unlocked if isinstance(name, str)
                             )
+                            if added:
+                                # 动态 section 必须立即反映新可见工具；顶层 schema
+                                # 是否变化由 Tool Schema Plan 的显式模式决定。
+                                context.active_tool_names = list(
+                                    tool_view.visible_order
+                                )
+                                tool_schema_planner.update_visible_names(
+                                    tool_view.visible_order,
+                                    reason="tool_search_unlocked",
+                                )
                     except (json.JSONDecodeError, AttributeError):
                         # 搜索结果异常只表示本次没有解锁，原工具结果仍完整交给模型。
                         logger.warning("tool_search 返回了无法解析的结果")
@@ -2024,6 +2068,7 @@ def _request_header_identity(
     tool_choice: str,
     max_tokens: int | None = None,
     prompt_cache_policy: ProviderCachePolicy | None = None,
+    tool_schema_plan: ToolSchemaPlan | None = None,
 ) -> dict[str, Any]:
     """提取影响缓存域的 header；正文仍只通过消息哈希诊断。"""
 
@@ -2040,6 +2085,11 @@ def _request_header_identity(
         "prompt_cache_policy": (
             prompt_cache_policy.safe_request_fields
             if prompt_cache_policy is not None
+            else {}
+        ),
+        "tool_schema_plan": (
+            tool_schema_plan.diagnostics()
+            if tool_schema_plan is not None
             else {}
         ),
         "system": system,
