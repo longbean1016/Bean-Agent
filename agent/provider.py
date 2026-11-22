@@ -775,6 +775,7 @@ class ResponsesWireAdapter:
         on_usage: UsageCallback | None,
         on_request: RequestObserver | None,
     ) -> LLMResponse:
+        # 首期始终发送完整 input；本地持久化历史是恢复事实源，服务端响应延续默认关闭。
         merged_messages = list(request.messages)
         if request.system_prompt and not (
             merged_messages and merged_messages[0].get("role") == "system"
@@ -802,7 +803,7 @@ class ResponsesWireAdapter:
             body["instructions"] = instructions
         if converted_tools:
             body["tools"] = converted_tools
-            body["tool_choice"] = request.tool_choice
+            body["tool_choice"] = _responses_tool_choice(request.tool_choice)
 
         if on_request is not None:
             try:
@@ -831,6 +832,11 @@ class ResponsesWireAdapter:
         )
         usage = _extract_responses_usage(_get_field(response, "usage"))
         await ChatCompletionsWireAdapter._notify_usage(on_usage, usage)
+        status = str(_get_field(response, "status") or "")
+        if status == "failed":
+            raise _responses_response_error(response)
+        if status == "incomplete":
+            raise _responses_incomplete_error(response)
         output = _get_field(response, "output")
         if not isinstance(output, list):
             raise WireProtocolError("Responses 响应不包含 output 列表")
@@ -858,6 +864,7 @@ class ResponsesWireAdapter:
         completed_items: list[Any] = []
         usage: ProviderUsage | None = None
         completed_output: list[Any] | None = None
+        completed = False
 
         while True:
             try:
@@ -903,6 +910,7 @@ class ResponsesWireAdapter:
                     completed_items.append(item)
                 continue
             if event_type == "response.completed":
+                completed = True
                 response = _get_field(event, "response")
                 usage = _extract_responses_usage(_get_field(response, "usage"))
                 await ChatCompletionsWireAdapter._notify_usage(on_usage, usage)
@@ -911,7 +919,14 @@ class ResponsesWireAdapter:
                     completed_output = output
                 continue
             if event_type == "response.incomplete":
-                raise WireProtocolError("Responses 响应未完整生成")
+                response = _get_field(event, "response")
+                usage = _extract_responses_usage(_get_field(response, "usage"))
+                await ChatCompletionsWireAdapter._notify_usage(on_usage, usage)
+                raise _responses_incomplete_error(response)
+
+        if not completed:
+            # 只有 completed 事件能证明完整响应；连接提前结束不能触发工具副作用。
+            raise WireProtocolError("Responses 流在 completed 事件前结束")
 
         if completed_output is not None:
             parsed = _parse_responses_output(completed_output, usage)
@@ -924,13 +939,9 @@ class ResponsesWireAdapter:
             if str(_get_field(item, "type") or "") != "function_call":
                 continue
             item_id = str(_get_field(item, "id") or "")
-            arguments = _optional_text(_get_field(item, "arguments"))
-            if arguments is None:
-                arguments = tool_arguments.get(item_id, "{}")
-            tool_calls.append(ToolCall(
-                id=str(_get_field(item, "call_id") or ""),
-                name=str(_get_field(item, "name") or ""),
-                arguments=_parse_arguments(arguments or "{}"),
+            tool_calls.append(_parse_responses_function_call(
+                item,
+                fallback_arguments=tool_arguments.get(item_id, "{}"),
             ))
 
         content = "".join(content_parts).strip() or None
@@ -954,12 +965,20 @@ def _responses_input_items(
 
     instructions: list[str] = []
     items: list[dict[str, Any]] = []
+    # 只有开头的稳定 system/developer 内容可提升到 instructions；后续 developer
+    # 更新必须保留在原位置，避免把追加内容搬到最前方并重写旧前缀。
+    leading = True
     for message in messages:
         role = str(message.get("role") or "")
         content = message.get("content")
-        if role in {"system", "developer"} and isinstance(content, str):
+        if (
+            leading
+            and role in {"system", "developer"}
+            and isinstance(content, str)
+        ):
             instructions.append(content)
             continue
+        leading = False
         if role in {"user", "developer"}:
             items.append({
                 "role": role,
@@ -1011,11 +1030,18 @@ def _responses_message_content(content: object) -> str | list[dict[str, Any]]:
             })
             continue
         if block_type in {"image_url", "input_image"}:
+            # detail 参与请求序列和 Provider 缓存域，必须保留而不是补默认值覆盖。
             image = block.get("image_url")
             image_url = image.get("url") if isinstance(image, dict) else image
+            detail = (
+                image.get("detail")
+                if isinstance(image, dict)
+                else block.get("detail")
+            )
             converted.append({
                 "type": "input_image",
                 "image_url": str(image_url or ""),
+                "detail": str(detail or "auto"),
             })
             continue
         raise WireProtocolError(f"Responses 不支持内容类型: {block_type}")
@@ -1041,6 +1067,22 @@ def _responses_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return converted
 
 
+def _responses_tool_choice(
+    tool_choice: str | dict[str, Any],
+) -> str | dict[str, Any]:
+    """把 Chat Completions 的命名函数选择转换为 Responses 顶层形式。"""
+
+    if not isinstance(tool_choice, dict):
+        return tool_choice
+    function = tool_choice.get("function")
+    if isinstance(function, dict):
+        return {
+            "type": "function",
+            "name": str(function.get("name") or ""),
+        }
+    return dict(tool_choice)
+
+
 def _responses_extra_body(
     strategy: ProviderStrategy,
     extra_body: dict[str, Any],
@@ -1051,6 +1093,8 @@ def _responses_extra_body(
     body = dict(extra_body)
     effort = body.pop("reasoning_effort", None)
     _drop_thinking_keys(body)
+    # 服务端响应延续是独立能力位；首期始终依赖完整本地 input。
+    body.pop("previous_response_id", None)
     if not disable_thinking and effort:
         normalized = strategy.normalize_effort(model_id, str(effort))
         if normalized:
@@ -1059,6 +1103,8 @@ def _responses_extra_body(
 
 
 def _extract_responses_usage(usage: Any) -> ProviderUsage | None:
+    """Responses 的 cached/write token 是 input token 的明细子集。"""
+
     if usage is None:
         return None
     input_tokens = _coerce_int(_get_field(usage, "input_tokens"))
@@ -1082,6 +1128,8 @@ def _parse_responses_output(
     output: list[Any],
     usage: ProviderUsage | None,
 ) -> LLMResponse:
+    """按 item 类型合并文本、推理和函数调用，未知 item 不算成功输出。"""
+
     content_parts: list[str] = []
     thinking_parts: list[str] = []
     tool_calls: list[ToolCall] = []
@@ -1102,13 +1150,7 @@ def _parse_responses_output(
             continue
         if item_type == "function_call":
             recognized = True
-            tool_calls.append(ToolCall(
-                id=str(_get_field(item, "call_id") or ""),
-                name=str(_get_field(item, "name") or ""),
-                arguments=_parse_arguments(
-                    str(_get_field(item, "arguments") or "{}")
-                ),
-            ))
+            tool_calls.append(_parse_responses_function_call(item))
             continue
         if item_type == "reasoning":
             recognized = True
@@ -1138,13 +1180,56 @@ def _responses_event_error(event: Any) -> Exception:
         error = _get_field(_get_field(event, "response"), "error")
     code = str(_get_field(error, "code") or "")
     message = str(_get_field(error, "message") or "")
-    text = f"{code} {message}".strip() or "Responses 请求失败"
+    return _responses_error(
+        code=code,
+        message=message,
+        fallback="Responses 请求失败",
+    )
+
+
+def _responses_response_error(response: Any) -> Exception:
+    error = _get_field(response, "error")
+    return _responses_error(
+        code=str(_get_field(error, "code") or ""),
+        message=str(_get_field(error, "message") or ""),
+        fallback="Responses 请求失败",
+    )
+
+
+def _responses_incomplete_error(response: Any) -> Exception:
+    details = _get_field(response, "incomplete_details")
+    reason = str(_get_field(details, "reason") or "")
+    if reason == "content_filter":
+        return ContentSafetyError(reason)
+    return WireProtocolError(f"Responses 响应未完整生成: {reason or 'unknown'}")
+
+
+def _responses_error(
+    *,
+    code: str,
+    message: str,
+    fallback: str,
+) -> Exception:
+    text = f"{code} {message}".strip() or fallback
     lowered = text.lower()
     if any(keyword in lowered for keyword in _CONTEXT_LENGTH_KEYWORDS):
         return ContextLengthError(message or text)
     if any(item in text for item in _SAFETY_ERROR_CODES):
         return ContentSafetyError(message or text)
     return WireProtocolError(text)
+
+
+def _parse_responses_function_call(
+    item: Any,
+    *,
+    fallback_arguments: str = "{}",
+) -> ToolCall:
+    arguments = _optional_text(_get_field(item, "arguments"))
+    return ToolCall(
+        id=str(_get_field(item, "call_id") or ""),
+        name=str(_get_field(item, "name") or ""),
+        arguments=_parse_arguments(arguments or fallback_arguments),
+    )
 
 
 async def _create_response_with_retry(
