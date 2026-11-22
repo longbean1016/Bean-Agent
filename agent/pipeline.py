@@ -55,6 +55,7 @@ from agent.tool_schema_plan import (
     ToolSchemaPlan,
     ToolSchemaPlanner,
     ToolSchemaPolicy,
+    serialize_tool_schemas,
 )
 from agent.turn_presentation import TurnPresentation
 from sandbox.guard import SandboxGuard
@@ -276,6 +277,7 @@ class Pipeline:
         # 只保存每个会话最近一次供应商 usage 锚点；完整快照由 SessionStore
         # 持久化，进程重启或 WebSocket 重连都不会依赖这份内存缓存。
         self._context_measurements: dict[str, dict[str, Any]] = {}
+        self._tool_schema_epochs: dict[str, dict[str, Any]] = {}
 
     async def refresh_skill_snapshot(self, session_key: str) -> dict[str, Any] | None:
         """按会话绑定项目立即生成新快照，供设置页主动刷新使用。"""
@@ -286,6 +288,20 @@ class Pipeline:
         snapshot = loader.create_snapshot()
         await self._skill_snapshot_writer(session_key, snapshot)
         return snapshot
+
+    def _remember_tool_schema_plan(
+        self,
+        session_key: str,
+        plan: ToolSchemaPlan,
+    ) -> None:
+        """在进程内延续 schema 代际，避免 A→B→A 复用同一 Epoch 标识。"""
+
+        self._tool_schema_epochs[session_key] = {
+            "protocol": plan.protocol,
+            "schema_hash": plan.schema_hash,
+            "schema_epoch": plan.schema_epoch,
+            "cache_epoch_id": plan.cache_epoch_id,
+        }
 
     async def _resolve_workspace_skills(self, session_key: str) -> SkillsLoader | None:
         if self._skills is None:
@@ -425,10 +441,34 @@ class Pipeline:
             policy=resolved_tool_schema_policy,
             schema_order=schema_catalog_order,
             visible_order=initial_tool_names,
-            schema_loader=lambda names: self._tools.get_schemas(
-                visible_names=set(names),
-                visible_order=list(names),
+            schema_loader=lambda names: serialize_tool_schemas(
+                self._tools.get_schemas(
+                    visible_names=set(names),
+                    visible_order=list(names),
+                ),
+                protocol=resolved_tool_schema_policy.protocol,
             ),
+        )
+        previous_schema_epoch = self._tool_schema_epochs.get(message.session_key)
+        if (
+            previous_schema_epoch is not None
+            and previous_schema_epoch.get("protocol")
+            == tool_schema_planner.current.protocol
+            and previous_schema_epoch.get("schema_hash")
+            == tool_schema_planner.current.schema_hash
+        ):
+            tool_schema_planner.restore(
+                schema_epoch=int(previous_schema_epoch["schema_epoch"]),
+                cache_epoch_id=str(previous_schema_epoch["cache_epoch_id"]),
+            )
+        elif previous_schema_epoch is not None:
+            tool_schema_planner.restore(
+                schema_epoch=int(previous_schema_epoch["schema_epoch"]) + 1,
+                cache_epoch_id="",
+            )
+        self._remember_tool_schema_plan(
+            message.session_key,
+            tool_schema_planner.current,
         )
         # Scheduler soft Turn 与目标 Web 会话隔离；普通 Turn 不设置这些系统字段，
         # 因而继续使用原有历史、记忆、流式事件和工具可见性。
@@ -1546,6 +1586,22 @@ class Pipeline:
                         self._tools,
                         project_mcp_tools,
                     )
+                    if (
+                        resolved_tool_schema_policy.mode
+                        is ToolSchemaMode.ALLOWED_TOOLS
+                    ):
+                        refreshed_plan = (
+                            tool_schema_planner.ensure_schema_names(
+                                self._tools.get_registered_order(
+                                    allowed_tool_catalog
+                                ),
+                                reason="tool_catalog_changed",
+                            )
+                        )
+                        self._remember_tool_schema_plan(
+                            message.session_key,
+                            refreshed_plan,
+                        )
                 result = normalize_tool_result(raw_result)
                 if call.name == "recall_memory" and presentation.complete_memory_tool(call.id, result.text):
                     await publish_presentation()
@@ -1563,9 +1619,20 @@ class Pipeline:
                                 context.active_tool_names = list(
                                     tool_view.visible_order
                                 )
-                                tool_schema_planner.update_visible_names(
+                                context.deferred_tools_hint = (
+                                    _build_deferred_tools_hint(
+                                        self._tools,
+                                        tool_view.visible_names,
+                                        allowed_names=allowed_tool_catalog,
+                                    )
+                                )
+                                updated_plan = tool_schema_planner.update_visible_names(
                                     tool_view.visible_order,
                                     reason="tool_search_unlocked",
+                                )
+                                self._remember_tool_schema_plan(
+                                    message.session_key,
+                                    updated_plan,
                                 )
                     except (json.JSONDecodeError, AttributeError):
                         # 搜索结果异常只表示本次没有解锁，原工具结果仍完整交给模型。
@@ -2088,7 +2155,7 @@ def _request_header_identity(
             else {}
         ),
         "tool_schema_plan": (
-            tool_schema_plan.diagnostics()
+            tool_schema_plan.cache_identity()
             if tool_schema_plan is not None
             else {}
         ),

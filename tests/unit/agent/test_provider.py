@@ -214,6 +214,7 @@ async def test_chat_wire_strips_unapproved_cache_fields_from_extra_body() -> Non
             "prompt_cache_key": "leaked",
             "prompt_cache_retention": "24h",
             "cache_control": {"type": "ephemeral"},
+            "allowed_tools": ["unsafe"],
             "temperature": 0.2,
         },
     )
@@ -289,7 +290,7 @@ async def test_chat_wire_serializes_allowed_tools_without_changing_schema() -> N
     )
 
     request = client.completions.calls[0]
-    assert request["allowed_tools"] == ["tool_search", "hidden"]
+    assert request["extra_body"]["allowed_tools"] == ["tool_search", "hidden"]
     assert request["tools"] == schemas
 
 
