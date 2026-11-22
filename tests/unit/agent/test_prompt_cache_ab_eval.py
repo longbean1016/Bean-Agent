@@ -68,6 +68,7 @@ def test_variant_summary_separates_warm_main_and_request_hit_rate() -> None:
     assert summary.token_hit_rate == 190 / 300
     assert summary.warm_main_token_hit_rate == 190 / 200
     assert summary.request_hit_rate == 0.5
+    assert summary.warm_main_request_hit_rate == 1.0
     assert summary.median_token_hit_rate == 0.475
     assert summary.cache_write_tokens == 0
 
