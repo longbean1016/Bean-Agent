@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from copy import deepcopy
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -410,12 +411,25 @@ async def test_allowed_tools_plan_keeps_schema_stable_during_unlock(
         def __init__(self) -> None:
             self.schema_names: list[list[str]] = []
             self.plans: list[object] = []
+            self.context_frames: list[str] = []
+            self.tool_payloads: list[list[dict[str, object]]] = []
 
         async def chat(self, messages, tools=None, **kwargs):
+            self.tool_payloads.append(deepcopy(list(tools or [])))
             self.schema_names.append([
                 item["function"]["name"] for item in tools or []
             ])
             self.plans.append(kwargs["tool_schema_plan"])
+            self.context_frames.append(next((
+                str(item.get("content") or "")
+                for item in messages
+                if (
+                    item.get("role") == "user"
+                    and str(item.get("content") or "").startswith(
+                        '<system-reminder data-system-context-frame="true">'
+                    )
+                )
+            ), ""))
             index = len(self.schema_names)
             if index == 1:
                 return LLMResponse(
@@ -494,6 +508,56 @@ async def test_allowed_tools_plan_keeps_schema_stable_during_unlock(
         ["tool_search", "mcp_demo__lookup"],
         ["tool_search", "mcp_demo__lookup"],
     ]
+    assert "mcp_demo__lookup" in provider.context_frames[1]
+    assert "未加载工具目录" not in provider.context_frames[1].split(
+        "mcp_demo__lookup",
+        1,
+    )[1]
+    assert provider.tool_payloads[1][1]["function"]["name"] == "mcp_demo__lookup"
+    assert provider.tool_payloads[1][1]["function"]["description"] == "查询演示记录"
+
+
+@pytest.mark.asyncio
+async def test_explicit_tool_schema_epoch_is_monotonic_across_turns() -> None:
+    class Provider:
+        async def chat(self, messages, tools=None, **kwargs):
+            self.plans.append(kwargs["tool_schema_plan"])
+            return LLMResponse("完成")
+
+    provider = Provider()
+    provider.plans = []
+    tools = ToolRegistry()
+    tools.register(EchoTool())
+    tools.register(ToolSearchTool(tools), always_on=True)
+    pipeline = Pipeline(
+        provider,
+        tools,
+        EventBus(),
+        PromptAssembler(
+            SystemPromptBuilder(default_prompt_blocks(), SectionCache()),
+            MessageEnvelopeBuilder(),
+        ),
+        workspace="D:/workspace",
+    )
+
+    for turn, allowed in (
+        ("tool-a", ["tool_search"]),
+        ("tool-b", ["echo"]),
+        ("tool-c", ["tool_search"]),
+    ):
+        await pipeline.process(
+            InboundMessage(
+                "web",
+                "u",
+                "schema-sequence",
+                turn,
+                metadata={"allowed_tools": allowed},
+            ),
+            turn_id=turn,
+        )
+
+    epochs = [plan.cache_epoch for plan in provider.plans]
+    assert len(set(epochs)) == 3
 
 
 @pytest.mark.asyncio

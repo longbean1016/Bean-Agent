@@ -278,7 +278,9 @@ async def test_responses_wire_serializes_allowed_tools_plan() -> None:
         tool_schema_plan=plan,
     )
 
-    assert client.responses.calls[0]["allowed_tools"] == ["tool_search"]
+    assert client.responses.calls[0]["extra_body"]["allowed_tools"] == [
+        "tool_search"
+    ]
 
 
 @pytest.mark.asyncio

@@ -26,7 +26,11 @@ from agent.config_models import LLMConfig, VisionConfig
 from agent.context_budget import estimate_payload_tokens, estimate_tokens
 from agent.model_capabilities import resolve_context_window
 from agent.provider_cache import ProviderCachePolicy
-from agent.tool_schema_plan import ToolSchemaPlan, ToolSchemaMode
+from agent.tool_schema_plan import (
+    ToolSchemaPlan,
+    ToolSchemaMode,
+    serialize_tool_schemas,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -578,9 +582,11 @@ class ChatCompletionsWireAdapter:
             and request.tool_schema_plan.mode is ToolSchemaMode.ALLOWED_TOOLS
             and request.tool_schema_plan.allowed_tools_field == "allowed_tools"
         ):
-            wire_request["allowed_tools"] = list(
+            extra_body = dict(wire_request.get("extra_body") or {})
+            extra_body["allowed_tools"] = list(
                 request.tool_schema_plan.allowed_names
             )
+            wire_request["extra_body"] = extra_body
         if on_request is not None:
             try:
                 # 该观察点必须位于全部协议归一化之后，Guard 才能检查真实 payload。
@@ -827,9 +833,11 @@ class ResponsesWireAdapter:
             and request.tool_schema_plan.mode is ToolSchemaMode.ALLOWED_TOOLS
             and request.tool_schema_plan.allowed_tools_field == "allowed_tools"
         ):
-            body["allowed_tools"] = list(
+            extra_body = dict(body.get("extra_body") or {})
+            extra_body["allowed_tools"] = list(
                 request.tool_schema_plan.allowed_names
             )
+            body["extra_body"] = extra_body
 
         if on_request is not None:
             try:
@@ -1075,22 +1083,7 @@ def _responses_message_content(content: object) -> str | list[dict[str, Any]]:
 
 
 def _responses_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    converted: list[dict[str, Any]] = []
-    for tool in tools:
-        function = tool.get("function")
-        if isinstance(function, dict):
-            item = {
-                "type": "function",
-                "name": str(function.get("name") or ""),
-                "description": str(function.get("description") or ""),
-                "parameters": dict(function.get("parameters") or {}),
-            }
-            if "strict" in function:
-                item["strict"] = function["strict"]
-            converted.append(item)
-        else:
-            converted.append(dict(tool))
-    return converted
+    return serialize_tool_schemas(tools, protocol="responses")
 
 
 def _responses_tool_choice(
@@ -1138,6 +1131,7 @@ def _without_provider_cache_fields(fields: dict[str, Any]) -> dict[str, Any]:
             "prompt_cache_key",
             "prompt_cache_retention",
             "cache_control",
+            "allowed_tools",
             "previous_response_id",
         }
     }
