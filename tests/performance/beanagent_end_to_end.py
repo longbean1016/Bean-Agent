@@ -29,9 +29,16 @@ from agent.prompt_block import (
 )
 from agent.provider import LLMProvider
 from agent.provider_cache import ProviderCachePolicy
-from agent.tool_schema_plan import ToolSchemaPolicy
+from agent.tool_schema_plan import ToolSchemaMode, ToolSchemaPolicy
 from bootstrap.app import AppRuntime, build_core_runtime
 from tests.performance.prompt_cache_ab import STABLE_PREFIX, load_codex_runtime_config
+from tools.base import Tool
+
+
+STABLE_DYNAMIC_SECTION = (
+    "Stable dynamic workspace section. "
+    "This section intentionally remains unchanged across turns. "
+) * 120
 
 
 class StubEmbedder:
@@ -70,6 +77,35 @@ class LongStablePromptBlock:
         return "e2e-stable"
 
 
+class DynamicEvaluationBlock:
+    placement = PromptPlacement.TURN_DYNAMIC
+    change_scope = PromptChangeScope.TURN
+    is_static = False
+
+    def __init__(self, label: str, priority: int, content: str) -> None:
+        self.label = label
+        self.priority = priority
+        self.content = content
+
+    def render(self, ctx, cached_signature=None) -> str:
+        return self.content
+
+    def cache_signature(self, ctx) -> str:
+        return None
+
+
+class DynamicEvalTool(Tool):
+    name = "dynamic_eval_tool"
+    description = "A tool registered mid-session for schema transition testing."
+    parameters = {
+        "type": "object",
+        "properties": {"value": {"type": "string"}},
+    }
+
+    async def execute(self, **kwargs):
+        return "dynamic-ok"
+
+
 class StaticProviderManager:
     def __init__(
         self,
@@ -77,6 +113,7 @@ class StaticProviderManager:
         *,
         protocol: str,
         cache_key: str,
+        tool_schema_mode: str = "explicit_epoch",
     ) -> None:
         self.provider = provider
         self.policy = ProviderCachePolicy(
@@ -85,6 +122,11 @@ class StaticProviderManager:
             request_fields={"prompt_cache_key": cache_key},
         )
         self.tool_schema_policy = ToolSchemaPolicy(
+            mode=(
+                ToolSchemaMode.GENERIC_DISPATCHER
+                if tool_schema_mode == "generic_dispatcher"
+                else ToolSchemaMode.EXPLICIT_EPOCH
+            ),
             protocol=protocol,
         )
 
@@ -147,6 +189,7 @@ async def _run_variant(
     workspace: Path,
     turns: int,
     max_calls: int,
+    scenario: str,
 ) -> dict[str, Any]:
     config, codex, llm_config = _runtime_config()
     session_id = str(uuid.uuid4())
@@ -170,11 +213,23 @@ async def _run_variant(
         provider=provider,
         embedder=embedder,
     )
+    stable_dynamic = DynamicEvaluationBlock(
+        "stable_dynamic_eval",
+        200,
+        STABLE_DYNAMIC_SECTION,
+    )
+    changing_dynamic = DynamicEvaluationBlock(
+        "changing_dynamic_eval",
+        201,
+        "dynamic-turn=1",
+    )
     assembler = PromptAssembler(
         SystemPromptBuilder(
             [
                 LongStablePromptBlock(),
                 *default_prompt_blocks(),
+                stable_dynamic,
+                changing_dynamic,
             ],
             SectionCache(),
         ),
@@ -186,14 +241,26 @@ async def _run_variant(
         provider,
         protocol="responses",
         cache_key=cache_key,
+        tool_schema_mode=(
+            "generic_dispatcher"
+            if scenario == "dynamic_tool" and variant in {"B", "C"}
+            else "explicit_epoch"
+        ),
     )
     bus = core.message_bus
     session_key = f"web:e2e-{variant.lower()}"
     turn_results = []
     try:
         for turn in range(1, turns + 1):
+            changing_dynamic.content = (
+                f"Dynamic evaluation turn {turn}. "
+                f"generation={1 if turn >= 8 else 0}. "
+                f"payload={('x' * (120 + turn * 7))}"
+            )
             if variant == "A":
                 core.pipeline._context_snapshots.clear(session_key)
+            if scenario == "dynamic_tool" and turn == 3:
+                core.tools.register(DynamicEvalTool(), always_on=True)
             await bus.publish_inbound(InboundMessage(
                 "web",
                 "u",
@@ -205,6 +272,9 @@ async def _run_variant(
             turn_results.append({
                 "turn": turn,
                 "provider_calls": provider.calls,
+                "tool_schema": dict(
+                    core.pipeline._tool_schema_epochs.get(session_key, {})
+                ),
             })
         trajectory = await asyncio.to_thread(
             core.sessions.store.get_session_usage_trajectory,
@@ -249,7 +319,13 @@ def _summarize(rows: list[dict[str, Any]], variant: str) -> dict[str, Any]:
     }
 
 
-async def run_e2e(*, turns: int, max_calls: int, output: Path) -> dict[str, Any]:
+async def run_e2e(
+    *,
+    turns: int,
+    max_calls: int,
+    scenario: str,
+    output: Path,
+) -> dict[str, Any]:
     temp_root = Path(tempfile.mkdtemp(prefix="bean-e2e-cache-"))
     reports = []
     for variant in ("A", "B", "C"):
@@ -258,6 +334,7 @@ async def run_e2e(*, turns: int, max_calls: int, output: Path) -> dict[str, Any]
             workspace=temp_root / variant.lower(),
             turns=turns,
             max_calls=max_calls,
+            scenario=scenario,
         ))
     rows = [
         {**row, "variant": report["variant"]}
@@ -267,12 +344,25 @@ async def run_e2e(*, turns: int, max_calls: int, output: Path) -> dict[str, Any]
     report = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "turns": turns,
+        "scenario": scenario,
         "max_calls_per_variant": max_calls,
         "reports": reports,
         "summaries": [
             _summarize(rows, variant)
             for variant in ("A", "B", "C")
         ],
+        "tool_schema_turns": {
+            report["variant"]: [
+                {
+                    "turn": turn["turn"],
+                    "schema_epoch": turn["tool_schema"].get("schema_epoch"),
+                    "schema_hash": turn["tool_schema"].get("schema_hash"),
+                    "cache_epoch_id": turn["tool_schema"].get("cache_epoch_id"),
+                }
+                for turn in report["turns"]
+            ]
+            for report in reports
+        },
         "notes": [
             "uses build_core_runtime with real SessionManager, MemoryEngine, ToolRegistry, Pipeline, AgentLoop",
             "StubEmbedder is deterministic and avoids external embedding API calls",
@@ -291,12 +381,17 @@ async def run_e2e(*, turns: int, max_calls: int, output: Path) -> dict[str, Any]
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--execute-live", action="store_true")
-    parser.add_argument("--turns", type=int, default=5)
-    parser.add_argument("--max-calls", type=int, default=30)
+    parser.add_argument("--turns", type=int, default=12)
+    parser.add_argument("--max-calls", type=int, default=45)
+    parser.add_argument(
+        "--scenario",
+        choices=("ordinary", "dynamic_tool"),
+        default="ordinary",
+    )
     parser.add_argument("--output", type=Path, default=None)
     args = parser.parse_args()
     print(
-        f"e2e_plan variants=3 turns={args.turns} "
+        f"e2e_plan variants=3 scenario={args.scenario} turns={args.turns} "
         f"max_calls_per_variant={args.max_calls}"
     )
     if not args.execute_live:
@@ -307,7 +402,7 @@ def main() -> None:
         / "prompt-cache-runtime"
         / "evaluations"
         / (
-            "beanagent-e2e-"
+            f"beanagent-e2e-{args.scenario}-"
             + datetime.now().strftime("%Y%m%d-%H%M%S")
             + ".json"
         )
@@ -315,6 +410,7 @@ def main() -> None:
     report = asyncio.run(run_e2e(
         turns=max(1, args.turns),
         max_calls=max(1, args.max_calls),
+        scenario=args.scenario,
         output=output,
     ))
     print(f"output={output}")

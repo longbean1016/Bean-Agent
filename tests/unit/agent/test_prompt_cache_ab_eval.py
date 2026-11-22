@@ -24,7 +24,9 @@ from tests.performance.prompt_cache_scenarios import (
     _tool_schema_hash,
 )
 from tests.performance.beanagent_end_to_end import (
+    DynamicEvaluationBlock,
     LongStablePromptBlock,
+    STABLE_DYNAMIC_SECTION,
     StubEmbedder,
     _summarize as summarize_e2e,
 )
@@ -236,3 +238,11 @@ def test_e2e_summary_uses_only_available_provider_usage() -> None:
     assert summary["warm_main_requests"] == 1
     assert summary["warm_main_token_hit_rate"] == 0.9
     assert summary["warm_main_request_hit_rate"] == 1.0
+
+
+def test_e2e_dynamic_block_and_stable_section_are_separate() -> None:
+    block = DynamicEvaluationBlock("changing", 200, "turn-1")
+    assert block.render(None) == "turn-1"
+    block.content = "turn-2"
+    assert block.render(None) == "turn-2"
+    assert len(STABLE_DYNAMIC_SECTION) > 5_000
