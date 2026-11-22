@@ -35,10 +35,11 @@ from agent.event_bus import (
 )
 from agent.message_bus import InboundMessage, PipelineResult
 from agent.prompt_assembler import (
+    PreparedPrompt,
     PromptAssembler,
     build_context_frame_content,
 )
-from agent.prompt_block import TurnContext
+from agent.prompt_block import PromptSectionRender, TurnContext
 from agent.prompt_cache_diagnostics import (
     PromptCacheDiagnostics,
     PromptCacheRequestDiagnostics,
@@ -287,6 +288,7 @@ class Pipeline:
         self._context_measurements: dict[str, dict[str, Any]] = {}
         self._tool_schema_epochs: dict[str, dict[str, Any]] = {}
         self._context_snapshots = ContextSnapshotTracker()
+        self._shell_environment_baselines: dict[str, str] = {}
 
     async def refresh_skill_snapshot(self, session_key: str) -> dict[str, Any] | None:
         """按会话绑定项目立即生成新快照，供设置页主动刷新使用。"""
@@ -311,6 +313,36 @@ class Pipeline:
             "schema_epoch": plan.schema_epoch,
             "cache_epoch_id": plan.cache_epoch_id,
         }
+
+    def _prepare_context_projection(
+        self,
+        *,
+        session_key: str,
+        context: TurnContext,
+    ) -> tuple[
+        PreparedPrompt,
+        int,
+        list[PromptSectionRender],
+        list[PromptSectionRender],
+    ]:
+        """统一计算待提交快照与本次需要发送的动态 section。"""
+
+        prepared = self._assembler.prepare(turn_ctx=context)
+        generation = int(
+            getattr(context.memory_snapshot, "generation", 0) or 0
+        )
+        dynamic_sections = prepared.dynamic_sections
+        delta = self._context_snapshots.resolve(
+            session_key=session_key,
+            generation=generation,
+            sections=dynamic_sections,
+        )
+        return (
+            prepared,
+            generation,
+            delta.prompt_sections(),
+            dynamic_sections,
+        )
 
     async def _resolve_workspace_skills(self, session_key: str) -> SkillsLoader | None:
         if self._skills is None:
@@ -577,6 +609,23 @@ class Pipeline:
             read_snapshot = getattr(self._memory, "prompt_snapshot", None)
             if callable(read_snapshot):
                 memory_snapshot = read_snapshot(message.session_key)
+        current_shell_environment = (
+            await self._shell_environment_loader(message.session_key)
+            if self._shell_environment_loader is not None and "shell" in names
+            else ""
+        )
+        shell_environment_baseline = self._shell_environment_baselines.get(
+            message.session_key
+        )
+        pending_shell_environment_baseline: str | None = None
+        if shell_environment_baseline is None:
+            shell_environment_baseline = current_shell_environment
+            pending_shell_environment_baseline = current_shell_environment
+        environment_update = (
+            current_shell_environment
+            if current_shell_environment != shell_environment_baseline
+            else ""
+        )
         context = TurnContext(
             workspace=turn_workspace,
             channel=message.channel,
@@ -589,22 +638,18 @@ class Pipeline:
             skills=turn_skills,
             active_skill_names=active_skills,
             deferred_tools_hint=deferred_hint,
-            shell_environment=(
-                await self._shell_environment_loader(message.session_key)
-                if self._shell_environment_loader is not None and "shell" in names
-                else ""
-            ),
+            shell_environment=shell_environment_baseline,
+            environment_update=environment_update,
         )
-        prepared_prompt = self._assembler.prepare(turn_ctx=context)
-        context_generation = int(
-            getattr(memory_snapshot, "generation", 0) or 0
-        )
-        initial_context_delta = self._context_snapshots.resolve(
+        (
+            prepared_prompt,
+            context_generation,
+            initial_dynamic_sections,
+            pending_dynamic_sections,
+        ) = self._prepare_context_projection(
             session_key=message.session_key,
-            generation=context_generation,
-            sections=prepared_prompt.dynamic_sections,
+            context=context,
         )
-        initial_dynamic_sections = initial_context_delta.prompt_sections()
         current_content = await build_current_user_content(
             message.content,
             message.media,
@@ -794,6 +839,7 @@ class Pipeline:
         async def append_context_delta(iteration: int) -> bool:
             """把 Turn 内动态状态变化只追加到当前请求尾部。"""
 
+            nonlocal pending_dynamic_sections
             current_prompt = self._assembler.prepare(turn_ctx=context)
             delta = self._context_snapshots.resolve(
                 session_key=message.session_key,
@@ -802,6 +848,7 @@ class Pipeline:
             )
             if not delta.has_changes:
                 return False
+            pending_dynamic_sections = current_prompt.dynamic_sections
             message_item = {
                 "role": "user",
                 "content": build_context_frame_content(
@@ -906,6 +953,8 @@ class Pipeline:
             nonlocal llm_user_content, llm_context_frame
             nonlocal surface_turn_initialized, surface_epoch_id
             nonlocal prepared_prompt, initial_dynamic_sections, context_generation
+            nonlocal pending_dynamic_sections
+            nonlocal pending_shell_environment_baseline
             while True:
                 history_for_attempt = history
                 disabled_sections: set[str] = set()
@@ -1125,23 +1174,14 @@ class Pipeline:
                             context.checkpoint_summary = str(
                                 read_checkpoint(message.session_key) or ""
                             )
-                        prepared_prompt = self._assembler.prepare(
-                            turn_ctx=context
-                        )
-                        context_generation = int(
-                            getattr(
-                                context.memory_snapshot,
-                                "generation",
-                                0,
-                            )
-                            or 0
-                        )
-                        initial_dynamic_sections = (
-                            self._context_snapshots.resolve(
-                                session_key=message.session_key,
-                                generation=context_generation,
-                                sections=prepared_prompt.dynamic_sections,
-                            ).prompt_sections()
+                        (
+                            prepared_prompt,
+                            context_generation,
+                            initial_dynamic_sections,
+                            pending_dynamic_sections,
+                        ) = self._prepare_context_projection(
+                            session_key=message.session_key,
+                            context=context,
                         )
                         # checkpoint 改变了历史边界和动态摘要，必须重新组装完整 payload，
                         # 不能只替换已生成的 history 列表，否则 system 顺序和 cache key 会漂移。
@@ -1191,6 +1231,16 @@ class Pipeline:
                         prompt_cache_policy=prompt_cache_policy,
                         tool_schema_plan=tool_schema_plan,
                     )
+                    self._context_snapshots.commit(
+                        session_key=message.session_key,
+                        generation=context_generation,
+                        sections=pending_dynamic_sections,
+                    )
+                    if pending_shell_environment_baseline is not None:
+                        self._shell_environment_baselines[
+                            message.session_key
+                        ] = pending_shell_environment_baseline
+                        pending_shell_environment_baseline = None
                     if request_diagnostic is None:
                         # 测试 Provider 或旧适配器可能忽略诊断回调；仍以送入
                         # 适配器的完整数组建立基线，但不伪称已捕获最终规范化值。
