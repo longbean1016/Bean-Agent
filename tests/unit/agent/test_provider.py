@@ -117,6 +117,43 @@ def test_provider_exposes_context_budget_and_estimator() -> None:
     ) > 0
 
 
+@pytest.mark.asyncio
+async def test_provider_uses_explicit_chat_completions_wire_api() -> None:
+    response = _ns(
+        choices=[_ns(message=_ns(content="完成", tool_calls=[]))],
+        usage=None,
+    )
+    client = _Client(response)
+    config = LLMConfig(api_key="test-key", model="responses-looking-model")
+    provider = LLMProvider(
+        config,
+        wire_api="chat_completions",
+    )
+    provider._client = client
+
+    result = await provider.complete([{"role": "user", "content": "问题"}])
+
+    assert result.content == "完成"
+    assert provider.wire_api == "chat_completions"
+    assert len(client.completions.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_unknown_wire_api_fails_before_provider_request() -> None:
+    client = _Client()
+    config = LLMConfig(api_key="test-key", model="test-model")
+    provider = LLMProvider(
+        config,
+        wire_api="unknown_wire",
+    )
+    provider._client = client
+
+    with pytest.raises(ValueError, match="不支持的 Wire API"):
+        await provider.complete([{"role": "user", "content": "问题"}])
+
+    assert client.completions.calls == []
+
+
 def test_create_vision_provider_builds_independent_configured_client(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
