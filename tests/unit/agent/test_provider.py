@@ -604,6 +604,43 @@ async def test_request_guard_rejection_stops_request_before_transport() -> None:
     assert client.completions.calls == []
 
 
+@pytest.mark.asyncio
+async def test_request_observer_sees_final_chat_stream_payload() -> None:
+    stream = _Stream(
+        _ns(
+            choices=[
+                _ns(
+                    delta=_ns(
+                        content="完成",
+                        reasoning_content=None,
+                        tool_calls=[],
+                    )
+                )
+            ],
+            usage=None,
+        ),
+        _ns(choices=[], usage=None),
+    )
+    client = _Client(stream)
+    provider = _provider(client)
+    observed: list[object] = []
+
+    async def collect(_delta: dict[str, str]) -> None:
+        return None
+
+    await provider.chat(
+        [{"role": "user", "content": "问题"}],
+        on_content_delta=collect,
+        on_request=observed.append,
+    )
+
+    assert observed[0].properties["stream"] is True
+    assert observed[0].properties["stream_options"] == {
+        "include_usage": True
+    }
+    assert client.completions.calls[0]["stream"] is True
+
+
 def test_base_url_removes_completion_endpoint_suffix(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

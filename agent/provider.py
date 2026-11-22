@@ -605,16 +605,21 @@ class ChatCompletionsWireAdapter:
                 request.tool_schema_plan.allowed_names
             )
             wire_request["extra_body"] = extra_body
+        final_request = (
+            strategy.prepare_stream_request(wire_request)
+            if on_content_delta is not None
+            else wire_request
+        )
         if on_request is not None:
             try:
                 # 该观察点必须位于全部协议归一化之后，Guard 才能检查真实 payload。
                 on_request(ProviderRequestSnapshot(
                     protocol=self.protocol,
-                    messages=tuple(wire_request["messages"]),
-                    tools=tuple(wire_request.get("tools") or []),
+                    messages=tuple(final_request["messages"]),
+                    tools=tuple(final_request.get("tools") or []),
                     properties={
                         key: value
-                        for key, value in wire_request.items()
+                        for key, value in final_request.items()
                         if key not in {"messages", "tools"}
                     },
                 ))
@@ -627,7 +632,7 @@ class ChatCompletionsWireAdapter:
         if on_content_delta is not None:
             return await self._chat_streaming(
                 client=client,
-                request=wire_request,
+                request=final_request,
                 strategy=strategy,
                 runtime=runtime,
                 on_content_delta=on_content_delta,
@@ -635,7 +640,7 @@ class ChatCompletionsWireAdapter:
             )
         return await self._chat_non_streaming(
             client=client,
-            request=wire_request,
+            request=final_request,
             strategy=strategy,
             runtime=runtime,
             on_usage=on_usage,
@@ -700,7 +705,7 @@ class ChatCompletionsWireAdapter:
 
         stream = await self._create_with_retry(
             client=client,
-            request=strategy.prepare_stream_request(request),
+            request=request,
             runtime=runtime,
         )
         stream_iterator = aiter(stream)
@@ -865,6 +870,11 @@ class ResponsesWireAdapter:
             )
             body["extra_body"] = extra_body
 
+        final_body = (
+            {**body, "stream": True}
+            if on_content_delta is not None
+            else body
+        )
         if on_request is not None:
             try:
                 observed = (
@@ -878,7 +888,7 @@ class ResponsesWireAdapter:
                     tools=tuple(converted_tools),
                     properties={
                         key: value
-                        for key, value in body.items()
+                        for key, value in final_body.items()
                         if key not in {"instructions", "input", "tools"}
                     },
                 ))
@@ -891,15 +901,15 @@ class ResponsesWireAdapter:
         if on_content_delta is not None:
             return await self._stream(
                 client=client,
-                body=body,
+                body=final_body,
                 runtime=runtime,
                 on_content_delta=on_content_delta,
                 on_usage=on_usage,
             )
         response = await _create_response_with_retry(
-            request=body,
+            request=final_body,
             runtime=runtime,
-            create=lambda: client.responses.create(**body),
+            create=lambda: client.responses.create(**final_body),
         )
         usage = _extract_responses_usage(_get_field(response, "usage"))
         await ChatCompletionsWireAdapter._notify_usage(on_usage, usage)
@@ -922,11 +932,10 @@ class ResponsesWireAdapter:
         on_content_delta: StreamCallback,
         on_usage: UsageCallback | None,
     ) -> LLMResponse:
-        stream_request = {**body, "stream": True}
         stream = await _create_response_with_retry(
-            request=stream_request,
+            request=body,
             runtime=runtime,
-            create=lambda: client.responses.create(**stream_request),
+            create=lambda: client.responses.create(**body),
         )
         iterator = aiter(stream)
         content_parts: list[str] = []
