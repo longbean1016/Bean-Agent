@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass
+from enum import Enum
 
 from agent.prompt_block import (
     PromptChangeScope,
@@ -11,20 +12,12 @@ from agent.prompt_block import (
     PromptSectionRender,
 )
 
-_CORE_SECTION_ORDER = {
-    "deferred_tools_hint": 10,
-    "active_tools": 20,
-    "active_skills": 30,
-    "retrieved_memory": 40,
-    "environment_state": 50,
-}
-
-
 @dataclass(frozen=True, slots=True)
 class ContextSectionState:
     name: str
     content: str
     fingerprint: str
+    order: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,8 +31,16 @@ class ContextSnapshot:
 class ContextSectionDelta:
     name: str
     content: str
-    operation: str
+    operation: "ContextDeltaOperation"
     fingerprint: str
+    order: int
+
+
+class ContextDeltaOperation(str, Enum):
+    SNAPSHOT = "snapshot"
+    ADD = "add"
+    REPLACE = "replace"
+    REMOVE = "remove"
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,7 +63,7 @@ class ContextDelta:
         for section in self.sections:
             content = (
                 "[本节已移除]"
-                if section.operation == "remove"
+                if section.operation is ContextDeltaOperation.REMOVE
                 else section.content
             )
             rendered.append(PromptSectionRender(
@@ -72,6 +73,7 @@ class ContextDelta:
                 PromptChangeScope.TURN,
                 False,
                 False,
+                section.order,
             ))
         return rendered
 
@@ -94,6 +96,8 @@ class ContextSnapshotTracker:
     ) -> ContextDelta:
         current = _section_states(sections)
         previous = self._snapshots.get(session_key)
+        # generation 切换意味着旧动态状态不再属于当前上下文边界，
+        # 必须用完整快照重建，不能把新代内容当作旧代 delta 追加。
         full_snapshot = (
             previous is None
             or previous.generation != generation
@@ -103,8 +107,9 @@ class ContextSnapshotTracker:
                 ContextSectionDelta(
                     section.name,
                     section.content,
-                    "snapshot",
+                    ContextDeltaOperation.SNAPSHOT,
                     section.fingerprint,
+                    section.order,
                 )
                 for section in current
             )
@@ -116,11 +121,6 @@ class ContextSnapshotTracker:
         else:
             changes = _diff_sections(previous.sections, current)
             reason = "delta" if changes else "unchanged"
-        self._snapshots[session_key] = ContextSnapshot(
-            session_key=session_key,
-            generation=generation,
-            sections=current,
-        )
         return ContextDelta(
             session_key=session_key,
             from_generation=(
@@ -132,6 +132,23 @@ class ContextSnapshotTracker:
             reason=reason,
         )
 
+    def commit(
+        self,
+        *,
+        session_key: str,
+        generation: int,
+        sections: list[PromptSectionRender],
+    ) -> ContextSnapshot:
+        """只在请求或对应 context frame 已安全建立后推进基线。"""
+
+        snapshot = ContextSnapshot(
+            session_key=session_key,
+            generation=generation,
+            sections=_section_states(sections),
+        )
+        self._snapshots[session_key] = snapshot
+        return snapshot
+
 
 def _section_states(
     sections: list[PromptSectionRender],
@@ -141,16 +158,14 @@ def _section_states(
             section.name,
             section.content,
             _fingerprint(section.name, section.content),
+            section.order,
         )
         for section in sections
         if section.content.strip()
     ]
     return tuple(sorted(
         states,
-        key=lambda state: (
-            _CORE_SECTION_ORDER.get(state.name, len(_CORE_SECTION_ORDER)),
-            state.name,
-        ),
+        key=lambda state: (state.order, state.name),
     ))
 
 
@@ -163,7 +178,11 @@ def _diff_sections(
     names = sorted(
         set(previous_by_name) | set(current_by_name),
         key=lambda name: (
-            _CORE_SECTION_ORDER.get(name, len(_CORE_SECTION_ORDER)),
+            (
+                current_by_name[name].order
+                if name in current_by_name
+                else previous_by_name[name].order
+            ),
             name,
         ),
     )
@@ -179,15 +198,21 @@ def _diff_sections(
             changes.append(ContextSectionDelta(
                 name,
                 "",
-                "remove",
+                ContextDeltaOperation.REMOVE,
                 "",
+                old.order if old is not None else 0,
             ))
         else:
             changes.append(ContextSectionDelta(
                 name,
                 new.content,
-                "add" if old is None else "replace",
+                (
+                    ContextDeltaOperation.ADD
+                    if old is None
+                    else ContextDeltaOperation.REPLACE
+                ),
                 new.fingerprint,
+                new.order,
             ))
     return tuple(changes)
 
@@ -200,6 +225,7 @@ def _fingerprint(name: str, content: str) -> str:
 
 __all__ = [
     "ContextDelta",
+    "ContextDeltaOperation",
     "ContextSectionDelta",
     "ContextSectionState",
     "ContextSnapshot",

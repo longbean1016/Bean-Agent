@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -12,7 +13,16 @@ from agent.event_bus import EventBus
 from agent.message_bus import InboundMessage
 from agent.pipeline import Pipeline
 from agent.prompt_assembler import MessageEnvelopeBuilder, PromptAssembler
-from agent.prompt_block import SectionCache, SystemPromptBuilder, default_prompt_blocks
+from agent.prompt_block import (
+    ActiveToolsPromptBlock,
+    PromptChangeScope,
+    PromptPlacement,
+    RetrievedMemoryPromptBlock,
+    SectionCache,
+    SystemPromptBuilder,
+    TurnContext,
+    default_prompt_blocks,
+)
 from agent.provider import LLMResponse, ToolCall
 from tools.base import Tool
 from tools.registry import ToolRegistry
@@ -76,6 +86,27 @@ class CapturingProvider:
         return LLMResponse(f"回答{len(self.messages)}")
 
 
+class MutableDynamicBlock:
+    priority = 1
+    label = "custom_priority"
+    placement = PromptPlacement.TURN_DYNAMIC
+    change_scope = PromptChangeScope.TURN
+    is_static = False
+
+    def __init__(self, content: str) -> None:
+        self.content = content
+
+    def render(
+        self,
+        ctx: TurnContext,
+        cached_signature: str | None = None,
+    ) -> str:
+        return self.content
+
+    def cache_signature(self, ctx: TurnContext) -> str | None:
+        return None
+
+
 def _pipeline(
     provider: CapturingProvider,
     registry: ToolRegistry,
@@ -84,6 +115,7 @@ def _pipeline(
     memory: Memory | None = None,
     history: list[dict[str, Any]] | None = None,
     shell_environment_loader=None,
+    blocks=None,
 ) -> Pipeline:
     persisted = history if history is not None else []
 
@@ -98,7 +130,10 @@ def _pipeline(
         registry,
         EventBus(),
         PromptAssembler(
-            SystemPromptBuilder(default_prompt_blocks(), SectionCache()),
+            SystemPromptBuilder(
+                blocks or default_prompt_blocks(),
+                SectionCache(),
+            ),
             MessageEnvelopeBuilder(),
         ),
         workspace=str(tmp_path),
@@ -256,6 +291,59 @@ async def test_multiple_section_changes_follow_fixed_order(
 
 
 @pytest.mark.asyncio
+async def test_delta_order_uses_prompt_block_priority(
+    tmp_path: Path,
+) -> None:
+    registry = ToolRegistry()
+    registry.register(EchoTool(), always_on=True)
+    registry.register(SecondTool(), always_on=True)
+    custom = MutableDynamicBlock("自定义-A")
+    history: list[dict[str, Any]] = []
+    provider = CapturingProvider()
+    pipeline = _pipeline(
+        provider,
+        registry,
+        tmp_path,
+        history=history,
+        memory=Memory("记忆-A"),
+        blocks=[
+            custom,
+            ActiveToolsPromptBlock(),
+            RetrievedMemoryPromptBlock(),
+        ],
+    )
+
+    await pipeline.process(
+        InboundMessage(
+            "web",
+            "u",
+            "snapshot-priority",
+            "第一问",
+            metadata={"allowed_tools": ["echo"]},
+        ),
+        turn_id="snapshot-priority-1",
+    )
+    history.extend([
+        *provider.messages[0][1:],
+        {"role": "assistant", "content": "回答1"},
+    ])
+    custom.content = "自定义-B"
+    await pipeline.process(
+        InboundMessage(
+            "web",
+            "u",
+            "snapshot-priority",
+            "第二问",
+            metadata={"allowed_tools": ["echo", "second"]},
+        ),
+        turn_id="snapshot-priority-2",
+    )
+
+    delta = _frames(provider.messages[1])[-1]
+    assert delta.index("## custom_priority") < delta.index("## active_tools")
+
+
+@pytest.mark.asyncio
 async def test_removed_dynamic_section_is_emitted_as_explicit_delta(
     tmp_path: Path,
 ) -> None:
@@ -377,8 +465,104 @@ async def test_environment_change_is_dynamic_delta_not_system_rewrite(
     first_request = provider.messages[0]
     second_request = provider.messages[1]
     assert first_request[0]["content"] == second_request[0]["content"]
-    assert "Shell-A" not in str(first_request[0]["content"])
-    assert "Shell-A" in _frames(first_request)[0]
+    assert "Shell-A" in str(first_request[0]["content"])
+    assert "Shell-B" not in str(first_request[0]["content"])
     delta = _frames(second_request)[-1]
     assert "Shell-B" in delta
     assert "Shell-A" not in delta
+
+
+@pytest.mark.asyncio
+async def test_failed_request_does_not_advance_snapshot_baseline(
+    tmp_path: Path,
+) -> None:
+    class FailOnceProvider(CapturingProvider):
+        async def chat(self, messages, tools=None, **kwargs):
+            self.messages.append(deepcopy(messages))
+            if len(self.messages) == 1:
+                raise RuntimeError("provider unavailable")
+            return LLMResponse("完成")
+
+    registry = ToolRegistry()
+    registry.register(EchoTool(), always_on=True)
+    provider = FailOnceProvider()
+    pipeline = _pipeline(provider, registry, tmp_path)
+
+    with pytest.raises(RuntimeError, match="provider unavailable"):
+        await pipeline.process(
+            InboundMessage("web", "u", "snapshot-fail", "第一次"),
+            turn_id="snapshot-fail-1",
+        )
+    await pipeline.process(
+        InboundMessage("web", "u", "snapshot-fail", "第二次"),
+        turn_id="snapshot-fail-2",
+    )
+
+    frames = _frames(provider.messages[1])
+    assert len(frames) == 1
+    assert "## active_tools" in frames[0]
+
+
+@pytest.mark.asyncio
+async def test_generation_change_forces_one_full_snapshot_then_delta_resumes(
+    tmp_path: Path,
+) -> None:
+    class GenerationMemory(Memory):
+        generation = 0
+
+        def prompt_snapshot(self, session_key: str):
+            return SimpleNamespace(
+                generation=self.generation,
+                bean=f"# Bean\n代 {self.generation}",
+                self_model="",
+                long_term_memory="",
+            )
+
+    registry = ToolRegistry()
+    registry.register(EchoTool(), always_on=True)
+    memory = GenerationMemory("记忆-A")
+    history: list[dict[str, Any]] = []
+    provider = CapturingProvider()
+    pipeline = _pipeline(
+        provider,
+        registry,
+        tmp_path,
+        memory=memory,
+        history=history,
+    )
+
+    await pipeline.process(
+        InboundMessage("web", "u", "snapshot-generation", "第一问"),
+        turn_id="snapshot-generation-1",
+    )
+    history.extend([
+        *provider.messages[0][1:],
+        {"role": "assistant", "content": "回答1"},
+    ])
+    memory.generation = 1
+    memory.retrieved = "记忆-A"
+    await pipeline.process(
+        InboundMessage("web", "u", "snapshot-generation", "第二问"),
+        turn_id="snapshot-generation-2",
+    )
+
+    second_frames = _frames(provider.messages[1])
+    assert len(second_frames) == 2
+    assert "## active_tools" in second_frames[1]
+    assert "## retrieved_memory" in second_frames[1]
+
+    history[:] = [
+        *provider.messages[1][1:],
+        {"role": "assistant", "content": "回答2"},
+    ]
+    memory.retrieved = "记忆-B"
+    await pipeline.process(
+        InboundMessage("web", "u", "snapshot-generation", "第三问"),
+        turn_id="snapshot-generation-3",
+    )
+
+    third_frames = _frames(provider.messages[2])
+    assert len(third_frames) == 3
+    assert "## active_tools" not in third_frames[2]
+    assert "## retrieved_memory" in third_frames[2]
+    assert "记忆-B" in third_frames[2]

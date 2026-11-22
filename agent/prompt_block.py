@@ -45,6 +45,7 @@ class TurnContext:
     active_skill_names: list[str] = field(default_factory=list)
     deferred_tools_hint: str = ""
     shell_environment: str = ""
+    environment_update: str = ""
 
 
 class PromptBlock(Protocol):
@@ -103,6 +104,7 @@ class PromptSectionRender:
     change_scope: PromptChangeScope
     is_static: bool
     cache_hit: bool = False
+    order: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -246,7 +248,12 @@ class SessionContextPromptBlock(_Block):
     placement, change_scope = PromptPlacement.STABLE_TAIL, PromptChangeScope.SESSION
     def render(self, ctx: TurnContext, cached_signature: str | None = None) -> str:
         # 当前时间放在消息信封中，避免每轮改变 system 前缀并破坏供应商 Prompt Cache。
-        return f"## 会话环境\n- 通道: {ctx.channel}\n- 会话 ID: {ctx.chat_id}"
+        session = f"## 会话环境\n- 通道: {ctx.channel}\n- 会话 ID: {ctx.chat_id}"
+        return (
+            f"{session}\n\n{ctx.shell_environment}"
+            if ctx.shell_environment
+            else session
+        )
 
 
 class CheckpointSummaryPromptBlock(_Block):
@@ -324,7 +331,7 @@ class EnvironmentStatePromptBlock(_Block):
         ctx: TurnContext,
         cached_signature: str | None = None,
     ) -> str | None:
-        content = ctx.shell_environment.strip()
+        content = ctx.environment_update.strip()
         return content or None
 
 
@@ -369,6 +376,7 @@ class SystemPromptBuilder:
                 block.change_scope,
                 cacheable,
                 cache_hit,
+                len(sections),
             ))
             metadata.append(PromptSectionMeta(
                 block.label,

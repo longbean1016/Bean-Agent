@@ -1,4 +1,4 @@
-"""环境摘要作为动态状态进入 Context Snapshot。"""
+"""环境摘要按 session 基线冻结在稳定层，变化时才追加动态差分。"""
 
 from unittest.mock import AsyncMock
 from types import SimpleNamespace
@@ -16,7 +16,7 @@ from tools.shell import ShellTool
 
 
 @pytest.mark.asyncio
-async def test_pipeline_injects_environment_as_dynamic_snapshot(tmp_path):
+async def test_pipeline_injects_environment_in_system_prompt(tmp_path):
     provider = SimpleNamespace(chat=AsyncMock(return_value=LLMResponse("完成")))
     registry = ToolRegistry()
     registry.register(ShellTool(working_dir=tmp_path))
@@ -25,8 +25,7 @@ async def test_pipeline_injects_environment_as_dynamic_snapshot(tmp_path):
     await pipeline.process(InboundMessage("web", "user", "test", "查看环境"), turn_id="turn-test")
     loader.assert_awaited_once_with("web:test")
     messages = provider.chat.call_args.args[0]
-    assert "test-python" not in messages[0]["content"]
-    assert "test-python" in messages[-2]["content"]
+    assert "test-python" in messages[0]["content"]
 
 
 @pytest.mark.asyncio
