@@ -685,4 +685,3 @@ it("从内置模板新增连接并预填接入配置", async () => {
     wire_api: "chat_completions",
   }));
 });
-
