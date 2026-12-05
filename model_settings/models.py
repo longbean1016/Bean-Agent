@@ -102,7 +102,8 @@ class ModelProfile:
         capabilities = dict(self.capabilities_json)
         raw_capabilities = values.pop("capabilities_json", None)
         if isinstance(raw_capabilities, dict):
-            capabilities.update(raw_capabilities)
+            # 编辑器提交的是完整高级能力对象，替换而不是增量合并，删除的键才会真正失效。
+            capabilities = dict(raw_capabilities)
         prompt_cache = values.pop("prompt_cache", None)
         if isinstance(prompt_cache, dict):
             capabilities["prompt_cache"] = dict(prompt_cache)

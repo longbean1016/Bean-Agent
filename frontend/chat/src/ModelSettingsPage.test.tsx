@@ -518,7 +518,7 @@ it("模型能力编辑器保存完整能力配置", async () => {
   });
 });
 
-it("模型能力编辑器拒绝无效高级能力 JSON", async () => {
+it("模型能力编辑器拒绝无效高级能力结构", async () => {
   const fetchMock = vi.fn();
   vi.stubGlobal("fetch", fetchMock);
   render(<ModelSettingsPage
@@ -530,7 +530,7 @@ it("模型能力编辑器拒绝无效高级能力 JSON", async () => {
 
   fireEvent.click(screen.getByRole("button", { name: /Model Amodel-a/ }));
   fireEvent.change(screen.getByRole("textbox", { name: "高级能力 JSON" }), {
-    target: { value: "{invalid" },
+    target: { value: JSON.stringify({ reasoning: "bad" }) },
   });
   fireEvent.click(screen.getByRole("button", { name: "保存能力" }));
 
@@ -568,4 +568,29 @@ it("关闭模型协议覆盖时恢复连接默认协议", async () => {
 
   await waitFor(() => expect(savedBody).toMatchObject({ inherit_protocol: true }));
   expect(savedBody).not.toHaveProperty("protocol");
+});
+
+
+it("模型能力保存失败时保留编辑草稿", async () => {
+  vi.stubGlobal("fetch", vi.fn(async () => ({
+    ok: false,
+    status: 400,
+    json: async () => ({ detail: "保存失败，请检查模型能力" }),
+  }) as Response));
+  render(<ModelSettingsPage
+    settings={settings}
+    onBack={vi.fn()}
+    onRefresh={vi.fn(async () => settings)}
+    onDefaultRoute={vi.fn()}
+  />);
+
+  fireEvent.click(screen.getByRole("button", { name: /Model Amodel-a/ }));
+  fireEvent.change(screen.getByRole("textbox", { name: "显示名称" }), {
+    target: { value: "未保存的草稿" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "保存能力" }));
+
+  expect(await screen.findByRole("alert")).toHaveTextContent("保存失败，请检查模型能力");
+  expect(screen.getByRole("textbox", { name: "显示名称" })).toHaveValue("未保存的草稿");
+  expect(screen.getByRole("dialog", { name: "Model A 模型能力" })).toBeVisible();
 });
