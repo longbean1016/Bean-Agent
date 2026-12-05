@@ -143,6 +143,13 @@ it("按连接选择同名模型并把路由加入发送帧", async () => {
   expect(screen.queryByRole("button", { name: "默认" })).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "高" }));
   expect(screen.getByRole("button", { name: "模型与推理：同名模型 高" })).toBeVisible();
+fireEvent.click(screen.getByRole("button", { name: "模型与推理：同名模型 高" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "选择推理等级，当前 高" }));
+  fireEvent.click(screen.getByRole("button", { name: "模型默认" }));
+  expect(screen.getByRole("button", { name: "模型与推理：同名模型 模型默认" })).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "模型与推理：同名模型 模型默认" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "选择推理等级，当前 模型默认" }));
+  fireEvent.click(screen.getByRole("button", { name: "高" }));
   fireEvent.change(screen.getByPlaceholderText("输入消息，或附加文本与图片"), { target: { value: "route test" } });
   fireEvent.click(screen.getByRole("button", { name: "发送" }));
 

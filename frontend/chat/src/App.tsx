@@ -56,7 +56,7 @@ import { extensionKindFromPath, EXTENSION_PATHS, isModelSettingsPath, MODEL_SETT
 import type { ExtensionKind } from "./chatRoute";
 import { groupMessagesIntoNavigationTurns, TurnNavigator, turnsFromMessages } from "./TurnNavigator";
 import { BeanWebSocketClient } from "./websocketClient";
-import { reasoningEffortLabel, reasoningOptionsForModel } from "./reasoning";
+import { normalizeReasoningEffortForModel, reasoningEffortLabel, reasoningOptionsForModel } from "./reasoning";
 
 const SESSION_STORAGE_KEY = "beanagent.session_id";
 const THEME_STORAGE_KEY = "beanagent.theme";
@@ -2437,10 +2437,11 @@ function ModelRouteControl(props: {
   const currentProfile = props.profile ?? available
     .find((group) => group.connection.id === props.route?.connection_id)
     ?.models.find((model) => model.model_id === props.route?.model_id);
-  const efforts = currentProfile?.supports_reasoning ? reasoningOptionsForModel(currentProfile) : [];
-  const selectedEffort = efforts.includes(props.route?.reasoning_effort ?? "")
-    ? props.route?.reasoning_effort ?? ""
-    : "";
+  const efforts = currentProfile ? reasoningOptionsForModel(currentProfile) : [];
+  const selectedEffort = normalizeReasoningEffortForModel(
+    currentProfile ?? { supports_reasoning: false, reasoning_options: [] },
+    props.route?.reasoning_effort,
+  ) ?? "";
   const selectedEffortLabel = reasoningEffortLabel(selectedEffort);
   const normalizedQuery = query.trim().toLocaleLowerCase();
   const filtered = available.map((group) => ({
@@ -2452,6 +2453,14 @@ function ModelRouteControl(props: {
     )) : group.models,
   })).filter((group) => group.models.length);
 
+  useEffect(() => {
+    if (!props.route?.reasoning_effort || !currentProfile) return;
+    // 持久化路由可能来自旧客户端或旧模型能力；发现非法档位时主动回落为模型默认。
+    if (normalizeReasoningEffortForModel(currentProfile, props.route.reasoning_effort)
+      !== props.route.reasoning_effort) {
+      props.onChange({ ...props.route, reasoning_effort: null });
+    }
+  }, [currentProfile, props.onChange, props.route]);
   useEffect(() => {
     if (!open) return undefined;
     const onPointerDown = (event: PointerEvent) => {
@@ -2530,8 +2539,10 @@ function ModelRouteControl(props: {
                 aria-pressed={selected}
                 key={model.model_id}
                 onClick={() => {
-                  const keepEffort = reasoningOptionsForModel(model).includes(props.route?.reasoning_effort ?? "")
-                    ? props.route?.reasoning_effort : null;
+                  const keepEffort = normalizeReasoningEffortForModel(
+                    model,
+                    props.route?.reasoning_effort,
+                  );
                   props.onChange({ connection_id: connection.id, model_id: model.model_id, reasoning_effort: keepEffort });
                   close();
                 }}
@@ -2544,25 +2555,20 @@ function ModelRouteControl(props: {
       {view === "reasoning" ? <div className="model-route-subview">
         <header><button type="button" className="icon-button" aria-label="返回模型与推理设置" onClick={() => setView("overview")}><ChevronLeft size={18} /></button><strong>选择推理等级</strong></header>
         <div className="model-route-options reasoning-options">
-          <button
-            type="button"
-            className={selectedEffort ? "" : "selected"}
-            aria-pressed={!selectedEffort}
-            onClick={() => {
-              if (props.route) props.onChange({ ...props.route, reasoning_effort: null });
-              close();
-            }}
-          ><span><strong>{reasoningEffortLabel(null)}</strong></span>{selectedEffort ? null : <Check size={15} aria-hidden="true" />}</button>
-          {efforts.map((effort) => <button
-            type="button"
-            className={selectedEffort === effort ? "selected" : ""}
-            aria-pressed={selectedEffort === effort}
-            key={effort}
-            onClick={() => {
-              if (props.route) props.onChange({ ...props.route, reasoning_effort: effort });
-              close();
-            }}
-          ><span><strong>{reasoningEffortLabel(effort)}</strong></span>{selectedEffort === effort ? <Check size={15} aria-hidden="true" /> : null}</button>)}
+          {([null, ...efforts] as Array<string | null>).map((effort) => {
+            const selected = effort === null ? !selectedEffort : selectedEffort === effort;
+            const label = reasoningEffortLabel(effort);
+            return <button
+              type="button"
+              className={selected ? "selected" : ""}
+              aria-pressed={selected}
+              key={effort ?? "model-default"}
+              onClick={() => {
+                if (props.route) props.onChange({ ...props.route, reasoning_effort: effort });
+                close();
+              }}
+            ><span><strong>{label}</strong></span>{selected ? <Check size={15} aria-hidden="true" /> : null}</button>;
+          })}
         </div>
       </div> : null}
     </div> : null}
