@@ -17,12 +17,13 @@ import {
   updateModelProfile,
 } from "./api";
 import { ModelAdapterSelect } from "./ModelAdapterSelect";
-import type { CapabilityRouteMode, ModelAdapterId, ModelCapability, ModelConnection, ModelProfile, ModelRoute, ModelSettingsPayload } from "./types";
+import { WireApiSelect } from "./WireApiSelect";
+import type { CapabilityRouteMode, ModelAdapterId, ModelCapability, ModelConnection, ModelProfile, ModelRoute, ModelSettingsPayload, ModelWireApi } from "./types";
 import { REASONING_CHOICES, reasoningOptionsForModel, reasoningStatusForModel, updateReasoningOptions } from "./reasoning";
 
 type ConnectionDraft = {
   name: string; provider: string; base_url: string; api_key: string;
-  enabled: boolean; default_adapter: ModelAdapterId;
+  enabled: boolean; default_adapter: ModelAdapterId; wire_api: ModelWireApi;
 };
 
 type SettingsToast = {
@@ -32,7 +33,7 @@ type SettingsToast = {
 
 const EMPTY_DRAFT: ConnectionDraft = {
   name: "", provider: "", base_url: "", api_key: "", enabled: true,
-  default_adapter: "generic_openai",
+  default_adapter: "generic_openai", wire_api: "chat_completions",
 };
 
 type ConfigurableCapability = Exclude<ModelCapability, "primary">;
@@ -193,6 +194,7 @@ export function ModelSettingsPage(props: {
       api_key: "",
       enabled: connection.enabled,
       default_adapter: connection.default_adapter,
+      wire_api: connection.wire_api ?? "chat_completions",
     } : EMPTY_DRAFT);
     setEditingModel(null);
     const defaultRoute = props.settings.default_route;
@@ -420,6 +422,7 @@ export function ModelSettingsPage(props: {
                 <label><span>连接名称</span><input disabled={!connectionEditable} maxLength={80} value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} placeholder="例如：DeepSeek 官方" /></label>
                 <label><span>目录供应商</span><input disabled={!connectionEditable} maxLength={80} value={draft.provider} onChange={(e) => setDraft({ ...draft, provider: e.target.value })} placeholder="models.dev provider id，可留空" /></label>
                 <label className="wide"><span>Base URL</span><input disabled={!connectionEditable} value={draft.base_url} onChange={(e) => setDraft({ ...draft, base_url: e.target.value })} placeholder="https://api.example.com/v1" /></label>
+                <div className="model-adapter-field"><span>Wire API</span><WireApiSelect value={draft.wire_api} disabled={!connectionEditable} ariaLabel="默认 Wire API" onChange={(wire_api) => setDraft({ ...draft, wire_api })} /></div>
                 <label className="wide api-key-field"><span className="field-label"><span>API Key</span>{selected ? <span className={`api-key-state ${selected.has_api_key ? "configured" : "missing"}`}>{selected.has_api_key ? <CircleCheck size={13} /> : <KeyRound size={13} />}{selected.has_api_key ? "已配置" : "未配置"}</span> : null}</span>
                   {selected?.has_api_key ? <span className="stored-api-key">
                     <code aria-label={revealedApiKey?.connectionId === selected.id ? "API Key 完整值" : "API Key 掩码"}>{revealedApiKey?.connectionId === selected.id ? revealedApiKey.value : maskedApiKeyPreview(selected.api_key_preview)}</code>

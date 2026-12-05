@@ -14,6 +14,7 @@ ADAPTER_IDS = frozenset({
     "qwen_dashscope",
     "openai_reasoning",
 })
+WIRE_APIS = frozenset({"chat_completions", "responses"})
 # 能力路由复用 ``model_routes.scope``，不为每种能力增加重复的关系型列。
 # primary 是主对话模型；其余能力没有独立覆盖时自动回退到 primary。
 MODEL_CAPABILITIES = ("primary", "embedding", "vision")
@@ -37,6 +38,7 @@ class ModelConnection:
     secret_ref: str
     enabled: bool = True
     default_adapter: str = "generic_openai"
+    wire_api: str = "chat_completions"
     revision: int = 1
     created_at: str = field(default_factory=utc_now)
     updated_at: str = field(default_factory=utc_now)
@@ -53,6 +55,7 @@ class ModelConnection:
             "api_key_preview": api_key_preview,
             "enabled": self.enabled,
             "default_adapter": self.default_adapter,
+            "wire_api": self.wire_api,
             "revision": self.revision,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
@@ -202,6 +205,7 @@ class ModelRoute:
 
 __all__ = [
     "ADAPTER_IDS",
+    "WIRE_APIS",
     "MODEL_CAPABILITIES",
     "INDEPENDENT_MODEL_CAPABILITIES",
     "REASONING_EFFORT_ORDER",
