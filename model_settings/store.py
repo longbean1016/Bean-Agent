@@ -277,6 +277,32 @@ class ModelSettingsStore:
             self._db.execute("DELETE FROM model_routes WHERE scope = ?", (scope,))
             self._db.commit()
 
+    def normalize_model_reasoning_routes(
+        self,
+        connection_id: str,
+        model_id: str,
+        allowed_efforts: set[str],
+    ) -> None:
+        """模型能力变更后清理所有指向该模型的非法思考档位。"""
+
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT scope, reasoning_effort FROM model_routes "
+                "WHERE connection_id = ? AND model_id = ? AND reasoning_effort IS NOT NULL",
+                (connection_id, model_id),
+            ).fetchall()
+            invalid = [
+                (utc_now(), row["scope"])
+                for row in rows
+                if row["reasoning_effort"] not in allowed_efforts
+            ]
+            if invalid:
+                self._db.executemany(
+                    "UPDATE model_routes SET reasoning_effort = NULL, updated_at = ? WHERE scope = ?",
+                    invalid,
+                )
+                self._db.commit()
+
     def get_catalog_state(self) -> dict[str, str | None]:
         with self._lock:
             rows = self._db.execute(

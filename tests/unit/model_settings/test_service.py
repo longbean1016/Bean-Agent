@@ -287,3 +287,26 @@ def test_model_capabilities_reject_invalid_nested_structure(tmp_path: Path, capa
         settings.update_model(connection["id"], "model-a", {
             "capabilities_json": capabilities,
         })
+
+def test_updating_model_reasoning_capabilities_normalizes_saved_routes(tmp_path: Path) -> None:
+    settings = service(tmp_path)
+    connection = settings.create_connection({
+        "name": "连接",
+        "base_url": "https://example.com/v1",
+        "api_key": "top-secret",
+    })
+    settings.save_manual_model(connection["id"], {
+        "model_id": "reasoner",
+        "supports_reasoning": True,
+        "reasoning_options": ["none", "high"],
+    })
+    settings.set_route(ModelRoute(connection["id"], "reasoner", "high"))
+
+    settings.update_model(connection["id"], "reasoner", {
+        "supports_reasoning": True,
+        "reasoning_options": ["none", "low"],
+    })
+
+    route = settings.get_route()
+    assert route is not None
+    assert route.reasoning_effort is None

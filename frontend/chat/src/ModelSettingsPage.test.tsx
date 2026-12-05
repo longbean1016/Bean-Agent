@@ -616,7 +616,7 @@ it("模型能力编辑器拒绝无效缓存协议结构", async () => {
   expect(fetchMock).not.toHaveBeenCalled();
 });
 
-it("模型发现不可用时仍可手动添加完整模型", async () => {
+it("模型列表为空时仍可手动添加完整模型", async () => {
   let savedBody: Record<string, unknown> | undefined;
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     if (String(input).endsWith("/connections/company/models")) {
@@ -624,10 +624,14 @@ it("模型发现不可用时仍可手动添加完整模型", async () => {
     }
     return { ok: true, json: async () => ({}) } as Response;
   }));
+  const emptyModelsSettings: ModelSettingsPayload = {
+    ...settings,
+    connections: [{ ...settings.connections[0], models: [] }],
+  };
   render(<ModelSettingsPage
-    settings={settings}
+    settings={emptyModelsSettings}
     onBack={vi.fn()}
-    onRefresh={vi.fn(async () => settings)}
+    onRefresh={vi.fn(async () => emptyModelsSettings)}
     onDefaultRoute={vi.fn()}
   />);
 
@@ -669,6 +673,8 @@ it("从内置模板新增连接并预填接入配置", async () => {
 
   fireEvent.click(await screen.findByRole("button", { name: "新增连接" }));
   expect(screen.getByRole("dialog", { name: "添加模型连接" })).toBeVisible();
+  expect(screen.getByRole("button", { name: /Qwen \/ DashScope/ })).toBeVisible();
+  expect(screen.getByRole("button", { name: /OpenAI Responses/ })).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: /DeepSeek 官方/ }));
 
   expect(screen.getByPlaceholderText("例如：DeepSeek 官方")).toHaveValue("DeepSeek 官方");
@@ -684,4 +690,23 @@ it("从内置模板新增连接并预填接入配置", async () => {
     default_adapter: "deepseek",
     wire_api: "chat_completions",
   }));
+});
+
+it("设为默认时会话路由保存失败不显示成功提示", async () => {
+  vi.stubGlobal("fetch", vi.fn(async () => ({
+    ok: true,
+    json: async () => ({ route: settings.default_route }),
+  }) as Response));
+  render(<ModelSettingsPage
+    settings={{ ...settings, default_route: null }}
+    onBack={vi.fn()}
+    onRefresh={vi.fn(async () => ({ ...settings, default_route: settings.default_route }))}
+    onDefaultRoute={vi.fn(async () => {
+      throw new Error("会话路由保存失败");
+    })}
+  />);
+
+  fireEvent.click(await screen.findByRole("button", { name: "设为默认" }));
+  expect(await screen.findByText("会话路由保存失败")).toBeVisible();
+  expect(screen.queryByText(/已设为默认并切换当前会话/)).not.toBeInTheDocument();
 });
