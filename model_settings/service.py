@@ -643,6 +643,8 @@ def _model_overrides(values: dict[str, Any]) -> dict[str, Any]:
             value = dict(value)
             if key == "capabilities_json":
                 _validate_capabilities_json(value)
+            else:
+                _validate_prompt_cache(value)
         elif key == "reasoning_options":
             if not isinstance(value, list) or any(str(item) not in REASONING_EFFORTS for item in value):
                 raise ModelSettingsValidationError("推理选项无效")
@@ -659,8 +661,10 @@ def _validate_capabilities_json(value: dict[str, Any]) -> None:
     """校验运行时直接消费的高级能力对象，阻止结构错误进入模型快照。"""
 
     for key in ("reasoning", "prompt_cache", "tool_schema"):
-        section = value.get(key)
-        if section is not None and not isinstance(section, dict):
+        if key not in value:
+            continue
+        section = value[key]
+        if not isinstance(section, dict):
             raise ModelSettingsValidationError(f"能力配置 {key} 必须是对象")
     reasoning = value.get("reasoning")
     if isinstance(reasoning, dict):
@@ -669,6 +673,82 @@ def _validate_capabilities_json(value: dict[str, Any]) -> None:
             not isinstance(native, list) or any(not isinstance(item, str) for item in native)
         ):
             raise ModelSettingsValidationError("能力配置 reasoning.native 必须是字符串数组")
+        aliases = reasoning.get("aliases")
+        if aliases is not None and (
+            not isinstance(aliases, dict)
+            or any(not isinstance(key, str) or not isinstance(item, str) for key, item in aliases.items())
+        ):
+            raise ModelSettingsValidationError("能力配置 reasoning.aliases 必须是字符串映射")
+    if "prompt_cache" in value:
+        _validate_prompt_cache(value["prompt_cache"])
+    if "tool_schema" in value:
+        _validate_tool_schema(value["tool_schema"])
+
+
+def _validate_protocol_capabilities(value: dict[str, Any], label: str) -> None:
+    protocols = value.get("protocols")
+    if protocols is None:
+        return
+    if not isinstance(protocols, dict):
+        raise ModelSettingsValidationError(f"能力配置 {label}.protocols 必须是对象")
+    for protocol, capabilities in protocols.items():
+        if protocol not in WIRE_APIS:
+            raise ModelSettingsValidationError(f"能力配置 {label}.protocols 包含无效 Wire API")
+        if not isinstance(capabilities, dict):
+            raise ModelSettingsValidationError(f"能力配置 {label}.protocols.{protocol} 必须是对象")
+
+
+def _validate_prompt_cache(value: dict[str, Any]) -> None:
+    key_policy = value.get("key_policy")
+    if key_policy is not None and key_policy not in {"omit", "session", "custom"}:
+        raise ModelSettingsValidationError("能力配置 prompt_cache.key_policy 无效")
+    if value.get("custom_key") is not None and not isinstance(value["custom_key"], str):
+        raise ModelSettingsValidationError("能力配置 prompt_cache.custom_key 必须是字符串")
+    if value.get("retention") is not None and not isinstance(value["retention"], str):
+        raise ModelSettingsValidationError("能力配置 prompt_cache.retention 必须是字符串")
+    if value.get("explicit") is not None and not isinstance(value["explicit"], bool):
+        raise ModelSettingsValidationError("能力配置 prompt_cache.explicit 必须是布尔值")
+    _validate_protocol_capabilities(value, "prompt_cache")
+    protocols = value.get("protocols")
+    if isinstance(protocols, dict):
+        for protocol, capabilities in protocols.items():
+            if not isinstance(capabilities, dict):
+                continue
+            for key in (
+                "supports_cache_key",
+                "supports_retention",
+                "supports_explicit_cache",
+            ):
+                if capabilities.get(key) is not None and not isinstance(capabilities[key], bool):
+                    raise ModelSettingsValidationError(
+                        f"能力配置 prompt_cache.protocols.{protocol}.{key} 必须是布尔值"
+                    )
+            explicit_fields = capabilities.get("explicit_fields")
+            if explicit_fields is not None and not isinstance(explicit_fields, dict):
+                raise ModelSettingsValidationError(
+                    f"能力配置 prompt_cache.protocols.{protocol}.explicit_fields 必须是对象"
+                )
+
+
+def _validate_tool_schema(value: dict[str, Any]) -> None:
+    _validate_protocol_capabilities(value, "tool_schema")
+    protocols = value.get("protocols")
+    if isinstance(protocols, dict):
+        allowed_modes = {"explicit_epoch", "allowed_tools", "generic_dispatcher"}
+        for protocol, capabilities in protocols.items():
+            if not isinstance(capabilities, dict):
+                continue
+            mode = capabilities.get("mode")
+            if mode is not None and mode not in allowed_modes:
+                raise ModelSettingsValidationError(
+                    f"能力配置 tool_schema.protocols.{protocol}.mode 无效"
+                )
+            if capabilities.get("allowed_tools_field") is not None and not isinstance(
+                capabilities["allowed_tools_field"], str
+            ):
+                raise ModelSettingsValidationError(
+                    f"能力配置 tool_schema.protocols.{protocol}.allowed_tools_field 必须是字符串"
+                )
 
 
 def _adapter(value: Any) -> str:

@@ -594,3 +594,23 @@ it("模型能力保存失败时保留编辑草稿", async () => {
   expect(screen.getByRole("textbox", { name: "显示名称" })).toHaveValue("未保存的草稿");
   expect(screen.getByRole("dialog", { name: "Model A 模型能力" })).toBeVisible();
 });
+
+it("模型能力编辑器拒绝无效缓存协议结构", async () => {
+  const fetchMock = vi.fn();
+  vi.stubGlobal("fetch", fetchMock);
+  render(<ModelSettingsPage
+    settings={settings}
+    onBack={vi.fn()}
+    onRefresh={vi.fn(async () => settings)}
+    onDefaultRoute={vi.fn()}
+  />);
+
+  fireEvent.click(screen.getByRole("button", { name: /Model Amodel-a/ }));
+  fireEvent.change(screen.getByRole("textbox", { name: "高级能力 JSON" }), {
+    target: { value: JSON.stringify({ prompt_cache: { protocols: "bad" } }) },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "保存能力" }));
+
+  expect(await screen.findByRole("alert")).toHaveTextContent("prompt_cache.protocols");
+  expect(fetchMock).not.toHaveBeenCalled();
+});

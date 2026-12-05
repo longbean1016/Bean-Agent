@@ -267,3 +267,23 @@ def test_inherit_protocol_requires_json_boolean(tmp_path: Path) -> None:
 
     with pytest.raises(ModelSettingsValidationError, match="inherit_protocol"):
         settings.update_model(connection["id"], "model-a", {"inherit_protocol": "false"})
+
+
+@pytest.mark.parametrize("capabilities", [
+    {"reasoning": None},
+    {"prompt_cache": {"protocols": "bad"}},
+    {"tool_schema": {"protocols": {"responses": {"mode": "unsupported"}}}},
+])
+def test_model_capabilities_reject_invalid_nested_structure(tmp_path: Path, capabilities: dict) -> None:
+    settings = service(tmp_path)
+    connection = settings.create_connection({
+        "name": "连接",
+        "base_url": "https://example.com/v1",
+        "api_key": "top-secret",
+    })
+    settings.save_manual_model(connection["id"], {"model_id": "model-a"})
+
+    with pytest.raises(ModelSettingsValidationError, match="能力配置"):
+        settings.update_model(connection["id"], "model-a", {
+            "capabilities_json": capabilities,
+        })
