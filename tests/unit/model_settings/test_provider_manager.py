@@ -8,7 +8,7 @@ from model_settings.catalog import ModelCatalogService
 from model_settings.models import ModelConnection, ModelProfile, ModelRoute
 from model_settings.provider_manager import ModelInvocationTestError, ProviderManager
 from model_settings.secrets import MemorySecretStore
-from model_settings.service import ModelSettingsService
+from model_settings.service import ModelSettingsService, ModelSettingsValidationError
 from model_settings.store import ModelSettingsStore
 
 
@@ -17,7 +17,12 @@ class Discovery:
         return []
 
 
-def setup(tmp_path: Path):
+def setup(
+    tmp_path: Path,
+    *,
+    protocol: str = "chat_completions",
+    capabilities_json: dict[str, object] | None = None,
+):
     store = ModelSettingsStore(tmp_path / "models.db")
     secrets = MemorySecretStore()
     connection = store.save_connection(ModelConnection(
@@ -26,7 +31,8 @@ def setup(tmp_path: Path):
     profile = store.save_model(ModelProfile(
         "one", "reasoner", "Reasoner", context_window=64000, max_output_tokens=8000,
         supports_reasoning=True, reasoning_options=("low", "high"), adapter="deepseek",
-        metadata_source="models.dev:deepseek",
+        metadata_source="models.dev:deepseek", protocol=protocol,
+        capabilities_json=dict(capabilities_json or {}),
     ))
     secrets.set(connection.secret_ref, "secret-value")
     settings = ModelSettingsService(
@@ -42,6 +48,141 @@ def setup(tmp_path: Path):
         },
     ))
     return store, settings, manager, connection, profile
+
+
+def test_unsupported_wire_api_is_rejected_before_provider_creation(tmp_path: Path) -> None:
+    _store, settings, manager, _connection, _profile = setup(
+        tmp_path,
+        protocol="unsupported_wire",
+    )
+
+    with pytest.raises(ModelSettingsValidationError, match="不支持的 Wire API"):
+        manager.freeze(
+            settings,
+            session_key="web:s",
+            requested=ModelRoute("one", "reasoner"),
+        )
+
+
+@pytest.mark.asyncio
+async def test_responses_protocol_is_frozen_from_model_profile(tmp_path: Path) -> None:
+    _store, settings, manager, _connection, _profile = setup(
+        tmp_path,
+        protocol="responses",
+    )
+
+    frozen = manager.freeze(
+        settings,
+        session_key="web:responses",
+        requested=ModelRoute("one", "reasoner"),
+    )
+    lease = await manager.acquire(frozen.metadata())
+
+    assert lease.provider.wire_api == "responses"
+    await manager.release(lease)
+    await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_session_cache_policy_is_frozen_without_using_session_as_key(
+    tmp_path: Path,
+) -> None:
+    _store, settings, manager, _connection, _profile = setup(
+        tmp_path,
+        capabilities_json={
+            "prompt_cache": {
+                "key_policy": "session",
+                "protocols": {
+                    "chat_completions": {
+                        "supports_cache_key": True,
+                    },
+                },
+            },
+        },
+    )
+
+    frozen = manager.freeze(
+        settings,
+        session_key="web:alpha",
+        requested=ModelRoute("one", "reasoner"),
+    )
+    cache_policy = frozen.metadata()["prompt_cache_policy"]
+    cache_key = cache_policy["request_fields"]["prompt_cache_key"]
+
+    assert cache_key.startswith("bean-")
+    assert cache_key != "web:alpha"
+    assert cache_policy["cache_key"] == cache_key
+    await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_session_cache_policies_do_not_overwrite_each_other(
+    tmp_path: Path,
+) -> None:
+    _store, settings, manager, _connection, _profile = setup(
+        tmp_path,
+        capabilities_json={
+            "prompt_cache": {
+                "key_policy": "session",
+                "protocols": {
+                    "chat_completions": {
+                        "supports_cache_key": True,
+                    },
+                },
+            },
+        },
+    )
+    first = manager.freeze(
+        settings,
+        session_key="web:alpha",
+        requested=ModelRoute("one", "reasoner"),
+    )
+    second = manager.freeze(
+        settings,
+        session_key="web:beta",
+        requested=ModelRoute("one", "reasoner"),
+    )
+
+    first_lease = await manager.acquire(first.metadata())
+    second_lease = await manager.acquire(second.metadata())
+
+    first_key = first_lease.route.prompt_cache_policy.cache_key
+    second_key = second_lease.route.prompt_cache_policy.cache_key
+    assert first_key != second_key
+    assert first.lease_key != second.lease_key
+    assert first_lease.provider is second_lease.provider
+    await manager.release(first_lease)
+    await manager.release(second_lease)
+    await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_tool_schema_policy_is_frozen_from_profile_capability(
+    tmp_path: Path,
+) -> None:
+    _store, settings, manager, _connection, _profile = setup(
+        tmp_path,
+        capabilities_json={
+            "tool_schema": {
+                "protocols": {
+                    "chat_completions": {
+                        "mode": "allowed_tools",
+                        "allowed_tools_field": "allowed_tools",
+                    },
+                },
+            },
+        },
+    )
+
+    frozen = manager.freeze(
+        settings,
+        session_key="web:alpha",
+        requested=ModelRoute("one", "reasoner"),
+    )
+
+    assert frozen.tool_schema_policy.mode.value == "allowed_tools"
+    assert frozen.tool_schema_policy.allowed_tools_field == "allowed_tools"
+    await manager.close()
 
 
 @pytest.mark.asyncio
@@ -60,7 +201,7 @@ async def test_frozen_route_keeps_original_provider_after_connection_update(tmp_
 
     first_lease = await manager.acquire(first.metadata())
     second_lease = await manager.acquire(second.metadata())
-    assert first.cache_key != second.cache_key
+    assert first.lease_key != second.lease_key
     assert first_lease.provider is not second_lease.provider
     assert first_lease.provider._base_url == "https://example.com/v1"
     assert second_lease.provider._base_url == "https://changed.example/v1"
@@ -79,10 +220,10 @@ async def test_same_frozen_route_reuses_client_and_reference_counts(tmp_path: Pa
     first = await manager.acquire(frozen.metadata())
     second = await manager.acquire(frozen.metadata())
     assert first.provider is second.provider
-    assert manager._active[frozen.cache_key] == 2
+    assert manager._active[frozen.lease_key] == 2
     await manager.release(first)
     await manager.release(second)
-    assert frozen.cache_key not in manager._active
+    assert frozen.lease_key not in manager._active
     await manager.close()
 
 
@@ -122,7 +263,7 @@ async def test_model_test_uses_selected_route_and_returns_public_identity(tmp_pa
         async def close(self):
             return None
 
-    manager._providers[frozen.cache_key] = Provider()
+    manager._providers[frozen.provider_key] = Provider()
     result = await manager.test_model(settings, ModelRoute("one", "reasoner"))
 
     assert result["connection_name"] == "连接"
@@ -151,7 +292,7 @@ async def test_reasoning_model_test_uses_requested_effort_instead_of_forcing_dis
         async def close(self):
             return None
 
-    manager._providers[frozen.cache_key] = Provider()
+    manager._providers[frozen.provider_key] = Provider()
     result = await manager.test_model(settings, ModelRoute("one", "reasoner", "high"))
 
     assert calls[0]["disable_thinking"] is False
@@ -176,7 +317,7 @@ async def test_model_test_classifies_forbidden_without_upstream_body(tmp_path: P
         async def close(self):
             return None
 
-    manager._providers[frozen.cache_key] = ForbiddenProvider()
+    manager._providers[frozen.provider_key] = ForbiddenProvider()
     with pytest.raises(ModelInvocationTestError) as captured:
         await manager.test_model(settings, ModelRoute("one", "reasoner"))
 

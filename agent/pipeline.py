@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import time
@@ -13,6 +14,14 @@ from typing import Any, Protocol
 from zoneinfo import ZoneInfo
 
 from agent.attachment_content import build_current_user_content
+from agent.context_snapshot import (
+    ContextSnapshot,
+    ContextSnapshotTracker,
+    ReferenceContext,
+    decode_reference_context,
+    encode_reference_context,
+    reference_history_matches,
+)
 from agent.context_budget import (
     estimate_payload_breakdown,
     estimate_payload_tokens,
@@ -33,15 +42,30 @@ from agent.event_bus import (
     ToolCallStarted,
 )
 from agent.message_bus import InboundMessage, PipelineResult
-from agent.prompt_assembler import PromptAssembler
-from agent.prompt_block import TurnContext
+from agent.prompt_assembler import (
+    PreparedPrompt,
+    PromptAssembler,
+    build_context_frame_content,
+)
+from agent.prompt_block import PromptSectionRender, TurnContext
 from agent.prompt_cache_diagnostics import (
+    CacheInvalidationReason,
     PromptCacheDiagnostics,
     PromptCacheRequestDiagnostics,
+    RequestPrefixGuardInput,
     canonical_header_hash,
 )
 from agent.prompt_cache_log import PromptCacheLogWriter
-from agent.provider import ContextLengthError, LLMResponse, ProviderUsage
+from agent.provider import (
+    ContextLengthError,
+    LLMResponse,
+    ProviderRequestSnapshot,
+    ProviderUsage,
+    RequestPrefixGuardRejected,
+    WireProtocolError,
+    WireTransportError,
+)
+from agent.provider_cache import ProviderCachePolicy
 from agent.skills import SkillSnapshotView, SkillsLoader, collect_skill_mentions
 from agent.tool_projection import (
     project_result_preview,
@@ -49,12 +73,23 @@ from agent.tool_projection import (
     project_tool_chain,
 )
 from agent.tool_runtime import ToolRuntimeView
+from agent.tool_schema_plan import (
+    ToolSchemaMode,
+    ToolSchemaPlan,
+    ToolSchemaPlanner,
+    ToolSchemaPolicy,
+    serialize_tool_schemas,
+)
 from agent.turn_presentation import TurnPresentation
 from sandbox.guard import SandboxGuard
 from session.store import NewSessionEvent, NewSurfaceEvent
 from tools.base import ToolResult, normalize_tool_result
 from tools.registry import ToolRegistry
 from tools.runtime import append_tool_result
+from tools.tool_dispatch import (
+    TOOL_DISPATCH_NAME,
+    resolve_dispatch_arguments,
+)
 
 
 class ProviderApi(Protocol):
@@ -63,6 +98,7 @@ class ProviderApi(Protocol):
 
 class ProviderLeaseApi(Protocol):
     provider: ProviderApi
+    route: Any
 
 
 class ProviderManagerApi(Protocol):
@@ -82,6 +118,8 @@ WorkspaceLoader = Callable[[str], Awaitable[str | None]]
 SkillSnapshotLoader = Callable[[str], Awaitable[dict[str, Any] | None]]
 SkillSnapshotWriter = Callable[[str, dict[str, Any]], Awaitable[dict[str, Any] | None]]
 McpToolNamesLoader = Callable[[str], Awaitable[set[str]]]
+ReferenceContextLoader = Callable[[str], Awaitable[dict[str, Any] | None]]
+ReferenceContextWriter = Callable[[str, dict[str, Any]], Awaitable[Any]]
 
 logger = logging.getLogger(__name__)
 
@@ -229,6 +267,8 @@ class Pipeline:
         skill_snapshot_writer: SkillSnapshotWriter | None = None,
         mcp_tool_names_loader: McpToolNamesLoader | None = None,
         shell_environment_loader: Callable[[str], Awaitable[str]] | None = None,
+        reference_context_loader: ReferenceContextLoader | None = None,
+        reference_context_writer: ReferenceContextWriter | None = None,
     ) -> None:
         self._provider = provider
         self._tools = tools
@@ -260,6 +300,8 @@ class Pipeline:
         self._skill_snapshot_writer = skill_snapshot_writer
         self._mcp_tool_names_loader = mcp_tool_names_loader
         self._shell_environment_loader = shell_environment_loader
+        self._reference_context_loader = reference_context_loader
+        self._reference_context_writer = reference_context_writer
         # 中断快照只服务于当前进程内的停止/续跑语义，不进入 Session 或长期记忆。
         self._interrupt_snapshots: dict[str, dict[str, Any]] = {}
         # 工具起点的单调时钟只保存在进程内，用于取消/异常时补算终态耗时；
@@ -268,6 +310,21 @@ class Pipeline:
         # 只保存每个会话最近一次供应商 usage 锚点；完整快照由 SessionStore
         # 持久化，进程重启或 WebSocket 重连都不会依赖这份内存缓存。
         self._context_measurements: dict[str, dict[str, Any]] = {}
+        self._tool_schema_epochs: dict[str, dict[str, Any]] = {}
+        # compaction 后最多两个普通主请求仍归入恢复窗口，避免只标记首轮。
+        self._post_compaction_recovery_remaining: dict[str, int] = {}
+        # 同一 Provider 请求可能先由 usage 回调、再由响应重复上报；
+        # 元数据只计算一次，避免恢复窗口被重复扣减。
+        self._usage_trajectory_metadata_cache: dict[
+            tuple[str, str, int, str],
+            dict[str, Any],
+        ] = {}
+        self._usage_request_attempts: dict[
+            tuple[str, str, int],
+            int,
+        ] = {}
+        self._context_snapshots = ContextSnapshotTracker()
+        self._shell_environment_baselines: dict[str, str] = {}
 
     async def refresh_skill_snapshot(self, session_key: str) -> dict[str, Any] | None:
         """按会话绑定项目立即生成新快照，供设置页主动刷新使用。"""
@@ -278,6 +335,217 @@ class Pipeline:
         snapshot = loader.create_snapshot()
         await self._skill_snapshot_writer(session_key, snapshot)
         return snapshot
+
+    def _remember_tool_schema_plan(
+        self,
+        session_key: str,
+        plan: ToolSchemaPlan,
+    ) -> None:
+        """在进程内延续 schema 代际，避免 A→B→A 复用同一 Epoch 标识。"""
+
+        self._tool_schema_epochs[session_key] = {
+            "protocol": plan.protocol,
+            "schema_hash": plan.schema_hash,
+            "schema_epoch": plan.schema_epoch,
+            "cache_epoch_id": plan.cache_epoch_id,
+        }
+
+    def _prepare_context_projection(
+        self,
+        *,
+        session_key: str,
+        context: TurnContext,
+    ) -> tuple[
+        PreparedPrompt,
+        int,
+        list[PromptSectionRender],
+        list[PromptSectionRender],
+    ]:
+        """统一计算待提交快照与本次需要发送的动态 section。"""
+
+        prepared = self._assembler.prepare(turn_ctx=context)
+        generation = int(
+            getattr(context.memory_snapshot, "generation", 0) or 0
+        )
+        dynamic_sections = prepared.dynamic_sections
+        delta = self._context_snapshots.resolve(
+            session_key=session_key,
+            generation=generation,
+            sections=dynamic_sections,
+        )
+        return (
+            prepared,
+            generation,
+            delta.prompt_sections(),
+            dynamic_sections,
+        )
+
+    async def _load_valid_reference_context(
+        self,
+        *,
+        session_key: str,
+        generation: int,
+        history: list[dict[str, Any]],
+    ) -> tuple[ReferenceContext | None, CacheInvalidationReason | None]:
+        """恢复前验证会话、generation 和 history 锚点，失败即清空增量基线。"""
+
+        loader = self._reference_context_loader
+        if loader is None:
+            return None, None
+        try:
+            payload = await loader(session_key)
+        except Exception as error:
+            logger.warning(
+                "读取 Reference Context 失败 session=%s error=%s",
+                session_key,
+                error,
+            )
+            self._context_snapshots.clear(session_key)
+            self._prompt_cache_diagnostics.reset(session_key)
+            return None, CacheInvalidationReason.REFERENCE_MISSING
+        reference, reason = decode_reference_context(
+            payload,
+            session_key=session_key,
+        )
+        if reference is None:
+            self._context_snapshots.clear(session_key)
+            self._prompt_cache_diagnostics.reset(session_key)
+            if payload is not None:
+                logger.warning(
+                    "Reference Context 不可用 session=%s reason=%s",
+                    session_key,
+                    reason,
+                )
+            return None, CacheInvalidationReason.REFERENCE_MISSING
+        if reference.generation != generation:
+            self._context_snapshots.clear(session_key)
+            self._prompt_cache_diagnostics.reset(session_key)
+            return None, CacheInvalidationReason.GENERATION_CHANGED
+        matches, history_reason = reference_history_matches(
+            reference,
+            history,
+        )
+        if not matches:
+            self._context_snapshots.clear(session_key)
+            self._prompt_cache_diagnostics.reset(session_key)
+            logger.info(
+                "Reference Context 历史不可复用 session=%s reason=%s",
+                session_key,
+                history_reason,
+            )
+            return (
+                None,
+                (
+                    CacheInvalidationReason.HISTORY_SHORTENED
+                    if history_reason == "history_shortened"
+                    else CacheInvalidationReason.INPUT_MISMATCH
+                ),
+            )
+        guard_restored = self._prompt_cache_diagnostics.restore_state(
+            session_key,
+            reference.request_guard,
+        )
+        if not guard_restored:
+            self._context_snapshots.clear(session_key)
+            logger.warning(
+                "Reference Context 缺少请求前缀锚点 session=%s",
+                session_key,
+            )
+            return None, CacheInvalidationReason.REFERENCE_MISSING
+        self._context_snapshots.restore(reference.snapshot)
+        self._shell_environment_baselines[session_key] = (
+            reference.shell_environment_baseline
+        )
+        return reference, None
+
+    def _restore_reference_tool_schema(
+        self,
+        *,
+        session_key: str,
+        reference: ReferenceContext | None,
+        planner: ToolSchemaPlanner,
+    ) -> None:
+        if reference is None or not reference.tool_schema:
+            return
+        saved = reference.tool_schema
+        try:
+            saved_epoch = max(0, int(saved.get("schema_epoch") or 0))
+        except (TypeError, ValueError):
+            return
+        current = planner.current
+        if (
+            str(saved.get("protocol") or "") == current.protocol
+            and str(saved.get("schema_hash") or "") == current.schema_hash
+        ):
+            # 协议和完整 schema 指纹一致时才能延续同一 Schema/Cache Epoch；
+            # 任一变化都必须显式换代，不能继续复用旧缓存域。
+            restored = planner.restore(
+                schema_epoch=saved_epoch,
+                cache_epoch_id=str(saved.get("cache_epoch") or ""),
+            )
+        else:
+            restored = planner.restore(
+                schema_epoch=saved_epoch + 1,
+                cache_epoch_id="",
+            )
+        self._remember_tool_schema_plan(session_key, restored)
+
+    def _context_cache_domain(
+        self,
+        *,
+        provider: ProviderApi,
+        prepared: PreparedPrompt,
+        tool_schema_plan: ToolSchemaPlan | None = None,
+    ) -> dict[str, Any]:
+        stable_text = "\n\n---\n\n".join(
+            section.content
+            for section in prepared.stable_sections
+        )
+        return {
+            "provider": str(getattr(provider, "provider_name", "") or ""),
+            "model": str(getattr(provider, "model", "") or ""),
+            "wire_api": str(getattr(provider, "wire_api", "") or ""),
+            "stable_prefix_hash": hashlib.sha256(
+                stable_text.encode("utf-8")
+            ).hexdigest(),
+            "tool_schema_hash": (
+                tool_schema_plan.schema_hash
+                if tool_schema_plan is not None
+                else ""
+            ),
+        }
+
+    async def _persist_reference_context(
+        self,
+        *,
+        session_key: str,
+        snapshot: ContextSnapshot,
+        history_anchor: list[dict[str, Any]],
+        shell_environment_baseline: str,
+        tool_schema: dict[str, Any],
+        cache_domain: dict[str, Any],
+        request_guard: dict[str, Any],
+    ) -> None:
+        writer = self._reference_context_writer
+        if writer is None:
+            return
+        payload = encode_reference_context(
+            snapshot=snapshot,
+            history_messages=history_anchor,
+            shell_environment_baseline=shell_environment_baseline,
+            tool_schema=tool_schema,
+            cache_domain=cache_domain,
+            request_guard=request_guard,
+        )
+        try:
+            await writer(session_key, payload)
+        except Exception as error:
+            # 持久化失败只让下次恢复回退完整快照，不能破坏已经成功的请求。
+            logger.warning(
+                "写入 Reference Context 失败 session=%s error=%s",
+                session_key,
+                error,
+            )
 
     async def _resolve_workspace_skills(self, session_key: str) -> SkillsLoader | None:
         if self._skills is None:
@@ -312,7 +580,23 @@ class Pipeline:
             return await self._process_with_provider(message, turn_id=turn_id, provider=self._provider)
         lease = await self._provider_manager.acquire(route)
         try:
-            return await self._process_with_provider(message, turn_id=turn_id, provider=lease.provider)
+            cache_policy = getattr(
+                getattr(lease, "route", None),
+                "prompt_cache_policy",
+                None,
+            )
+            tool_schema_policy = getattr(
+                getattr(lease, "route", None),
+                "tool_schema_policy",
+                None,
+            )
+            return await self._process_with_provider(
+                message,
+                turn_id=turn_id,
+                provider=lease.provider,
+                prompt_cache_policy=cache_policy,
+                tool_schema_policy=tool_schema_policy,
+            )
         finally:
             await self._provider_manager.release(lease)
 
@@ -322,6 +606,8 @@ class Pipeline:
         *,
         turn_id: str,
         provider: ProviderApi,
+        prompt_cache_policy: ProviderCachePolicy | None = None,
+        tool_schema_policy: ToolSchemaPolicy | None = None,
     ) -> PipelineResult:
         turn_started_at = datetime.now(_LOCAL_TZ).isoformat()
         presentation = TurnPresentation(turn_started_at)
@@ -366,20 +652,64 @@ class Pipeline:
             if isinstance(raw_allowed_tools, (list, tuple, set))
             else None
         )
-        initial_tool_names = (
-            [
+        resolved_tool_schema_policy = tool_schema_policy or ToolSchemaPolicy()
+        dispatch_allowed_tool_catalog = allowed_tool_catalog
+        if resolved_tool_schema_policy.mode is ToolSchemaMode.GENERIC_DISPATCHER:
+            # 通用调度只把稳定控制入口暴露给模型；消息级允许集合仍需
+            # 与项目目录取交集，防止搜索或调度越过既有工具权限边界。
+            dispatch_allowed_tool_catalog = _generic_dispatcher_allowed_names(
+                self._tools,
+                allowed_tools,
+                allowed_tool_catalog,
+            )
+        if resolved_tool_schema_policy.mode is ToolSchemaMode.GENERIC_DISPATCHER:
+            if not self._tools.has_tool(TOOL_DISPATCH_NAME):
+                raise ValueError(
+                    "generic_dispatcher 模式需要注册 tool_dispatch"
+                )
+            # 顶层只保留搜索与调度控制面，目标工具变化不能改写缓存前缀。
+            stable_names = {"tool_search", TOOL_DISPATCH_NAME}
+            initial_tool_names = [
                 name
-                for name in allowed_tools
-                if self._tools.has_tool(name)
-                and (allowed_tool_catalog is None or name in allowed_tool_catalog)
+                for name in self._tools.get_registered_order(
+                    allowed_tool_catalog
+                )
+                if name in stable_names
             ]
-            if allowed_tools is not None
-            else [
-                name
-                for name in self._tools.get_always_on_order()
-                if allowed_tool_catalog is None or name in allowed_tool_catalog
-            ]
-        )
+        else:
+            initial_tool_names = (
+                [
+                    name
+                    for name in allowed_tools
+                    if self._tools.has_tool(name)
+                    and (
+                        allowed_tool_catalog is None
+                        or name in allowed_tool_catalog
+                    )
+                ]
+                if allowed_tools is not None
+                else [
+                    name
+                    for name in self._tools.get_always_on_order()
+                    if (
+                        allowed_tool_catalog is None
+                        or name in allowed_tool_catalog
+                    )
+                ]
+            )
+        if resolved_tool_schema_policy.mode is ToolSchemaMode.GENERIC_DISPATCHER:
+            searchable_tool_catalog = dispatch_allowed_tool_catalog
+        else:
+            # 调度入口只由 generic 能力发现；默认模式即使没有项目过滤，
+            # 也必须从搜索目录中排除该隐藏工具。
+            searchable_catalog_source = (
+                allowed_tool_catalog
+                if allowed_tool_catalog is not None
+                else self._tools.get_registered_names()
+            )
+            searchable_tool_catalog = set(searchable_catalog_source) - {
+                TOOL_DISPATCH_NAME
+            }
         tool_view = ToolRuntimeView.create(
             channel=message.channel,
             chat_id=message.chat_id,
@@ -388,6 +718,44 @@ class Pipeline:
                 message.metadata.get("current_user_source_ref") or ""
             ),
             visible_names=initial_tool_names,
+        )
+        schema_catalog_order = (
+            self._tools.get_registered_order(allowed_tool_catalog)
+            if resolved_tool_schema_policy.mode is ToolSchemaMode.ALLOWED_TOOLS
+            else initial_tool_names
+        )
+        tool_schema_planner = ToolSchemaPlanner.create(
+            policy=resolved_tool_schema_policy,
+            schema_order=schema_catalog_order,
+            visible_order=initial_tool_names,
+            schema_loader=lambda names: serialize_tool_schemas(
+                self._tools.get_schemas(
+                    visible_names=set(names),
+                    visible_order=list(names),
+                ),
+                protocol=resolved_tool_schema_policy.protocol,
+            ),
+        )
+        previous_schema_epoch = self._tool_schema_epochs.get(message.session_key)
+        if (
+            previous_schema_epoch is not None
+            and previous_schema_epoch.get("protocol")
+            == tool_schema_planner.current.protocol
+            and previous_schema_epoch.get("schema_hash")
+            == tool_schema_planner.current.schema_hash
+        ):
+            tool_schema_planner.restore(
+                schema_epoch=int(previous_schema_epoch["schema_epoch"]),
+                cache_epoch_id=str(previous_schema_epoch["cache_epoch_id"]),
+            )
+        elif previous_schema_epoch is not None:
+            tool_schema_planner.restore(
+                schema_epoch=int(previous_schema_epoch["schema_epoch"]) + 1,
+                cache_epoch_id="",
+            )
+        self._remember_tool_schema_plan(
+            message.session_key,
+            tool_schema_planner.current,
         )
         # Scheduler soft Turn 与目标 Web 会话隔离；普通 Turn 不设置这些系统字段，
         # 因而继续使用原有历史、记忆、流式事件和工具可见性。
@@ -433,7 +801,7 @@ class Pipeline:
         deferred_hint = _build_deferred_tools_hint(
             self._tools,
             tool_view.visible_names,
-            allowed_names=allowed_tool_catalog,
+            allowed_names=searchable_tool_catalog,
         )
         checkpoint_summary = ""
         memory_snapshot = None
@@ -444,6 +812,39 @@ class Pipeline:
             read_snapshot = getattr(self._memory, "prompt_snapshot", None)
             if callable(read_snapshot):
                 memory_snapshot = read_snapshot(message.session_key)
+        reference_generation = int(
+            getattr(memory_snapshot, "generation", 0) or 0
+        )
+        (
+            restored_reference,
+            guard_baseline_reason,
+        ) = await self._load_valid_reference_context(
+            session_key=message.session_key,
+            generation=reference_generation,
+            history=history,
+        )
+        self._restore_reference_tool_schema(
+            session_key=message.session_key,
+            reference=restored_reference,
+            planner=tool_schema_planner,
+        )
+        current_shell_environment = (
+            await self._shell_environment_loader(message.session_key)
+            if self._shell_environment_loader is not None and "shell" in names
+            else ""
+        )
+        shell_environment_baseline = self._shell_environment_baselines.get(
+            message.session_key
+        )
+        pending_shell_environment_baseline: str | None = None
+        if shell_environment_baseline is None:
+            shell_environment_baseline = current_shell_environment
+            pending_shell_environment_baseline = current_shell_environment
+        environment_update = (
+            current_shell_environment
+            if current_shell_environment != shell_environment_baseline
+            else ""
+        )
         context = TurnContext(
             workspace=turn_workspace,
             channel=message.channel,
@@ -456,12 +857,36 @@ class Pipeline:
             skills=turn_skills,
             active_skill_names=active_skills,
             deferred_tools_hint=deferred_hint,
-            shell_environment=(
-                await self._shell_environment_loader(message.session_key)
-                if self._shell_environment_loader is not None and "shell" in names
-                else ""
-            ),
+            shell_environment=shell_environment_baseline,
+            environment_update=environment_update,
         )
+        (
+            prepared_prompt,
+            context_generation,
+            initial_dynamic_sections,
+            pending_dynamic_sections,
+        ) = self._prepare_context_projection(
+            session_key=message.session_key,
+            context=context,
+        )
+        current_cache_domain = self._context_cache_domain(
+            provider=provider,
+            prepared=prepared_prompt,
+            tool_schema_plan=tool_schema_planner.current,
+        )
+        if (
+            restored_reference is not None
+            and restored_reference.cache_domain != current_cache_domain
+        ):
+            # 仅 history 连续不足以证明缓存前缀连续；Provider、模型、协议
+            # 或稳定 system 前缀变化时必须丢弃旧基线并完整重建。
+            self._context_snapshots.clear(message.session_key)
+            rebuilt_delta = self._context_snapshots.resolve(
+                session_key=message.session_key,
+                generation=context_generation,
+                sections=pending_dynamic_sections,
+            )
+            initial_dynamic_sections = rebuilt_delta.prompt_sections()
         current_content = await build_current_user_content(
             message.content,
             message.media,
@@ -588,6 +1013,7 @@ class Pipeline:
                     surface_tail_seq = max(0, int(persisted["surface_seq"]))
             event_type = {
                 "context_frame": "user/message",
+                "context_delta": "user/message",
                 "user_message": "user/message",
                 "assistant_tool_call": "assistant/message",
                 "assistant_empty": "assistant/message",
@@ -646,6 +1072,36 @@ class Pipeline:
                 "llm_epoch_id": llm_epoch_id,
                 "llm_surface_persisted": surface_persisted,
             })
+
+        async def append_context_delta(iteration: int) -> bool:
+            """把 Turn 内动态状态变化只追加到当前请求尾部。"""
+
+            nonlocal pending_dynamic_sections
+            current_prompt = self._assembler.prepare(turn_ctx=context)
+            delta = self._context_snapshots.resolve(
+                session_key=message.session_key,
+                generation=context_generation,
+                sections=current_prompt.dynamic_sections,
+            )
+            if not delta.has_changes:
+                return False
+            pending_dynamic_sections = current_prompt.dynamic_sections
+            message_item = {
+                "role": "user",
+                "content": build_context_frame_content(
+                    delta.prompt_sections()
+                ),
+            }
+            react_messages.append(message_item)
+            llm_surface_messages.append(deepcopy(message_item))
+            await append_surface_message(
+                message_item,
+                iteration=iteration,
+                source_kind="context_delta",
+                operation_suffix=f"context-delta-{iteration}",
+            )
+            sync_surface_snapshot()
+            return True
 
         async def compact_with_status(*, estimated_tokens: int, force: bool) -> bool:
             """等待当前 Turn 所需的 summary，同时把压缩阶段明确广播给前端。"""
@@ -729,11 +1185,22 @@ class Pipeline:
                 thinking_part_id=thinking_part_id,
             ))
 
-        async def chat_with_context_retry() -> tuple[LLMResponse, PromptCacheRequestDiagnostics]:
+        async def chat_with_context_retry() -> tuple[
+            LLMResponse,
+            PromptCacheRequestDiagnostics,
+            str,
+            bool,
+        ]:
             nonlocal last_base_messages, history, forced_compaction_attempted, measurement
             nonlocal llm_user_content, llm_context_frame
             nonlocal surface_turn_initialized, surface_epoch_id
+            nonlocal prepared_prompt, initial_dynamic_sections, context_generation
+            nonlocal pending_dynamic_sections
+            nonlocal pending_shell_environment_baseline
+            guard_rebuild_attempted = False
             while True:
+                current_usage_storage_suffix = ""
+                usage_callback_seen = False
                 history_for_attempt = history
                 disabled_sections: set[str] = set()
                 context_retry["attempts"].append(
@@ -742,26 +1209,33 @@ class Pipeline:
                         "history_messages": len(history_for_attempt),
                     }
                 )
-                assembled = self._assembler.assemble(
-                    turn_ctx=context,
+                assembled = self._assembler.assemble_prepared(
+                    prepared_prompt,
                     history=history_for_attempt,
                     current_message=current_content,
+                    dynamic_sections=initial_dynamic_sections,
                     message_timestamp=message_timestamp,
-                    disabled_sections=disabled_sections,
                 )
                 if assembled.messages:
                     last_message = assembled.messages[-1]
                     if last_message.get("role") == "user":
                         llm_user_content = deepcopy(last_message.get("content"))
-                    for candidate in reversed(assembled.messages[:-1]):
+                    attempt_context_frame = ""
+                    # 只在本轮 history 之后寻找新动态 frame；历史中的旧 frame
+                    # 不能再次写入 surface，否则下一轮会重复注入并破坏前缀。
+                    dynamic_window = assembled.messages[
+                        1 + len(history_for_attempt):-1
+                    ]
+                    for candidate in reversed(dynamic_window):
                         content = candidate.get("content")
                         if (
                             candidate.get("role") == "user"
                             and isinstance(content, str)
                             and content.startswith("<system-reminder data-system-context-frame=\"true\">")
                         ):
-                            llm_context_frame = content
+                            attempt_context_frame = content
                             break
+                    llm_context_frame = attempt_context_frame
                     if not llm_surface_messages:
                         if llm_context_frame:
                             llm_surface_messages.append({
@@ -774,46 +1248,8 @@ class Pipeline:
                                 "content": deepcopy(llm_user_content),
                             })
                         sync_surface_snapshot()
-                tool_schemas = self._tools.get_schemas(
-                    visible_names=tool_view.visible_names,
-                    visible_order=tool_view.visible_order,
-                )
-                if (
-                    (self._surface_appender is not None or self._event_appender is not None)
-                    and not surface_turn_initialized
-                ):
-                    surface_epoch_id = canonical_header_hash(
-                        _request_header_identity(
-                            provider,
-                            assembled.messages,
-                            tool_schemas,
-                            tool_choice="auto",
-                        )
-                    )[:16]
-                    if llm_context_frame:
-                        frame_message = {
-                            "role": "user",
-                            "content": llm_context_frame,
-                        }
-                        await append_surface_message(
-                            frame_message,
-                            iteration=0,
-                            source_kind="context_frame",
-                            operation_suffix="frame",
-                        )
-                    if llm_user_content is not None:
-                        user_message = {
-                            "role": "user",
-                            "content": deepcopy(llm_user_content),
-                        }
-                        await append_surface_message(
-                            user_message,
-                            iteration=0,
-                            source_kind="user_message",
-                            operation_suffix="user",
-                        )
-                    surface_turn_initialized = True
-                    sync_surface_snapshot()
+                tool_schema_plan = tool_schema_planner.current
+                tool_schemas = deepcopy(list(tool_schema_plan.schemas))
                 # ReAct 后缀可能包含已经执行过的工具结果。超限重试只重建基础
                 # Prompt，原样保留该后缀，避免重复执行有副作用的工具。
                 model_messages = [*assembled.messages, *react_messages]
@@ -952,33 +1388,138 @@ class Pipeline:
                             context.checkpoint_summary = str(
                                 read_checkpoint(message.session_key) or ""
                             )
+                        # 压缩前只准备过旧 generation 的尾部，不能带入新基线。
+                        llm_user_content = None
+                        llm_context_frame = ""
+                        llm_surface_messages.clear()
+                        (
+                            prepared_prompt,
+                            context_generation,
+                            initial_dynamic_sections,
+                            pending_dynamic_sections,
+                        ) = self._prepare_context_projection(
+                            session_key=message.session_key,
+                            context=context,
+                        )
                         # checkpoint 改变了历史边界和动态摘要，必须重新组装完整 payload，
                         # 不能只替换已生成的 history 列表，否则 system 顺序和 cache key 会漂移。
                         continue
+                if (
+                    (self._surface_appender is not None or self._event_appender is not None)
+                    and not surface_turn_initialized
+                ):
+                    # 先完成 compression 门控，再把本轮 frame/user 写入 surface；
+                    # 否则压缩后的完整 Snapshot 会与已持久化的旧尾部错序。
+                    surface_epoch_id = canonical_header_hash(
+                        _request_header_identity(
+                            provider,
+                            assembled.messages,
+                            tool_schemas,
+                            tool_choice="auto",
+                            prompt_cache_policy=prompt_cache_policy,
+                            tool_schema_plan=tool_schema_plan,
+                        )
+                    )[:16]
+                    if llm_context_frame:
+                        frame_message = {
+                            "role": "user",
+                            "content": llm_context_frame,
+                        }
+                        await append_surface_message(
+                            frame_message,
+                            iteration=0,
+                            source_kind="context_frame",
+                            operation_suffix="frame",
+                        )
+                    if llm_user_content is not None:
+                        user_message = {
+                            "role": "user",
+                            "content": deepcopy(llm_user_content),
+                        }
+                        await append_surface_message(
+                            user_message,
+                            iteration=0,
+                            source_kind="user_message",
+                            operation_suffix="user",
+                        )
+                    surface_turn_initialized = True
+                    sync_surface_snapshot()
                 try:
                     request_diagnostic: PromptCacheRequestDiagnostics | None = None
 
                     def on_request(
-                        sent_messages: list[dict[str, Any]],
-                        sent_tools: list[dict[str, Any]],
+                        request_snapshot: ProviderRequestSnapshot,
                     ) -> None:
                         nonlocal request_diagnostic, llm_epoch_id
+                        nonlocal guard_rebuild_attempted
+                        nonlocal current_usage_storage_suffix
+                        sent_messages = list(request_snapshot.messages)
+                        sent_tools = list(request_snapshot.tools)
+                        header = _request_header_identity(
+                            provider,
+                            sent_messages,
+                            sent_tools,
+                            tool_choice="auto",
+                            prompt_cache_policy=prompt_cache_policy,
+                            tool_schema_plan=tool_schema_plan,
+                        )
+                        guard_input = _request_guard_input(
+                            snapshot=request_snapshot,
+                            provider=provider,
+                            header=header,
+                            generation=context_generation,
+                            baseline_reason=guard_baseline_reason,
+                            prompt_cache_policy=prompt_cache_policy,
+                        )
+                        preview = self._prompt_cache_diagnostics.observe(
+                            message.session_key,
+                            sent_messages,
+                            sent_tools,
+                            header=header,
+                            guard_input=guard_input,
+                            surface_seq=surface_tail_seq,
+                            commit=False,
+                        )
+                        _log_prompt_cache_guard(
+                            session_key=message.session_key,
+                            iteration=iteration,
+                            epoch_id=preview.epoch_id,
+                            reason=preview.invalidation_reason,
+                        )
+                        if (
+                            not guard_rebuild_attempted
+                            and preview.invalidation_reason in {
+                                CacheInvalidationReason.HISTORY_SHORTENED,
+                                CacheInvalidationReason.INPUT_MISMATCH,
+                                CacheInvalidationReason.CACHE_POLICY_CHANGED,
+                                CacheInvalidationReason.REQUEST_OPTIONS_CHANGED,
+                            }
+                        ):
+                            guard_rebuild_attempted = True
+                            raise RequestPrefixGuardRejected(
+                                preview.invalidation_reason.value
+                            )
                         request_diagnostic = self._prompt_cache_diagnostics.observe(
                             message.session_key,
                             sent_messages,
                             sent_tools,
-                            header=_request_header_identity(
-                                provider,
-                                sent_messages,
-                                sent_tools,
-                                tool_choice="auto",
-                            ),
+                            header=header,
+                            guard_input=guard_input,
                             surface_seq=surface_tail_seq,
+                        )
+                        current_usage_storage_suffix = (
+                            self._next_usage_storage_suffix(
+                                session_key=message.session_key,
+                                turn_id=turn_id,
+                                iteration=iteration,
+                            )
                         )
                         llm_epoch_id = request_diagnostic.epoch_id
                         sync_surface_snapshot()
 
                     async def on_usage(usage: ProviderUsage) -> None:
+                        nonlocal usage_callback_seen
+                        usage_callback_seen = True
                         # 同一 iteration 的所有 usage 样本都写入同一幂等键；存储层
                         # 用最终样本覆盖早到样本，流中断时也保留已经收到的事实。
                         await self._record_session_usage_values(
@@ -986,6 +1527,8 @@ class Pipeline:
                             turn_id,
                             iteration,
                             usage,
+                            request_diagnostic,
+                            storage_suffix=current_usage_storage_suffix,
                         )
 
                     response = await provider.chat(
@@ -995,24 +1538,85 @@ class Pipeline:
                         on_content_delta=on_delta,
                         on_usage=on_usage,
                         on_request=on_request,
+                        prompt_cache_policy=prompt_cache_policy,
+                        tool_schema_plan=tool_schema_plan,
                     )
+                    persisted_snapshot = self._context_snapshots.commit(
+                        session_key=message.session_key,
+                        generation=context_generation,
+                        sections=pending_dynamic_sections,
+                    )
+                    if pending_shell_environment_baseline is not None:
+                        self._shell_environment_baselines[
+                            message.session_key
+                        ] = pending_shell_environment_baseline
+                        pending_shell_environment_baseline = None
                     if request_diagnostic is None:
                         # 测试 Provider 或旧适配器可能忽略诊断回调；仍以送入
                         # 适配器的完整数组建立基线，但不伪称已捕获最终规范化值。
+                        fallback_snapshot = _fallback_request_snapshot(
+                            provider=provider,
+                            messages=model_messages,
+                            tools=tool_schemas,
+                            tool_choice="auto",
+                            prompt_cache_policy=prompt_cache_policy,
+                        )
+                        fallback_header = _request_header_identity(
+                            provider,
+                            model_messages,
+                            tool_schemas,
+                            tool_choice="auto",
+                            prompt_cache_policy=prompt_cache_policy,
+                            tool_schema_plan=tool_schema_plan,
+                        )
                         request_diagnostic = self._prompt_cache_diagnostics.observe(
                             message.session_key,
                             model_messages,
                             tool_schemas,
-                            header=_request_header_identity(
-                                provider,
-                                model_messages,
-                                tool_schemas,
-                                tool_choice="auto",
+                            header=fallback_header,
+                            guard_input=_request_guard_input(
+                                snapshot=fallback_snapshot,
+                                provider=provider,
+                                header=fallback_header,
+                                generation=context_generation,
+                                baseline_reason=guard_baseline_reason,
+                                prompt_cache_policy=prompt_cache_policy,
                             ),
                             surface_seq=surface_tail_seq,
                         )
                         llm_epoch_id = request_diagnostic.epoch_id
                         sync_surface_snapshot()
+                    # 下一轮 history 必须完整延续上一请求的持久化前缀；
+                    # 当前 Turn 的输入已包含初始 frame、Context Delta 和工具结果。
+                    history_anchor = [
+                        *deepcopy(history_for_attempt),
+                        *deepcopy(llm_surface_messages),
+                    ]
+                    guard_state = self._prompt_cache_diagnostics.state(
+                        message.session_key
+                    )
+                    await self._persist_reference_context(
+                        session_key=message.session_key,
+                        snapshot=persisted_snapshot,
+                        history_anchor=history_anchor,
+                        shell_environment_baseline=(
+                            self._shell_environment_baselines.get(
+                                message.session_key,
+                                shell_environment_baseline,
+                            )
+                        ),
+                        tool_schema=tool_schema_plan.cache_identity(),
+                        cache_domain=self._context_cache_domain(
+                            provider=provider,
+                            prepared=prepared_prompt,
+                            tool_schema_plan=tool_schema_plan,
+                        ),
+                        request_guard=(
+                            guard_state.to_dict()
+                            if guard_state is not None
+                            else {}
+                        ),
+                    )
                     provider_pressure = _provider_pressure_tokens(response)
                     if provider_pressure is not None:
                         measurement = {
@@ -1049,8 +1653,72 @@ class Pipeline:
                         ))
                     context_retry["history_messages"] = len(history_for_attempt)
                     context_retry["disabled_sections"] = sorted(disabled_sections)
-                    return response, request_diagnostic
+                    return (
+                        response,
+                        request_diagnostic,
+                        current_usage_storage_suffix,
+                        usage_callback_seen,
+                    )
+                except RequestPrefixGuardRejected:
+                    # 最终前缀已断裂时，当前动态 frame 不能继续按旧 delta
+                    # 复用；清空投影基线并重新生成一次完整 Snapshot。
+                    if iteration == 1:
+                        # 本 Turn 尚未产生模型/工具消息；同步重置进程内 surface
+                        # 投影，避免 Reference Context 记录与最终 payload 不一致。
+                        llm_user_content = None
+                        llm_context_frame = ""
+                        llm_surface_messages.clear()
+                    self._context_snapshots.clear(message.session_key)
+                    (
+                        prepared_prompt,
+                        context_generation,
+                        initial_dynamic_sections,
+                        pending_dynamic_sections,
+                    ) = self._prepare_context_projection(
+                        session_key=message.session_key,
+                        context=context,
+                    )
+                    continue
+                except (WireProtocolError, WireTransportError):
+                    if not usage_callback_seen:
+                        await self._record_session_usage_values(
+                            message.session_key,
+                            turn_id,
+                            iteration,
+                            None,
+                            request_diagnostic,
+                            storage_suffix=current_usage_storage_suffix,
+                        )
+                    if (
+                        request_diagnostic is not None
+                        and self._prompt_cache_log is not None
+                    ):
+                        try:
+                            self._prompt_cache_log.write(
+                                session_key=message.session_key,
+                                turn_id=turn_id,
+                                iteration=iteration,
+                                prompt_tokens=None,
+                                hit_tokens=None,
+                                diagnostics=request_diagnostic,
+                            )
+                        except OSError as error:
+                            logger.warning(
+                                "Prompt Cache 失败请求日志写入失败: session=%s error=%s",
+                                message.session_key,
+                                error,
+                            )
+                    raise
                 except ContextLengthError:
+                    if not usage_callback_seen:
+                        await self._record_session_usage_values(
+                            message.session_key,
+                            turn_id,
+                            iteration,
+                            None,
+                            request_diagnostic,
+                            storage_suffix=current_usage_storage_suffix,
+                        )
                     if (
                         self._context_compactor is not None
                         and not forced_compaction_attempted
@@ -1093,15 +1761,26 @@ class Pipeline:
                 data={"iteration": iteration},
                 operation_suffix=f"{iteration}:step-start",
             )
-            response, request_diagnostic = await chat_with_context_retry()
+            (
+                response,
+                request_diagnostic,
+                usage_storage_suffix,
+                usage_callback_seen,
+            ) = await chat_with_context_retry()
             llm_epoch_id = request_diagnostic.epoch_id
             append_turn_thinking(response.thinking)
-            await self._record_session_usage(
-                message.session_key,
-                turn_id,
-                iteration,
-                response,
-            )
+            if (
+                not usage_callback_seen
+                or not isinstance(response.usage, ProviderUsage)
+            ):
+                await self._record_session_usage(
+                    message.session_key,
+                    turn_id,
+                    iteration,
+                    response,
+                    request_diagnostic,
+                    storage_suffix=usage_storage_suffix,
+                )
             _log_prompt_cache_usage(
                 session_key=message.session_key,
                 iteration=iteration,
@@ -1162,52 +1841,119 @@ class Pipeline:
                     )
                     sync_surface_snapshot()
                     retry_diagnostic: PromptCacheRequestDiagnostics | None = None
+                    retry_tool_schema_plan = tool_schema_planner.current
+                    retry_usage_storage_suffix = (
+                        self._next_usage_storage_suffix(
+                            session_key=message.session_key,
+                            turn_id=turn_id,
+                            iteration=iteration,
+                        )
+                    )
+                    retry_usage_callback_seen = False
 
                     def on_retry_request(
-                        sent_messages: list[dict[str, Any]],
-                        sent_tools: list[dict[str, Any]],
+                        request_snapshot: ProviderRequestSnapshot,
                     ) -> None:
                         nonlocal retry_diagnostic, llm_epoch_id
+                        sent_messages = list(request_snapshot.messages)
+                        sent_tools = list(request_snapshot.tools)
+                        retry_header = _request_header_identity(
+                            provider,
+                            sent_messages,
+                            sent_tools,
+                            tool_choice="none",
+                            max_tokens=_SUMMARY_MAX_TOKENS,
+                            prompt_cache_policy=prompt_cache_policy,
+                            tool_schema_plan=retry_tool_schema_plan,
+                        )
                         retry_diagnostic = self._prompt_cache_diagnostics.observe(
                             message.session_key,
                             sent_messages,
                             sent_tools,
-                            header=_request_header_identity(
-                                provider,
-                                sent_messages,
-                                sent_tools,
-                                tool_choice="none",
-                                max_tokens=_SUMMARY_MAX_TOKENS,
+                            header=retry_header,
+                            guard_input=_request_guard_input(
+                                snapshot=request_snapshot,
+                                provider=provider,
+                                header=retry_header,
+                                generation=context_generation,
+                                baseline_reason=guard_baseline_reason,
+                                prompt_cache_policy=prompt_cache_policy,
                             ),
                             surface_seq=surface_tail_seq,
                         )
                         llm_epoch_id = retry_diagnostic.epoch_id
                         sync_surface_snapshot()
 
+                    async def on_retry_usage(usage: ProviderUsage) -> None:
+                        nonlocal retry_usage_callback_seen
+                        retry_usage_callback_seen = True
+                        await self._record_session_usage_values(
+                            message.session_key,
+                            turn_id,
+                            iteration,
+                            usage,
+                            retry_diagnostic,
+                            storage_suffix=retry_usage_storage_suffix,
+                        )
+
                     retry = await provider.chat(
                         [*last_base_messages, *react_messages],
                         tools=[],
                         tool_choice="none",
                         on_request=on_retry_request,
+                        on_usage=on_retry_usage,
+                        prompt_cache_policy=prompt_cache_policy,
+                        tool_schema_plan=retry_tool_schema_plan,
                     )
                     if retry_diagnostic is not None:
                         request_diagnostic = retry_diagnostic
                     else:
+                        retry_fallback = _fallback_request_snapshot(
+                            provider=provider,
+                            messages=[*last_base_messages, *react_messages],
+                            tools=[],
+                            tool_choice="none",
+                            max_tokens=_SUMMARY_MAX_TOKENS,
+                            prompt_cache_policy=prompt_cache_policy,
+                        )
+                        retry_header = _request_header_identity(
+                            provider,
+                            [*last_base_messages, *react_messages],
+                            [],
+                            tool_choice="none",
+                            max_tokens=_SUMMARY_MAX_TOKENS,
+                            prompt_cache_policy=prompt_cache_policy,
+                            tool_schema_plan=retry_tool_schema_plan,
+                        )
                         request_diagnostic = self._prompt_cache_diagnostics.observe(
                             message.session_key,
                             [*last_base_messages, *react_messages],
                             [],
-                            header=_request_header_identity(
-                                provider,
-                                [*last_base_messages, *react_messages],
-                                [],
-                                tool_choice="none",
-                                max_tokens=_SUMMARY_MAX_TOKENS,
+                            header=retry_header,
+                            guard_input=_request_guard_input(
+                                snapshot=retry_fallback,
+                                provider=provider,
+                                header=retry_header,
+                                generation=context_generation,
+                                baseline_reason=guard_baseline_reason,
+                                prompt_cache_policy=prompt_cache_policy,
                             ),
                             surface_seq=surface_tail_seq,
                         )
                         llm_epoch_id = request_diagnostic.epoch_id
                         sync_surface_snapshot()
+                    if (
+                        not retry_usage_callback_seen
+                        or not isinstance(retry.usage, ProviderUsage)
+                    ):
+                        await self._record_session_usage(
+                            message.session_key,
+                            turn_id,
+                            iteration,
+                            retry,
+                            request_diagnostic,
+                            storage_suffix=retry_usage_storage_suffix,
+                        )
                     if retry.content:
                         response = retry
                         # 补答是独立的一次模型响应，不能覆盖此前已经展示的思考。
@@ -1288,7 +2034,41 @@ class Pipeline:
                 # 起点必须在任何执行或授权等待之前记录；后续审批不会重置计时。
                 tool_started_at = datetime.now(_LOCAL_TZ).isoformat()
                 tool_started_monotonic = time.perf_counter()
-                if call.name not in tool_view.visible_names:
+                effective_tool_name = call.name
+                if call.name == TOOL_DISPATCH_NAME:
+                    dispatch_arguments = resolve_dispatch_arguments(
+                        call.arguments
+                    )
+                    if dispatch_arguments is not None:
+                        effective_tool_name = dispatch_arguments[0]
+                direct_execution_error = ""
+                direct_execution_error_code = ""
+                if (
+                    resolved_tool_schema_policy.mode
+                    is ToolSchemaMode.GENERIC_DISPATCHER
+                    and call.name not in {"tool_search", TOOL_DISPATCH_NAME}
+                ):
+                    # 通用调度模式必须保留统一入口的校验边界，不能因搜索解锁后
+                    # 直接调用目标而绕过参数、风险和允许范围检查。
+                    direct_execution_error = (
+                        "错误：generic_dispatcher 模式必须通过 tool_dispatch "
+                        f"调用工具 '{call.name}'"
+                    )
+                    direct_execution_error_code = "tool_dispatch_required"
+                elif (
+                    resolved_tool_schema_policy.mode
+                    is not ToolSchemaMode.GENERIC_DISPATCHER
+                    and call.name == TOOL_DISPATCH_NAME
+                ):
+                    # 通用调度入口只能由显式能力启用，不能被其他模式动态发现后复用。
+                    direct_execution_error = (
+                        "错误：通用调度工具未在当前 Provider 模式启用"
+                    )
+                    direct_execution_error_code = "tool_dispatch_unavailable"
+                execution_error_code = (
+                    direct_execution_error_code or "tool_not_visible"
+                )
+                if call.name not in tool_view.visible_names or direct_execution_error:
                     # 即使工具不在当前可见集合，也要发出完整生命周期；否则
                     # 前端只会看到模型返回后突然出现的错误结果，无法解释耗时。
                     await append_session_event(
@@ -1323,7 +2103,10 @@ class Pipeline:
                             project_tool_arguments(call.name, call.arguments),
                             tool_started_at,
                         ))
-                    result = normalize_tool_result(f"工具 '{call.name}' 未被当前执行上下文授权")
+                    result = normalize_tool_result(
+                        direct_execution_error
+                        or f"工具 '{call.name}' 未被当前执行上下文授权"
+                    )
                     tool_ended_at = datetime.now(_LOCAL_TZ).isoformat()
                     tool_duration_ms = _elapsed_monotonic_ms(tool_started_monotonic)
                     raw_preview = result.preview()
@@ -1348,7 +2131,7 @@ class Pipeline:
                                 "duration_ms": tool_duration_ms,
                                 "result_kind": result_kind,
                                 "is_truncated": is_truncated,
-                                "error_code": "tool_not_visible",
+                                "error_code": execution_error_code,
                             },
                         )
                     sync_surface_snapshot()
@@ -1365,7 +2148,7 @@ class Pipeline:
                         timing={
                             "result_kind": result_kind,
                             "is_truncated": is_truncated,
-                            "error_code": "tool_not_visible",
+                            "error_code": execution_error_code,
                         },
                     )
                     self._tool_monotonic_starts.get(turn_id, {}).pop(call.id, None)
@@ -1382,7 +2165,7 @@ class Pipeline:
                             tool_duration_ms,
                             result_kind=result_kind,
                             is_truncated=is_truncated,
-                            error_code="tool_not_visible",
+                            error_code=execution_error_code,
                         ))
                     group["calls"].append({
                         "call_id": call.id,
@@ -1396,7 +2179,7 @@ class Pipeline:
                         "duration_ms": tool_duration_ms,
                         "result_kind": result_kind,
                         "is_truncated": is_truncated,
-                        "error_code": "tool_not_visible",
+                        "error_code": execution_error_code,
                     })
                     tools_used.append(call.name)
                     continue
@@ -1448,61 +2231,171 @@ class Pipeline:
                 if turn_skills is not None:
                     # 仅在进程内把当前会话快照传给按需加载工具，不进入模型可伪造的参数面。
                     execution_context["_skills_view"] = turn_skills
-                if call.name == "tool_search":
+                # 调度范围与可见性属于运行时快照，模型只能提供目标参数，
+                # 不能借包装参数扩大工具集合或绕过当前会话风险边界。
+                execution_context["_tool_dispatch_context"] = {
+                    "allowed_tool_names": (
+                        sorted(dispatch_allowed_tool_catalog)
+                        if dispatch_allowed_tool_catalog is not None
+                        else None
+                    ),
+                    "visible_tool_names": sorted(tool_view.visible_names),
+                    "sandbox_mode": (
+                        self._sandbox_guard.policy(message.session_key).mode
+                        if self._sandbox_guard is not None
+                        else ""
+                    ),
+                }
+                execution_context["_generic_dispatch_mode"] = (
+                    resolved_tool_schema_policy.mode
+                    is ToolSchemaMode.GENERIC_DISPATCHER
+                )
+                if effective_tool_name == "tool_search":
                     # 搜索工具需要知道哪些 Schema 已在当前 Turn 可见，但不能
                     # 持有 View 本身，否则状态会重新泄漏到全局工具实例。
                     execution_context["excluded_names"] = set(tool_view.visible_names)
-                    if allowed_tool_catalog is not None:
-                        allowed_tool_catalog = _allowed_tool_names(
-                            self._tools,
-                            project_mcp_tools,
+                    if searchable_tool_catalog is not None:
+                        execution_context["allowed_tool_names"] = set(
+                            searchable_tool_catalog
                         )
-                        execution_context["allowed_tool_names"] = set(allowed_tool_catalog)
-                tool_meta = self._tools.get_metadata(call.name)
+                tool_meta = self._tools.get_metadata(effective_tool_name)
                 mcp_restricted = (
                     self._sandbox_guard is not None
                     and (
-                        (tool_meta is not None and tool_meta.source_type == "mcp")
-                        or call.name == "mcp_add"
+                        (
+                            tool_meta is not None
+                            and (
+                                tool_meta.source_type == "mcp"
+                                or tool_meta.risk == "external-side-effect"
+                            )
+                        )
+                        or effective_tool_name == "mcp_add"
                     )
                     and self._sandbox_guard.policy(message.session_key).mode
                     != "danger-full-access"
                 )
+                target_scope = (
+                    dispatch_allowed_tool_catalog
+                    if (
+                        resolved_tool_schema_policy.mode
+                        is ToolSchemaMode.GENERIC_DISPATCHER
+                        and call.name == TOOL_DISPATCH_NAME
+                    )
+                    else allowed_tool_catalog
+                )
                 tool_scope_restricted = (
-                    allowed_tool_catalog is not None
-                    and call.name not in allowed_tool_catalog
+                    target_scope is not None
+                    and effective_tool_name
+                    not in {"tool_search", TOOL_DISPATCH_NAME}
+                    and effective_tool_name not in target_scope
                 )
                 if tool_scope_restricted:
                     raw_result = "错误：当前项目不能使用此工具"
                 elif mcp_restricted:
-                    raw_result = (
-                        "错误：MCP 子进程属于受信任扩展，当前仅在经过风险确认的"
-                        "完全访问会话中可用"
-                    )
+                    if (
+                        tool_meta is not None
+                        and tool_meta.source_type == "mcp"
+                    ) or effective_tool_name == "mcp_add":
+                        raw_result = (
+                            "错误：MCP 子进程属于受信任扩展，当前仅在经过风险确认的"
+                            "完全访问会话中可用"
+                        )
+                    else:
+                        raw_result = "错误：当前会话不能执行外部副作用工具"
                 else:
                     raw_result = await self._tools.execute(
                         call.name,
                         call.arguments,
                         context=execution_context,
                     )
-                if allowed_tool_catalog is not None and call.name in {"mcp_add", "mcp_remove"}:
+                if (
+                    allowed_tool_catalog is not None
+                    and effective_tool_name in {"mcp_add", "mcp_remove"}
+                ):
                     # MCP 管理工具会在当前 Turn 内增删用户级工具，后续搜索必须
                     # 基于最新目录重新过滤，同时继续排除其他项目来源。
                     allowed_tool_catalog = _allowed_tool_names(
                         self._tools,
                         project_mcp_tools,
                     )
+                    dispatch_allowed_tool_catalog = (
+                        _generic_dispatcher_allowed_names(
+                            self._tools,
+                            allowed_tools,
+                            allowed_tool_catalog,
+                        )
+                    )
+                    if (
+                        resolved_tool_schema_policy.mode
+                        is ToolSchemaMode.GENERIC_DISPATCHER
+                    ):
+                        searchable_tool_catalog = dispatch_allowed_tool_catalog
+                    else:
+                        searchable_tool_catalog = set(
+                            allowed_tool_catalog
+                        ) - {TOOL_DISPATCH_NAME}
+                    if (
+                        resolved_tool_schema_policy.mode
+                        is ToolSchemaMode.ALLOWED_TOOLS
+                    ):
+                        refreshed_plan = (
+                            tool_schema_planner.ensure_schema_names(
+                                self._tools.get_registered_order(
+                                    allowed_tool_catalog
+                                ),
+                                reason="tool_catalog_changed",
+                            )
+                        )
+                        self._remember_tool_schema_plan(
+                            message.session_key,
+                            refreshed_plan,
+                        )
                 result = normalize_tool_result(raw_result)
-                if call.name == "recall_memory" and presentation.complete_memory_tool(call.id, result.text):
+                if (
+                    effective_tool_name == "recall_memory"
+                    and presentation.complete_memory_tool(call.id, result.text)
+                ):
                     await publish_presentation()
-                if call.name == "tool_search":
+                if effective_tool_name == "tool_search":
                     try:
                         payload = json.loads(result.text)
                         unlocked = payload.get("unlocked", [])
                         if isinstance(unlocked, list):
-                            tool_view.unlock(
-                                name for name in unlocked if isinstance(name, str)
+                            allowed_unlocked = [
+                                name
+                                for name in unlocked
+                                if (
+                                    isinstance(name, str)
+                                    and (
+                                        searchable_tool_catalog is None
+                                        or name in searchable_tool_catalog
+                                    )
+                                )
+                            ]
+                            added = tool_view.unlock(
+                                allowed_unlocked
                             )
+                            if added:
+                                # 动态 section 必须立即反映新可见工具；顶层 schema
+                                # 是否变化由 Tool Schema Plan 的显式模式决定。
+                                context.active_tool_names = list(
+                                    tool_view.visible_order
+                                )
+                                context.deferred_tools_hint = (
+                                    _build_deferred_tools_hint(
+                                        self._tools,
+                                        tool_view.visible_names,
+                                        allowed_names=searchable_tool_catalog,
+                                    )
+                                )
+                                updated_plan = tool_schema_planner.update_visible_names(
+                                    tool_view.visible_order,
+                                    reason="tool_search_unlocked",
+                                )
+                                self._remember_tool_schema_plan(
+                                    message.session_key,
+                                    updated_plan,
+                                )
                     except (json.JSONDecodeError, AttributeError):
                         # 搜索结果异常只表示本次没有解锁，原工具结果仍完整交给模型。
                         logger.warning("tool_search 返回了无法解析的结果")
@@ -1610,7 +2503,7 @@ class Pipeline:
                     "exit_code": exit_code,
                     **({"error_code": error_code} if error_code else {}),
                 })
-                tools_used.append(call.name)
+                tools_used.append(effective_tool_name)
                 # 一组内后续工具也可能阻塞或被取消；每完成一个调用就刷新快照，避免丢失已完成结果。
                 snapshot = self._interrupt_snapshots[turn_id]
                 snapshot["tools_used"] = list(dict.fromkeys(tools_used))
@@ -1640,6 +2533,7 @@ class Pipeline:
                 if snapshot is not None:
                     snapshot["tool_chain_partial"] = project_tool_chain([*tool_chain, group])
             tool_chain.append(group)
+            await append_context_delta(iteration)
             await append_session_event(
                 "step/end",
                 iteration=iteration,
@@ -1814,38 +2708,164 @@ class Pipeline:
             return {}
         return dict(value) if isinstance(value, dict) else {}
 
+    def _usage_trajectory_metadata(
+        self,
+        *,
+        session_key: str,
+        turn_id: str,
+        iteration: int,
+        diagnostic: PromptCacheRequestDiagnostics | None,
+        storage_suffix: str,
+    ) -> dict[str, Any]:
+        """生成幂等请求元数据，并维护 compaction 后的有限恢复窗口。"""
+
+        cache_key = (
+            session_key,
+            turn_id,
+            iteration,
+            storage_suffix,
+        )
+        cached = self._usage_trajectory_metadata_cache.get(cache_key)
+        if cached is not None:
+            return dict(cached)
+        guard_state = diagnostic.guard_state if diagnostic is not None else None
+        reason = (
+            diagnostic.invalidation_reason
+            if diagnostic is not None
+            else None
+        )
+        if storage_suffix and iteration == 1:
+            request_kind = "retry"
+        elif storage_suffix:
+            request_kind = "react_retry"
+        elif iteration == 1:
+            request_kind = "main"
+        else:
+            request_kind = "react"
+
+        if reason is CacheInvalidationReason.CACHE_EXPIRED:
+            request_type = "cache_expired"
+        elif reason is CacheInvalidationReason.GENERATION_CHANGED:
+            request_type = "post_compaction"
+            self._post_compaction_recovery_remaining[session_key] = 2
+        elif reason is not None or diagnostic is None:
+            request_type = "cold_start"
+        elif iteration > 1:
+            request_type = "react"
+        elif storage_suffix:
+            request_type = "retry"
+        elif self._post_compaction_recovery_remaining.get(session_key, 0) > 0:
+            request_type = "post_compaction"
+            remaining = self._post_compaction_recovery_remaining[session_key] - 1
+            if remaining > 0:
+                self._post_compaction_recovery_remaining[session_key] = remaining
+            else:
+                self._post_compaction_recovery_remaining.pop(session_key, None)
+        else:
+            request_type = "warm_main"
+
+        metadata = {
+            "turn_id": turn_id,
+            "iteration": max(0, int(iteration)),
+            "provider": guard_state.provider if guard_state is not None else "",
+            "model": guard_state.model if guard_state is not None else "",
+            "wire_api": (
+                guard_state.protocol if guard_state is not None else ""
+            ),
+            "cache_epoch": (
+                diagnostic.epoch_id if diagnostic is not None else ""
+            ),
+            "generation": (
+                guard_state.generation if guard_state is not None else 0
+            ),
+            "request_type": request_type,
+            "request_kind": request_kind,
+            "cold_start": reason is not None,
+            "cache_invalidation_reason": (
+                reason.value if reason is not None else None
+            ),
+        }
+        self._usage_trajectory_metadata_cache[cache_key] = dict(metadata)
+        return metadata
+
+    def _next_usage_storage_suffix(
+        self,
+        *,
+        session_key: str,
+        turn_id: str,
+        iteration: int,
+    ) -> str:
+        """同一 Turn/iteration 的额外 Provider 请求使用稳定子键。"""
+
+        key = (session_key, turn_id, max(1, int(iteration)))
+        attempt = self._usage_request_attempts.get(key, 0) + 1
+        self._usage_request_attempts[key] = attempt
+        return "" if attempt == 1 else f":attempt-{attempt}"
+
     async def _record_session_usage(
         self,
         session_key: str,
         turn_id: str,
         iteration: int,
         response: LLMResponse,
+        request_diagnostic: PromptCacheRequestDiagnostics,
+        *,
+        storage_suffix: str = "",
     ) -> None:
         usage = getattr(response, "usage", None)
-        if not isinstance(usage, ProviderUsage):
-            return
-        await self._record_session_usage_values(session_key, turn_id, iteration, usage)
+        await self._record_session_usage_values(
+            session_key,
+            turn_id,
+            iteration,
+            usage if isinstance(usage, ProviderUsage) else None,
+            request_diagnostic,
+            storage_suffix=storage_suffix,
+        )
 
     async def _record_session_usage_values(
         self,
         session_key: str,
         turn_id: str,
         iteration: int,
-        usage: ProviderUsage,
+        usage: ProviderUsage | None,
+        request_diagnostic: PromptCacheRequestDiagnostics | None,
+        *,
+        storage_suffix: str = "",
     ) -> None:
         """持久化一次模型调用的最新归一化 usage 样本。"""
 
         if self._session_usage_writer is None:
             return
+        storage_turn_id = f"{turn_id}{storage_suffix}"
         values = {
-            "uncached_input_tokens": max(0, int(usage.uncached_input_tokens)),
-            "cache_read_tokens": max(0, int(usage.cache_read_tokens)),
-            "cache_write_tokens": max(0, int(usage.cache_write_tokens)),
-            "output_tokens": max(0, int(usage.output_tokens)),
+            "usage_status": "available" if usage is not None else "unavailable",
+            "uncached_input_tokens": (
+                max(0, int(usage.uncached_input_tokens))
+                if usage is not None else 0
+            ),
+            "cache_read_tokens": (
+                max(0, int(usage.cache_read_tokens))
+                if usage is not None else 0
+            ),
+            "cache_write_tokens": (
+                max(0, int(usage.cache_write_tokens))
+                if usage is not None else 0
+            ),
+            "output_tokens": (
+                max(0, int(usage.output_tokens))
+                if usage is not None else 0
+            ),
+            "metadata": self._usage_trajectory_metadata(
+                session_key=session_key,
+                turn_id=turn_id,
+                iteration=iteration,
+                diagnostic=request_diagnostic,
+                storage_suffix=storage_suffix,
+            ),
         }
         try:
             aggregate = await self._session_usage_writer(
-                session_key, turn_id, iteration, values
+                session_key, storage_turn_id, iteration, values
             )
         except Exception as error:
             # 用量是观测面，持久化故障不能让已经成功的模型响应失败。
@@ -1866,6 +2886,17 @@ class Pipeline:
                     if aggregate.get("cache_hit_rate") is not None else None
                 ),
                 total_output_tokens=int(aggregate.get("total_output_tokens") or 0),
+                request_hit_rate=(
+                    float(aggregate["request_hit_rate"])
+                    if aggregate.get("request_hit_rate") is not None else None
+                ),
+                available_request_count=int(
+                    aggregate.get("available_request_count") or 0
+                ),
+                unavailable_request_count=int(
+                    aggregate.get("unavailable_request_count") or 0
+                ),
+                scenarios=dict(aggregate.get("scenarios") or {}),
             ))
         except Exception:
             logger.exception("广播会话模型用量失败 session=%s", session_key)
@@ -1964,6 +2995,24 @@ def _log_prompt_cache_usage(
     )
 
 
+def _log_prompt_cache_guard(
+    *,
+    session_key: str,
+    iteration: int,
+    epoch_id: str,
+    reason: CacheInvalidationReason | None,
+) -> None:
+    """在发送前留下无敏感 Guard 轨迹，传输失败时仍可定位缓存代际。"""
+
+    logger.info(
+        "prompt_cache_guard: session=%s iteration=%d epoch=%s reason=%s",
+        session_key,
+        iteration,
+        epoch_id,
+        reason.value if reason is not None else "none",
+    )
+
+
 def _provider_pressure_tokens(response: LLMResponse) -> int | None:
     """提取供应商 prompt-side usage；输出 token 不参与上下文压力。"""
 
@@ -1996,6 +3045,70 @@ def _drop_current_surface_suffix(
     return history[:-len(current)]
 
 
+def _fallback_request_snapshot(
+    *,
+    provider: object,
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]],
+    tool_choice: str,
+    max_tokens: int | None = None,
+    prompt_cache_policy: ProviderCachePolicy | None = None,
+) -> ProviderRequestSnapshot:
+    """为未实现观察回调的旧 Provider 构造等价请求域。"""
+
+    extra_body = getattr(provider, "_extra_body", {})
+    properties: dict[str, Any] = {
+        "model": str(getattr(provider, "model", "") or ""),
+        "max_tokens": (
+            max_tokens
+            if max_tokens is not None
+            else getattr(provider, "max_tokens", None)
+        ),
+        "tool_choice": tool_choice,
+    }
+    if isinstance(extra_body, dict) and extra_body:
+        properties["extra_body"] = dict(extra_body)
+    if prompt_cache_policy is not None:
+        properties.update(prompt_cache_policy.safe_request_fields)
+    return ProviderRequestSnapshot(
+        protocol=str(getattr(provider, "wire_api", "") or ""),
+        messages=tuple(deepcopy(messages)),
+        tools=tuple(deepcopy(tools)),
+        properties=properties,
+    )
+
+
+def _request_guard_input(
+    *,
+    snapshot: ProviderRequestSnapshot,
+    provider: object,
+    header: dict[str, Any],
+    generation: int,
+    baseline_reason: CacheInvalidationReason | None,
+    prompt_cache_policy: ProviderCachePolicy | None,
+) -> RequestPrefixGuardInput:
+    """把最终 Provider 快照与业务缓存域合并为 Guard 输入。"""
+
+    cache_policy = (
+        dict(prompt_cache_policy.safe_request_fields)
+        if prompt_cache_policy is not None
+        else {}
+    )
+    return RequestPrefixGuardInput(
+        messages=snapshot.messages,
+        tools=snapshot.tools,
+        properties=dict(snapshot.properties),
+        provider=str(getattr(provider, "provider_name", "") or ""),
+        model=str(getattr(provider, "model", "") or ""),
+        protocol=snapshot.protocol,
+        cache_policy=cache_policy,
+        stable_prefix_hash=str(header.get("stable_prefix_hash") or ""),
+        generation=max(0, int(generation)),
+        baseline_reason=baseline_reason,
+        observed_at=datetime.now(_LOCAL_TZ),
+    )
+
+
 def _request_header_identity(
     provider: object,
     messages: list[dict[str, Any]],
@@ -2003,6 +3116,8 @@ def _request_header_identity(
     *,
     tool_choice: str,
     max_tokens: int | None = None,
+    prompt_cache_policy: ProviderCachePolicy | None = None,
+    tool_schema_plan: ToolSchemaPlan | None = None,
 ) -> dict[str, Any]:
     """提取影响缓存域的 header；正文仍只通过消息哈希诊断。"""
 
@@ -2014,7 +3129,20 @@ def _request_header_identity(
     return {
         "provider": str(getattr(provider, "provider_name", "") or ""),
         "model": str(getattr(provider, "model", "") or ""),
+        # Wire API 是缓存域的一部分；同一模型切换协议必须开启新的诊断 epoch。
+        "wire_api": str(getattr(provider, "wire_api", "") or ""),
+        "prompt_cache_policy": (
+            prompt_cache_policy.safe_request_fields
+            if prompt_cache_policy is not None
+            else {}
+        ),
+        "tool_schema_plan": (
+            tool_schema_plan.cache_identity()
+            if tool_schema_plan is not None
+            else {}
+        ),
         "system": system,
+        "stable_prefix_hash": canonical_header_hash({"system": system}),
         "tools": tools,
         "options": {
             "max_tokens": configured_max_tokens,
@@ -2089,6 +3217,19 @@ def _allowed_tool_names(tools: ToolRegistry, project_mcp_tools: set[str]) -> set
             or name in project_mcp_tools
         )
     }
+
+
+def _generic_dispatcher_allowed_names(
+    tools: ToolRegistry,
+    requested_names: list[str] | None,
+    catalog: set[str] | None,
+) -> set[str] | None:
+    """重新计算消息级允许集合；目录变化不能扩大原始调用范围。"""
+
+    if requested_names is None:
+        return catalog
+    source = catalog if catalog is not None else tools.get_registered_names()
+    return set(requested_names) & source
 
 
 __all__ = ["Pipeline"]

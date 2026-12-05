@@ -6,17 +6,16 @@ from dataclasses import dataclass
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from agent.prompt_block import PromptSectionMeta, PromptSectionRender, SystemPromptBuilder, TurnContext
+from agent.prompt_block import (
+    PromptPlacement,
+    PromptSectionMeta,
+    PromptSectionRender,
+    SystemPromptBuildResult,
+    SystemPromptBuilder,
+    TurnContext,
+)
 
-# 工具、激活 Skill 与检索结果会随本轮变化，必须作为本轮 frame 追加并持久化。
-# 人格、规则、Skill 目录、自我认知、长期记忆和会话环境属于低频变化，
-# 放在 system 前缀里复用；它们变化时只重建一次前缀，频率远低于每轮动态内容。
-_FRAME_SECTIONS = {
-    "deferred_tools_hint",
-    "active_tools",
-    "active_skills",
-    "retrieved_memory",
-}
+# 动态内容的位置由区块自己的 placement 决定，新增 section 不再需要修改集中名称表。
 _FRAME_START = '<system-reminder data-system-context-frame="true">'
 _LOCAL_TZ = ZoneInfo("Asia/Shanghai")
 
@@ -25,6 +24,27 @@ _LOCAL_TZ = ZoneInfo("Asia/Shanghai")
 class PromptAssemblyResult:
     messages: list[dict[str, object]]
     debug_breakdown: list[PromptSectionMeta]
+
+
+@dataclass(slots=True)
+class PreparedPrompt:
+    built: SystemPromptBuildResult
+
+    @property
+    def stable_sections(self) -> list[PromptSectionRender]:
+        return [
+            item
+            for item in self.built.sections
+            if item.placement is not PromptPlacement.TURN_DYNAMIC
+        ]
+
+    @property
+    def dynamic_sections(self) -> list[PromptSectionRender]:
+        return [
+            item
+            for item in self.built.sections
+            if item.placement is PromptPlacement.TURN_DYNAMIC
+        ]
 
 
 def build_context_frame_content(sections: list[PromptSectionRender]) -> str:
@@ -40,20 +60,8 @@ def build_context_frame_content(sections: list[PromptSectionRender]) -> str:
 
 
 class MessageEnvelopeBuilder:
-    def build(self, *, history: list[dict[str, object]], current_message: object, system_prompt: str, context_frame: str, checkpoint_summary: str = "", message_timestamp: datetime | None = None) -> list[dict[str, object]]:
+    def build(self, *, history: list[dict[str, object]], current_message: object, system_prompt: str, context_frame: str, message_timestamp: datetime | None = None) -> list[dict[str, object]]:
         messages: list[dict[str, object]] = [{"role": "system", "content": system_prompt}]
-        if checkpoint_summary.strip():
-            # checkpoint 是动态但稳定的历史投影，放在静态 system 后、原文历史前，
-            # 既避免污染可缓存前缀，也让模型先看到归档摘要再读取 retained history。
-            messages.append({
-                "role": "system",
-                "content": (
-                    "<session-context-compaction>\n"
-                    "以下是已归档历史的上下文摘要；与当前用户原文冲突时以原文为准。\n"
-                    f"{checkpoint_summary.strip()}\n"
-                    "</session-context-compaction>"
-                ),
-            })
         messages.extend(history)
         if context_frame.strip():
             messages.append({"role": "user", "content": context_frame})
@@ -85,20 +93,69 @@ class PromptAssembler:
         self._builder = builder
         self._envelope_builder = envelope_builder
 
-    def assemble(self, *, turn_ctx: TurnContext, history: list[dict[str, object]], current_message: object, message_timestamp: datetime | None = None, disabled_sections: set[str] | None = None) -> PromptAssemblyResult:
-        built = self._builder.build(turn_ctx, disabled_sections=disabled_sections)
-        stable = [item for item in built.sections if item.name not in _FRAME_SECTIONS]
-        dynamic = [item for item in built.sections if item.name in _FRAME_SECTIONS]
+    def prepare(
+        self,
+        *,
+        turn_ctx: TurnContext,
+        disabled_sections: set[str] | None = None,
+    ) -> PreparedPrompt:
+        return PreparedPrompt(
+            self._builder.build(
+                turn_ctx,
+                disabled_sections=disabled_sections,
+            )
+        )
+
+    def assemble_prepared(
+        self,
+        prepared: PreparedPrompt,
+        *,
+        history: list[dict[str, object]],
+        current_message: object,
+        dynamic_sections: list[PromptSectionRender] | None = None,
+        message_timestamp: datetime | None = None,
+    ) -> PromptAssemblyResult:
+        stable = prepared.stable_sections
+        dynamic = (
+            list(dynamic_sections)
+            if dynamic_sections is not None
+            else prepared.dynamic_sections
+        )
         system_prompt = "\n\n---\n\n".join(item.content for item in stable)
         messages = self._envelope_builder.build(
             history=history,
             current_message=current_message,
             system_prompt=system_prompt,
             context_frame=build_context_frame_content(dynamic),
-            checkpoint_summary=turn_ctx.checkpoint_summary,
             message_timestamp=message_timestamp,
         )
-        return PromptAssemblyResult(messages, built.debug_breakdown)
+        return PromptAssemblyResult(messages, prepared.built.debug_breakdown)
+
+    def assemble(
+        self,
+        *,
+        turn_ctx: TurnContext,
+        history: list[dict[str, object]],
+        current_message: object,
+        message_timestamp: datetime | None = None,
+        disabled_sections: set[str] | None = None,
+    ) -> PromptAssemblyResult:
+        prepared = self.prepare(
+            turn_ctx=turn_ctx,
+            disabled_sections=disabled_sections,
+        )
+        return self.assemble_prepared(
+            prepared,
+            history=history,
+            current_message=current_message,
+            message_timestamp=message_timestamp,
+        )
 
 
-__all__ = ["MessageEnvelopeBuilder", "PromptAssembler", "PromptAssemblyResult", "build_context_frame_content"]
+__all__ = [
+    "MessageEnvelopeBuilder",
+    "PreparedPrompt",
+    "PromptAssembler",
+    "PromptAssemblyResult",
+    "build_context_frame_content",
+]

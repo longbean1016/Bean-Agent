@@ -17,7 +17,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 from urllib.parse import urlsplit, urlunsplit
 
 from openai import AsyncOpenAI
@@ -25,6 +25,12 @@ from openai import AsyncOpenAI
 from agent.config_models import LLMConfig, VisionConfig
 from agent.context_budget import estimate_payload_tokens, estimate_tokens
 from agent.model_capabilities import resolve_context_window
+from agent.provider_cache import ProviderCachePolicy
+from agent.tool_schema_plan import (
+    ToolSchemaPlan,
+    ToolSchemaMode,
+    serialize_tool_schemas,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +43,7 @@ _PAYLOAD_SNAPSHOT_SEQ = itertools.count(1)
 StreamDelta = dict[str, str]
 StreamCallback = Callable[[StreamDelta], Awaitable[None]]
 UsageCallback = Callable[["ProviderUsage"], Awaitable[None]]
-RequestObserver = Callable[[list[dict[str, Any]], list[dict[str, Any]]], None]
+RequestObserver = Callable[["ProviderRequestSnapshot"], None]
 
 # 不同 OpenAI 兼容服务返回的错误类型并不统一，因此上下文超限不能只看
 # status_code。这里集中维护已知文本特征，后续 Pipeline 可据此触发历史裁剪。
@@ -132,6 +138,26 @@ class ContextLengthError(Exception):
 
 class ContentSafetyError(Exception):
     """模型供应商因内容安全策略拒绝请求。"""
+
+
+class WireProtocolError(RuntimeError):
+    """Provider 响应无法按选定 Wire API 解释。"""
+
+
+class WireTransportError(RuntimeError):
+    """Provider 传输失败在统一调用边界上的归一化错误。"""
+
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+class RequestPrefixGuardRejected(RuntimeError):
+    """最终请求未延续旧前缀，调用方应先重建完整上下文。"""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(f"Request Prefix Guard 拒绝: {reason}")
+        self.reason = reason
 
 
 class ProviderStrategy:
@@ -463,6 +489,912 @@ class OpenAIReasoningStrategy(ProviderStrategy):
         return super().extract_message(message, content)
 
 
+@dataclass(frozen=True, slots=True)
+class ProviderRequestSnapshot:
+    """协议归一化后的最终请求域，供发送前 Guard 检查。"""
+
+    protocol: str
+    messages: tuple[dict[str, Any], ...]
+    tools: tuple[dict[str, Any], ...]
+    properties: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class WireAPIRequest:
+    """协议 adapter 接收的供应商无关调用请求。"""
+
+    messages: list[dict[str, Any]]
+    tools: list[dict[str, Any]] | None
+    model: str
+    max_tokens: int
+    tool_choice: str | dict[str, Any]
+    extra_body: dict[str, Any]
+    disable_thinking: bool
+    system_prompt: str
+    prompt_cache_policy: ProviderCachePolicy | None
+    tool_schema_plan: ToolSchemaPlan | None
+
+
+@dataclass(frozen=True, slots=True)
+class WireRuntimeOptions:
+    """一次 Wire API 调用共享的传输与诊断边界。"""
+
+    base_url: str
+    request_timeout_s: float
+    stream_idle_timeout_s: float
+    max_retries: int
+    payload_snapshot_enabled: bool
+
+
+class WireAPIAdapter(Protocol):
+    """统一 Wire API 的调用边界。"""
+
+    protocol: str
+
+    async def send(
+        self,
+        *,
+        client: Any,
+        strategy: ProviderStrategy,
+        request: WireAPIRequest,
+        runtime: WireRuntimeOptions,
+        on_content_delta: StreamCallback | None,
+        on_usage: UsageCallback | None,
+        on_request: RequestObserver | None,
+    ) -> LLMResponse: ...
+
+
+class ChatCompletionsWireAdapter:
+    """把统一调用转换为 Chat Completions 请求并归一化响应。"""
+
+    protocol = "chat_completions"
+
+    async def send(
+        self,
+        *,
+        client: Any,
+        strategy: ProviderStrategy,
+        request: WireAPIRequest,
+        runtime: WireRuntimeOptions,
+        on_content_delta: StreamCallback | None,
+        on_usage: UsageCallback | None,
+        on_request: RequestObserver | None,
+    ) -> LLMResponse:
+        # 只复制外层消息列表；供应商策略会逐条复制，避免污染 Session 历史。
+        full_messages = list(request.messages)
+        already_has_system = bool(
+            full_messages and full_messages[0].get("role") == "system"
+        )
+        if request.system_prompt and not already_has_system:
+            full_messages = [
+                {"role": "system", "content": request.system_prompt},
+                *full_messages,
+            ]
+
+        # 供应商看到的前缀从 system 合并和消息规范化之后开始。
+        full_messages = _merge_leading_system_messages(full_messages)
+        full_messages = strategy.normalize_messages(full_messages)
+
+        wire_request: dict[str, Any] = {
+            "model": request.model,
+            "max_tokens": request.max_tokens,
+            "messages": full_messages,
+        }
+        if request.tools:
+            wire_request["tools"] = request.tools
+            wire_request["tool_choice"] = request.tool_choice
+
+        wire_request = strategy.build_request(
+            wire_request,
+            # 缓存字段只能由能力策略生成；配置里的同名字段不能绕过能力门控。
+            _without_provider_cache_fields(request.extra_body),
+            model_id=request.model,
+            disable_thinking=request.disable_thinking,
+        )
+        if request.prompt_cache_policy is not None:
+            wire_request.update(
+                request.prompt_cache_policy.safe_request_fields
+            )
+        if (
+            request.tool_schema_plan is not None
+            and request.tool_schema_plan.mode is ToolSchemaMode.ALLOWED_TOOLS
+            and request.tool_schema_plan.allowed_tools_field == "allowed_tools"
+        ):
+            extra_body = dict(wire_request.get("extra_body") or {})
+            extra_body["allowed_tools"] = list(
+                request.tool_schema_plan.allowed_names
+            )
+            wire_request["extra_body"] = extra_body
+        final_request = (
+            strategy.prepare_stream_request(wire_request)
+            if on_content_delta is not None
+            else wire_request
+        )
+        if on_request is not None:
+            try:
+                # 该观察点必须位于全部协议归一化之后，Guard 才能检查真实 payload。
+                on_request(ProviderRequestSnapshot(
+                    protocol=self.protocol,
+                    messages=tuple(final_request["messages"]),
+                    tools=tuple(final_request.get("tools") or []),
+                    properties={
+                        key: value
+                        for key, value in final_request.items()
+                        if key not in {"messages", "tools"}
+                    },
+                ))
+            except RequestPrefixGuardRejected:
+                raise
+            except Exception as error:
+                # 诊断回调不能改变模型请求结果。
+                logger.warning("LLM 请求诊断回调失败 error=%s", error)
+
+        if on_content_delta is not None:
+            return await self._chat_streaming(
+                client=client,
+                request=final_request,
+                strategy=strategy,
+                runtime=runtime,
+                on_content_delta=on_content_delta,
+                on_usage=on_usage,
+            )
+        return await self._chat_non_streaming(
+            client=client,
+            request=final_request,
+            strategy=strategy,
+            runtime=runtime,
+            on_usage=on_usage,
+        )
+
+    async def _chat_non_streaming(
+        self,
+        *,
+        client: Any,
+        request: dict[str, Any],
+        strategy: ProviderStrategy,
+        runtime: WireRuntimeOptions,
+        on_usage: UsageCallback | None,
+    ) -> LLMResponse:
+        """请求并解析单个 Chat Completion 响应。"""
+
+        response = await self._create_with_retry(
+            client=client,
+            request=request,
+            runtime=runtime,
+        )
+        usage = _extract_provider_usage(_get_field(response, "usage"))
+        await self._notify_usage(on_usage, usage)
+
+        choices = _get_field(response, "choices") or []
+        if not choices:
+            raise WireProtocolError("LLM 响应不包含 choices")
+        message = _get_field(choices[0], "message")
+        if message is None:
+            raise WireProtocolError("LLM 响应不包含 message")
+
+        tool_calls = _parse_tool_calls(_get_field(message, "tool_calls") or [])
+        content, thinking, provider_fields = strategy.extract_message(
+            message,
+            _optional_text(_get_field(message, "content")),
+        )
+        if tool_calls:
+            provider_fields = strategy.provider_fields_for_tool_call(
+                provider_fields, request
+            )
+        return LLMResponse(
+            content=content,
+            tool_calls=tool_calls,
+            thinking=thinking,
+            cache_prompt_tokens=(usage.prompt_tokens_total if usage else None),
+            cache_hit_tokens=(usage.cache_read_tokens if usage else None),
+            usage=usage,
+            provider_fields=provider_fields,
+        )
+
+    async def _chat_streaming(
+        self,
+        *,
+        client: Any,
+        request: dict[str, Any],
+        strategy: ProviderStrategy,
+        runtime: WireRuntimeOptions,
+        on_content_delta: StreamCallback,
+        on_usage: UsageCallback | None,
+    ) -> LLMResponse:
+        """消费流式 chunk，并聚合为与非流式路径一致的结果。"""
+
+        stream = await self._create_with_retry(
+            client=client,
+            request=request,
+            runtime=runtime,
+        )
+        stream_iterator = aiter(stream)
+        content_parts: list[str] = []
+        thinking_parts: list[str] = []
+        tool_call_chunks: dict[int, dict[str, str]] = {}
+        tool_call_seen = False
+        usage: ProviderUsage | None = None
+
+        while True:
+            try:
+                chunk = await asyncio.wait_for(
+                    anext(stream_iterator), timeout=runtime.stream_idle_timeout_s
+                )
+            except StopAsyncIteration:
+                break
+
+            chunk_usage = _extract_provider_usage(_get_field(chunk, "usage"))
+            if chunk_usage is not None:
+                usage = chunk_usage
+                await self._notify_usage(on_usage, chunk_usage)
+
+            choices = _get_field(chunk, "choices") or []
+            if not choices:
+                continue
+            delta = _get_field(choices[0], "delta")
+            if delta is None:
+                continue
+
+            thinking_piece = _optional_text(_get_field(delta, "reasoning_content"))
+            if thinking_piece:
+                thinking_parts.append(thinking_piece)
+                if not tool_call_seen:
+                    await on_content_delta({"thinking_delta": thinking_piece})
+
+            for tool_delta in _iter_tool_call_deltas(delta):
+                tool_call_seen = True
+                index = int(tool_delta["index"])
+                slot = tool_call_chunks.setdefault(index, {})
+                for key in ("id", "name", "arguments"):
+                    piece = str(tool_delta[key])
+                    if piece:
+                        slot[key] = slot.get(key, "") + piece
+
+            content_piece = _optional_text(_get_field(delta, "content"))
+            if content_piece:
+                content_parts.append(content_piece)
+                if not tool_call_seen:
+                    await on_content_delta({"content_delta": content_piece})
+
+        tool_calls = [
+            ToolCall(
+                id=item.get("id", ""),
+                name=item.get("name", ""),
+                arguments=_parse_arguments(item.get("arguments", "") or "{}"),
+            )
+            for index in sorted(tool_call_chunks)
+            for item in [tool_call_chunks[index]]
+        ]
+        content = "".join(content_parts).strip() or None
+        thinking = "".join(thinking_parts).strip() or None
+        content, parsed_thinking, provider_fields = strategy.extract_message(
+            {"reasoning_content": thinking} if thinking is not None else {},
+            content,
+        )
+        thinking = parsed_thinking if parsed_thinking is not None else thinking
+        if tool_calls:
+            provider_fields = strategy.provider_fields_for_tool_call(
+                provider_fields, request
+            )
+        return LLMResponse(
+            content=content,
+            tool_calls=tool_calls,
+            thinking=thinking,
+            cache_prompt_tokens=(usage.prompt_tokens_total if usage else None),
+            cache_hit_tokens=(usage.cache_read_tokens if usage else None),
+            usage=usage,
+            provider_fields=provider_fields,
+        )
+
+    @staticmethod
+    async def _notify_usage(
+        callback: UsageCallback | None,
+        usage: ProviderUsage | None,
+    ) -> None:
+        if callback is None or usage is None:
+            return
+        try:
+            await callback(usage)
+        except Exception as error:
+            logger.warning("Provider usage 观察回调失败 error=%s", error)
+
+    async def _create_with_retry(
+        self,
+        *,
+        client: Any,
+        request: dict[str, Any],
+        runtime: WireRuntimeOptions,
+    ) -> Any:
+        return await _create_response_with_retry(
+            request=request,
+            runtime=runtime,
+            create=lambda: client.chat.completions.create(**request),
+        )
+
+
+class ResponsesWireAdapter:
+    """使用完整类型化 input 调用 Responses，不依赖服务端响应延续。"""
+
+    protocol = "responses"
+
+    async def send(
+        self,
+        *,
+        client: Any,
+        strategy: ProviderStrategy,
+        request: WireAPIRequest,
+        runtime: WireRuntimeOptions,
+        on_content_delta: StreamCallback | None,
+        on_usage: UsageCallback | None,
+        on_request: RequestObserver | None,
+    ) -> LLMResponse:
+        # 首期始终发送完整 input；本地持久化历史是恢复事实源，服务端响应延续默认关闭。
+        merged_messages = list(request.messages)
+        if request.system_prompt and not (
+            merged_messages and merged_messages[0].get("role") == "system"
+        ):
+            merged_messages.insert(
+                0,
+                {"role": "system", "content": request.system_prompt},
+            )
+        merged_messages = _merge_leading_system_messages(merged_messages)
+        instructions, input_items = _responses_input_items(merged_messages)
+        converted_tools = _responses_tools(request.tools or [])
+
+        body = _responses_extra_body(
+            strategy,
+            request.extra_body,
+            model_id=request.model,
+            disable_thinking=request.disable_thinking,
+        )
+        body.update({
+            "model": request.model,
+            "input": input_items,
+            "max_output_tokens": request.max_tokens,
+        })
+        if instructions:
+            body["instructions"] = instructions
+        if converted_tools:
+            body["tools"] = converted_tools
+            body["tool_choice"] = _responses_tool_choice(request.tool_choice)
+        if request.prompt_cache_policy is not None:
+            body.update(request.prompt_cache_policy.safe_request_fields)
+        if (
+            request.tool_schema_plan is not None
+            and request.tool_schema_plan.mode is ToolSchemaMode.ALLOWED_TOOLS
+            and request.tool_schema_plan.allowed_tools_field == "allowed_tools"
+        ):
+            extra_body = dict(body.get("extra_body") or {})
+            extra_body["allowed_tools"] = list(
+                request.tool_schema_plan.allowed_names
+            )
+            body["extra_body"] = extra_body
+
+        final_body = (
+            {**body, "stream": True}
+            if on_content_delta is not None
+            else body
+        )
+        if on_request is not None:
+            try:
+                observed = (
+                    [{"role": "system", "content": instructions}]
+                    if instructions else []
+                )
+                observed.extend(input_items)
+                on_request(ProviderRequestSnapshot(
+                    protocol=self.protocol,
+                    messages=tuple(observed),
+                    tools=tuple(converted_tools),
+                    properties={
+                        key: value
+                        for key, value in final_body.items()
+                        if key not in {"instructions", "input", "tools"}
+                    },
+                ))
+            except RequestPrefixGuardRejected:
+                raise
+            except Exception as error:
+                # 诊断失败不能改变真实模型请求。
+                logger.warning("LLM 请求诊断回调失败 error=%s", error)
+
+        if on_content_delta is not None:
+            return await self._stream(
+                client=client,
+                body=final_body,
+                runtime=runtime,
+                on_content_delta=on_content_delta,
+                on_usage=on_usage,
+            )
+        response = await _create_response_with_retry(
+            request=final_body,
+            runtime=runtime,
+            create=lambda: client.responses.create(**final_body),
+        )
+        usage = _extract_responses_usage(_get_field(response, "usage"))
+        await ChatCompletionsWireAdapter._notify_usage(on_usage, usage)
+        status = str(_get_field(response, "status") or "")
+        if status == "failed":
+            raise _responses_response_error(response)
+        if status == "incomplete":
+            raise _responses_incomplete_error(response)
+        output = _get_field(response, "output")
+        if not isinstance(output, list):
+            raise WireProtocolError("Responses 响应不包含 output 列表")
+        return _parse_responses_output(output, usage)
+
+    async def _stream(
+        self,
+        *,
+        client: Any,
+        body: dict[str, Any],
+        runtime: WireRuntimeOptions,
+        on_content_delta: StreamCallback,
+        on_usage: UsageCallback | None,
+    ) -> LLMResponse:
+        stream = await _create_response_with_retry(
+            request=body,
+            runtime=runtime,
+            create=lambda: client.responses.create(**body),
+        )
+        iterator = aiter(stream)
+        content_parts: list[str] = []
+        thinking_parts: list[str] = []
+        tool_arguments: dict[str, str] = {}
+        completed_items: list[Any] = []
+        usage: ProviderUsage | None = None
+        completed_output: list[Any] | None = None
+        completed = False
+
+        while True:
+            try:
+                event = await asyncio.wait_for(
+                    anext(iterator),
+                    timeout=runtime.stream_idle_timeout_s,
+                )
+            except StopAsyncIteration:
+                break
+
+            event_type = str(_get_field(event, "type") or "")
+            if event_type in {"error", "response.failed"}:
+                raise _responses_event_error(event)
+            if event_type in {
+                "response.output_text.delta",
+                "response.refusal.delta",
+            }:
+                delta = _optional_text(_get_field(event, "delta")) or ""
+                if delta:
+                    content_parts.append(delta)
+                    await on_content_delta({"content_delta": delta})
+                continue
+            if event_type in {
+                "response.reasoning_summary_text.delta",
+                "response.reasoning_text.delta",
+            }:
+                delta = _optional_text(_get_field(event, "delta")) or ""
+                if delta:
+                    thinking_parts.append(delta)
+                    await on_content_delta({"thinking_delta": delta})
+                continue
+            if event_type == "response.function_call_arguments.delta":
+                item_id = str(_get_field(event, "item_id") or "")
+                piece = str(_get_field(event, "delta") or "")
+                if item_id and piece:
+                    tool_arguments[item_id] = (
+                        tool_arguments.get(item_id, "") + piece
+                    )
+                continue
+            if event_type == "response.output_item.done":
+                item = _get_field(event, "item")
+                if item is not None:
+                    completed_items.append(item)
+                continue
+            if event_type == "response.completed":
+                completed = True
+                response = _get_field(event, "response")
+                usage = _extract_responses_usage(_get_field(response, "usage"))
+                await ChatCompletionsWireAdapter._notify_usage(on_usage, usage)
+                output = _get_field(response, "output")
+                if isinstance(output, list):
+                    completed_output = output
+                continue
+            if event_type == "response.incomplete":
+                response = _get_field(event, "response")
+                usage = _extract_responses_usage(_get_field(response, "usage"))
+                await ChatCompletionsWireAdapter._notify_usage(on_usage, usage)
+                raise _responses_incomplete_error(response)
+
+        if not completed:
+            # 只有 completed 事件能证明完整响应；连接提前结束不能触发工具副作用。
+            raise WireProtocolError("Responses 流在 completed 事件前结束")
+
+        if completed_output is not None:
+            parsed = _parse_responses_output(completed_output, usage)
+            if not parsed.content and content_parts:
+                parsed.content = "".join(content_parts).strip() or None
+            return parsed
+
+        tool_calls: list[ToolCall] = []
+        for item in completed_items:
+            if str(_get_field(item, "type") or "") != "function_call":
+                continue
+            item_id = str(_get_field(item, "id") or "")
+            tool_calls.append(_parse_responses_function_call(
+                item,
+                fallback_arguments=tool_arguments.get(item_id, "{}"),
+            ))
+
+        content = "".join(content_parts).strip() or None
+        thinking = "".join(thinking_parts).strip() or None
+        if content is None and thinking is None and not tool_calls:
+            raise WireProtocolError("Responses 流未返回可用输出")
+        return LLMResponse(
+            content=content,
+            tool_calls=tool_calls,
+            thinking=thinking,
+            cache_prompt_tokens=(usage.prompt_tokens_total if usage else None),
+            cache_hit_tokens=(usage.cache_read_tokens if usage else None),
+            usage=usage,
+        )
+
+
+def _responses_input_items(
+    messages: list[dict[str, Any]],
+) -> tuple[str, list[dict[str, Any]]]:
+    """把统一消息投影为 Responses 的完整 input item 序列。"""
+
+    instructions: list[str] = []
+    items: list[dict[str, Any]] = []
+    # 只有开头的稳定 system/developer 内容可提升到 instructions；后续 developer
+    # 更新必须保留在原位置，避免把追加内容搬到最前方并重写旧前缀。
+    leading = True
+    for message in messages:
+        role = str(message.get("role") or "")
+        content = message.get("content")
+        if (
+            leading
+            and role in {"system", "developer"}
+            and isinstance(content, str)
+        ):
+            instructions.append(content)
+            continue
+        leading = False
+        if role in {"user", "developer"}:
+            items.append({
+                "role": role,
+                "content": _responses_message_content(content),
+            })
+            continue
+        if role == "assistant":
+            text = _optional_text(content)
+            if text:
+                items.append({"role": "assistant", "content": text})
+            for call in message.get("tool_calls") or []:
+                function = dict(_get_field(call, "function") or {})
+                items.append({
+                    "type": "function_call",
+                    "call_id": str(
+                        _get_field(call, "id")
+                        or _get_field(call, "call_id")
+                        or ""
+                    ),
+                    "name": str(function.get("name") or ""),
+                    "arguments": str(function.get("arguments") or "{}"),
+                })
+            continue
+        if role == "tool":
+            items.append({
+                "type": "function_call_output",
+                "call_id": str(message.get("tool_call_id") or ""),
+                "output": str(content or ""),
+            })
+            continue
+        raise WireProtocolError(f"Responses 不支持消息 role: {role or '<empty>'}")
+    return "\n\n".join(part for part in instructions if part), items
+
+
+def _responses_message_content(content: object) -> str | list[dict[str, Any]]:
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return str(content or "")
+    converted: list[dict[str, Any]] = []
+    for block in content:
+        if not isinstance(block, dict):
+            continue
+        block_type = str(block.get("type") or "")
+        if block_type in {"text", "input_text"}:
+            converted.append({
+                "type": "input_text",
+                "text": str(block.get("text") or ""),
+            })
+            continue
+        if block_type in {"image_url", "input_image"}:
+            # detail 参与请求序列和 Provider 缓存域，必须保留而不是补默认值覆盖。
+            image = block.get("image_url")
+            image_url = image.get("url") if isinstance(image, dict) else image
+            detail = (
+                image.get("detail")
+                if isinstance(image, dict)
+                else block.get("detail")
+            )
+            converted.append({
+                "type": "input_image",
+                "image_url": str(image_url or ""),
+                "detail": str(detail or "auto"),
+            })
+            continue
+        raise WireProtocolError(f"Responses 不支持内容类型: {block_type}")
+    return converted
+
+
+def _responses_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return serialize_tool_schemas(tools, protocol="responses")
+
+
+def _responses_tool_choice(
+    tool_choice: str | dict[str, Any],
+) -> str | dict[str, Any]:
+    """把 Chat Completions 的命名函数选择转换为 Responses 顶层形式。"""
+
+    if not isinstance(tool_choice, dict):
+        return tool_choice
+    function = tool_choice.get("function")
+    if isinstance(function, dict):
+        return {
+            "type": "function",
+            "name": str(function.get("name") or ""),
+        }
+    return dict(tool_choice)
+
+
+def _responses_extra_body(
+    strategy: ProviderStrategy,
+    extra_body: dict[str, Any],
+    *,
+    model_id: str,
+    disable_thinking: bool,
+) -> dict[str, Any]:
+    body = _without_provider_cache_fields(extra_body)
+    effort = body.pop("reasoning_effort", None)
+    _drop_thinking_keys(body)
+    # 服务端响应延续是独立能力位；首期始终依赖完整本地 input。
+    body.pop("previous_response_id", None)
+    if not disable_thinking and effort:
+        normalized = strategy.normalize_effort(model_id, str(effort))
+        if normalized:
+            body["reasoning"] = {"effort": normalized}
+    return body
+
+
+def _without_provider_cache_fields(fields: dict[str, Any]) -> dict[str, Any]:
+    """剥离未受能力策略批准的缓存字段，避免兼容参数静默进入协议。"""
+
+    return {
+        key: value
+        for key, value in fields.items()
+        if key not in {
+            "prompt_cache_key",
+            "prompt_cache_retention",
+            "cache_control",
+            "allowed_tools",
+            "previous_response_id",
+        }
+    }
+
+
+def _extract_responses_usage(usage: Any) -> ProviderUsage | None:
+    """Responses 的 cached/write token 是 input token 的明细子集。"""
+
+    if usage is None:
+        return None
+    input_tokens = _coerce_int(_get_field(usage, "input_tokens"))
+    details = _get_field(usage, "input_tokens_details")
+    read = _coerce_int(_get_field(details, "cached_tokens")) or 0
+    write = _coerce_int(_get_field(details, "cache_write_tokens")) or 0
+    output = _coerce_int(_get_field(usage, "output_tokens")) or 0
+    if input_tokens is None:
+        return None
+    total = max(0, input_tokens)
+    return ProviderUsage(
+        uncached_input_tokens=max(0, total - read - write),
+        cache_read_tokens=max(0, read),
+        cache_write_tokens=max(0, write),
+        output_tokens=max(0, output),
+        prompt_tokens_total=total,
+    )
+
+
+def _parse_responses_output(
+    output: list[Any],
+    usage: ProviderUsage | None,
+) -> LLMResponse:
+    """按 item 类型合并文本、推理和函数调用，未知 item 不算成功输出。"""
+
+    content_parts: list[str] = []
+    thinking_parts: list[str] = []
+    tool_calls: list[ToolCall] = []
+    recognized = False
+    for item in output:
+        item_type = str(_get_field(item, "type") or "")
+        if item_type == "message":
+            recognized = True
+            for block in _get_field(item, "content") or []:
+                block_type = str(_get_field(block, "type") or "")
+                text = _get_field(block, "text")
+                if block_type == "output_text" and text is not None:
+                    content_parts.append(str(text))
+                elif block_type == "refusal":
+                    refusal = _get_field(block, "refusal")
+                    if refusal is not None:
+                        content_parts.append(str(refusal))
+            continue
+        if item_type == "function_call":
+            recognized = True
+            tool_calls.append(_parse_responses_function_call(item))
+            continue
+        if item_type == "reasoning":
+            recognized = True
+            for part in _get_field(item, "summary") or []:
+                text = _get_field(part, "text")
+                if text is not None:
+                    thinking_parts.append(str(text))
+            for part in _get_field(item, "content") or []:
+                text = _get_field(part, "text")
+                if text is not None:
+                    thinking_parts.append(str(text))
+    if not recognized:
+        raise WireProtocolError("Responses 响应不包含可用 output item")
+    return LLMResponse(
+        content="".join(content_parts).strip() or None,
+        tool_calls=tool_calls,
+        thinking="".join(thinking_parts).strip() or None,
+        cache_prompt_tokens=(usage.prompt_tokens_total if usage else None),
+        cache_hit_tokens=(usage.cache_read_tokens if usage else None),
+        usage=usage,
+    )
+
+
+def _responses_event_error(event: Any) -> Exception:
+    error = _get_field(event, "error")
+    if error is None:
+        error = _get_field(_get_field(event, "response"), "error")
+    code = str(_get_field(error, "code") or "")
+    message = str(_get_field(error, "message") or "")
+    return _responses_error(
+        code=code,
+        message=message,
+        fallback="Responses 请求失败",
+    )
+
+
+def _responses_response_error(response: Any) -> Exception:
+    error = _get_field(response, "error")
+    return _responses_error(
+        code=str(_get_field(error, "code") or ""),
+        message=str(_get_field(error, "message") or ""),
+        fallback="Responses 请求失败",
+    )
+
+
+def _responses_incomplete_error(response: Any) -> Exception:
+    details = _get_field(response, "incomplete_details")
+    reason = str(_get_field(details, "reason") or "")
+    if reason == "content_filter":
+        return ContentSafetyError(reason)
+    return WireProtocolError(f"Responses 响应未完整生成: {reason or 'unknown'}")
+
+
+def _responses_error(
+    *,
+    code: str,
+    message: str,
+    fallback: str,
+) -> Exception:
+    text = f"{code} {message}".strip() or fallback
+    lowered = text.lower()
+    if any(keyword in lowered for keyword in _CONTEXT_LENGTH_KEYWORDS):
+        return ContextLengthError(message or text)
+    if any(item in text for item in _SAFETY_ERROR_CODES):
+        return ContentSafetyError(message or text)
+    return WireProtocolError(text)
+
+
+def _parse_responses_function_call(
+    item: Any,
+    *,
+    fallback_arguments: str = "{}",
+) -> ToolCall:
+    arguments = _optional_text(_get_field(item, "arguments"))
+    return ToolCall(
+        id=str(_get_field(item, "call_id") or ""),
+        name=str(_get_field(item, "name") or ""),
+        arguments=_parse_arguments(arguments or fallback_arguments),
+    )
+
+
+async def _create_response_with_retry(
+    *,
+    request: dict[str, Any],
+    runtime: WireRuntimeOptions,
+    create: Callable[[], Awaitable[Any]],
+) -> Any:
+    """在同一 Wire API 内有限重试，错误结果绝不触发协议切换。"""
+
+    _save_llm_payload_snapshot(
+        request,
+        enabled=runtime.payload_snapshot_enabled,
+    )
+    last_error: Exception | None = None
+    for attempt in range(runtime.max_retries + 1):
+        try:
+            return await asyncio.wait_for(
+                create(),
+                timeout=runtime.request_timeout_s,
+            )
+        except Exception as error:
+            last_error = error
+            logger.warning(
+                "LLM 请求失败 model=%s stream=%s base_url=%s tools=%d error=%s",
+                request.get("model"),
+                bool(request.get("stream")),
+                runtime.base_url,
+                len(request.get("tools") or []),
+                type(error).__name__,
+            )
+            if _is_safety_error(error):
+                raise ContentSafetyError(str(error)) from error
+            if _is_context_length_error(error):
+                raise ContextLengthError(str(error)) from error
+            exhausted = attempt >= runtime.max_retries
+            if exhausted or not _is_retryable(error):
+                raise WireTransportError(
+                    str(error),
+                    status_code=getattr(error, "status_code", None),
+                ) from error
+            wait_seconds = min(8.0, 1.0 * (2**attempt))
+            logger.warning(
+                "LLM 请求暂时失败，将重试 attempt=%d/%d wait=%.1fs error=%s",
+                attempt + 1,
+                runtime.max_retries + 1,
+                wait_seconds,
+                type(error).__name__,
+            )
+            await asyncio.sleep(wait_seconds)
+    raise RuntimeError("LLM 请求在未返回结果的情况下结束") from last_error
+
+
+def _is_context_length_error(error: Exception) -> bool:
+    text = str(error).lower()
+    return any(keyword in text for keyword in _CONTEXT_LENGTH_KEYWORDS)
+
+
+def _is_safety_error(error: Exception) -> bool:
+    text = str(error)
+    return any(code in text for code in _SAFETY_ERROR_CODES)
+
+
+def _is_retryable(error: Exception) -> bool:
+    if isinstance(error, (TimeoutError, asyncio.TimeoutError)):
+        return True
+    if getattr(error, "status_code", None) in _RETRYABLE_STATUS_CODES:
+        return True
+    text = str(error).lower()
+    return any(keyword in text for keyword in _RETRYABLE_KEYWORDS)
+
+
+_WIRE_ADAPTERS: dict[str, type[WireAPIAdapter]] = {
+    ChatCompletionsWireAdapter.protocol: ChatCompletionsWireAdapter,
+    ResponsesWireAdapter.protocol: ResponsesWireAdapter,
+}
+
+
+def supported_wire_apis() -> tuple[str, ...]:
+    """返回当前运行时明确支持的 Wire API，不做名称或 URL 推断。"""
+
+    return tuple(_WIRE_ADAPTERS)
+
+
 class LLMProvider:
     """封装 OpenAI Chat Completions 兼容接口。
 
@@ -480,6 +1412,7 @@ class LLMProvider:
         max_retries: int = 1,
         force_disable_thinking: bool = False,
         payload_snapshot_enabled: bool | None = None,
+        wire_api: str = "chat_completions",
     ) -> None:
         """使用注入的配置创建客户端，不在模块内读取 TOML 或环境变量。"""
 
@@ -504,6 +1437,11 @@ class LLMProvider:
         self._extra_body = dict(config.extra_body)
         self._strategy = strategy
         self._runtime_id_override = str(runtime_id or "")
+        self._wire_api = str(wire_api or "").strip()
+        adapter_type = _WIRE_ADAPTERS.get(self._wire_api)
+        self._wire_adapter: WireAPIAdapter | None = (
+            adapter_type() if adapter_type is not None else None
+        )
 
         # request_timeout 限制“创建请求/获取响应”的等待时间；stream idle
         # timeout 限制流建立后相邻两个 chunk 之间的等待时间，两者含义不同。
@@ -541,6 +1479,12 @@ class LLMProvider:
         """返回模型、服务商和容量组成的稳定计量身份。"""
 
         return self._runtime_id_override or f"{self._provider_name}:{self._model}:{self._context_window}"
+
+    @property
+    def wire_api(self) -> str:
+        """返回启动时冻结的 Wire API 选择。"""
+
+        return self._wire_api
 
     @property
     def max_tokens(self) -> int:
@@ -588,6 +1532,8 @@ class LLMProvider:
         on_content_delta: StreamCallback | None = None,
         on_usage: UsageCallback | None = None,
         on_request: RequestObserver | None = None,
+        prompt_cache_policy: ProviderCachePolicy | None = None,
+        tool_schema_plan: ToolSchemaPlan | None = None,
     ) -> LLMResponse:
         """调用模型；传入增量回调时使用流式接口，否则返回普通响应。
 
@@ -595,66 +1541,54 @@ class LLMProvider:
         未覆盖时使用 ``LLMConfig`` 中的主模型参数。
         """
 
-        # 只复制外层列表；策略会逐条复制消息，避免污染 Session 历史。
         selected_model = model or self._model
-        # 页面设置生成的 Provider 固定使用显式适配器；仅 legacy TOML 继续
-        # 使用文本特征推断，避免第三方网关因 URL 不含厂商名而选错协议。
         strategy = self._strategy or _select_provider_strategy(
             provider_name=self._provider_name,
             base_url=self._base_url,
             model=selected_model,
         )
-
-        full_messages = list(messages)
-        already_has_system = bool(
-            full_messages and full_messages[0].get("role") == "system"
-        )
-        if self._system_prompt and not already_has_system:
-            full_messages = [
-                {"role": "system", "content": self._system_prompt},
-                *full_messages,
-            ]
-
-        # 多个 system 消息会改变供应商兼容性和 Prompt Cache 前缀，统一合并。
-        full_messages = _merge_leading_system_messages(full_messages)
-        full_messages = strategy.normalize_messages(full_messages)
-
-        request: dict[str, Any] = {
-            "model": selected_model,
-            "max_tokens": max_tokens if max_tokens is not None else self._max_tokens,
-            "messages": full_messages,
-        }
-        if tools:
-            request["tools"] = tools
-            request["tool_choice"] = tool_choice
-
-        # 合并顺序为全局配置 < 单次调用。使用浅拷贝足以保护顶层键；策略只
-        # 替换 thinking 字典，不修改调用方传入的嵌套对象。
         merged_extra_body = dict(self._extra_body)
         if extra_body:
             merged_extra_body.update(extra_body)
-        request = strategy.build_request(
-            request,
-            merged_extra_body,
-            model_id=selected_model,
-            disable_thinking=self._force_disable_thinking or disable_thinking,
+        adapter = self._wire_adapter
+        if adapter is None:
+            raise ValueError(f"不支持的 Wire API: {self._wire_api or '<empty>'}")
+        if (
+            prompt_cache_policy is not None
+            and prompt_cache_policy.protocol
+            and prompt_cache_policy.protocol != self._wire_api
+        ):
+            raise ValueError("Provider Cache Policy 与 Wire API 不匹配")
+        return await adapter.send(
+            client=self._client,
+            strategy=strategy,
+            request=WireAPIRequest(
+                messages=list(messages),
+                tools=tools,
+                model=selected_model,
+                max_tokens=(
+                    max_tokens if max_tokens is not None else self._max_tokens
+                ),
+                tool_choice=tool_choice,
+                extra_body=merged_extra_body,
+                disable_thinking=(
+                    self._force_disable_thinking or disable_thinking
+                ),
+                system_prompt=self._system_prompt,
+                prompt_cache_policy=prompt_cache_policy,
+                tool_schema_plan=tool_schema_plan,
+            ),
+            runtime=WireRuntimeOptions(
+                base_url=self._base_url,
+                request_timeout_s=self._request_timeout_s,
+                stream_idle_timeout_s=self._stream_idle_timeout_s,
+                max_retries=self._max_retries,
+                payload_snapshot_enabled=self._payload_snapshot_enabled,
+            ),
+            on_content_delta=on_content_delta,
+            on_usage=on_usage,
+            on_request=on_request,
         )
-        if on_request is not None:
-            try:
-                # 观察点位于所有 system 合并和供应商消息规范化之后，记录的才是
-                # 实际发送给 Provider 的模型输入，而不是上游临时对象。
-                on_request(
-                    list(request["messages"]),
-                    list(request.get("tools") or []),
-                )
-            except Exception as error:
-                # 诊断回调不能改变模型请求结果；调用方会在返回后使用逻辑请求
-                # 作为降级观测值，避免第三方诊断插件阻断对话。
-                logger.warning("LLM 请求诊断回调失败 error=%s", error)
-
-        if on_content_delta is not None:
-            return await self._chat_streaming(request, on_content_delta, strategy, on_usage)
-        return await self._chat_non_streaming(request, strategy, on_usage)
 
     async def complete(
         self,
@@ -666,6 +1600,8 @@ class LLMProvider:
         tool_choice: str | dict[str, Any] = "auto",
         extra_body: dict[str, Any] | None = None,
         disable_thinking: bool = False,
+        prompt_cache_policy: ProviderCachePolicy | None = None,
+        tool_schema_plan: ToolSchemaPlan | None = None,
     ) -> LLMResponse:
         """执行一次明确的非流式调用。
 
@@ -681,6 +1617,8 @@ class LLMProvider:
             tool_choice=tool_choice,
             extra_body=extra_body,
             disable_thinking=disable_thinking,
+            prompt_cache_policy=prompt_cache_policy,
+            tool_schema_plan=tool_schema_plan,
         )
 
     async def close(self) -> None:
@@ -694,250 +1632,6 @@ class LLMProvider:
             return
         await self._client.close()
         self._closed = True
-
-    async def _chat_non_streaming(
-        self,
-        request: dict[str, Any],
-        strategy: ProviderStrategy,
-        on_usage: UsageCallback | None = None,
-    ) -> LLMResponse:
-        """请求并解析单个 Chat Completion 响应。"""
-
-        response = await self._create_with_retry(request)
-        # 先读取 usage 再校验 choices；即使网关返回带 usage 的异常响应，
-        # 已确认的输入事实也应交给累计投影，而不是随结构校验一起丢失。
-        usage = _extract_provider_usage(_get_field(response, "usage"))
-        await self._notify_usage(on_usage, usage)
-
-        choices = _get_field(response, "choices") or []
-        if not choices:
-            raise ValueError("LLM 响应不包含 choices")
-
-        message = _get_field(choices[0], "message")
-        if message is None:
-            raise ValueError("LLM 响应不包含 message")
-
-        tool_calls = _parse_tool_calls(_get_field(message, "tool_calls") or [])
-        content, thinking, provider_fields = strategy.extract_message(
-            message,
-            _optional_text(_get_field(message, "content")),
-        )
-        if tool_calls:
-            provider_fields = strategy.provider_fields_for_tool_call(
-                provider_fields, request
-            )
-        return LLMResponse(
-            content=content,
-            tool_calls=tool_calls,
-            thinking=thinking,
-            cache_prompt_tokens=(usage.prompt_tokens_total if usage else None),
-            cache_hit_tokens=(usage.cache_read_tokens if usage else None),
-            usage=usage,
-            provider_fields=provider_fields,
-        )
-
-    async def _chat_streaming(
-        self,
-        request: dict[str, Any],
-        on_content_delta: StreamCallback,
-        strategy: ProviderStrategy,
-        on_usage: UsageCallback | None = None,
-    ) -> LLMResponse:
-        """消费流式 chunk，并聚合为与非流式路径一致的结果。"""
-
-        # include_usage 让 OpenAI 兼容服务在末尾发送无 choices 的 usage chunk，
-        # Provider 会保留它用于观测稳定 Prompt 前缀的缓存命中情况。
-        stream = await self._create_with_retry(
-            strategy.prepare_stream_request(request)
-        )
-        stream_iterator = aiter(stream)
-
-        content_parts: list[str] = []
-        thinking_parts: list[str] = []
-
-        # 一个 chunk 可包含多个工具，每个工具也可能跨多个 chunk。
-        tool_call_chunks: dict[int, dict[str, str]] = {}
-        tool_call_seen = False
-        usage: ProviderUsage | None = None
-
-        while True:
-            try:
-                # 该超时限制相邻 chunk 的等待时间，而不是整个流的总时长。
-                chunk = await asyncio.wait_for(
-                    anext(stream_iterator), timeout=self._stream_idle_timeout_s
-                )
-            except StopAsyncIteration:
-                break
-
-            # 开启 include_usage 后，最后一个 chunk 往往只有 usage、choices=[]。
-            # 因此必须先提取 usage，再判断 choices，否则会丢失缓存指标。
-            chunk_usage = _extract_provider_usage(_get_field(chunk, "usage"))
-            if chunk_usage is not None:
-                # 结束 chunk / usage-only chunk 才是本次调用的完整事实，
-                # 后到的完整值覆盖前一份，避免流式重复累计。
-                usage = chunk_usage
-                # 观察回调使用同一 turn + iteration 的稳定键持久化；即使流随后
-                # 因空闲超时中断，已经收到的真实 usage 也不会被整次请求吞掉。
-                await self._notify_usage(on_usage, chunk_usage)
-
-            choices = _get_field(chunk, "choices") or []
-            if not choices:
-                continue
-            delta = _get_field(choices[0], "delta")
-            if delta is None:
-                continue
-
-            thinking_piece = _optional_text(_get_field(delta, "reasoning_content"))
-            if thinking_piece:
-                thinking_parts.append(thinking_piece)
-                if not tool_call_seen:
-                    await on_content_delta({"thinking_delta": thinking_piece})
-
-            # OpenAI 会把一个工具调用的 id、name 和 JSON arguments 拆到多个
-            # chunk。必须按 index 聚合，不能按到达顺序直接创建 ToolCall。
-            for tool_delta in _iter_tool_call_deltas(delta):
-                tool_call_seen = True
-                index = int(tool_delta["index"])
-                slot = tool_call_chunks.setdefault(index, {})
-                for key in ("id", "name", "arguments"):
-                    piece = str(tool_delta[key])
-                    if piece:
-                        slot[key] = slot.get(key, "") + piece
-
-            # 工具调用开始后，这一轮尚不是最终回答。仍累积供应商返回的文本
-            # 以保证响应完整，但不再推给前端，避免显示随后会被工具结果替代的
-            # 临时内容。顺序固定为 reasoning -> tools -> content。
-            content_piece = _optional_text(_get_field(delta, "content"))
-            if content_piece:
-                content_parts.append(content_piece)
-                if not tool_call_seen:
-                    await on_content_delta({"content_delta": content_piece})
-
-        # 流结束后才解析 arguments JSON，因为中间片段通常不是合法 JSON。
-        # 按 index 排序可保持模型声明多个工具调用时的原始顺序。
-        tool_calls: list[ToolCall] = []
-        for index in sorted(tool_call_chunks):
-            item = tool_call_chunks[index]
-            tool_calls.append(
-                ToolCall(
-                    id=item.get("id", ""),
-                    name=item.get("name", ""),
-                    arguments=_parse_arguments(item.get("arguments", "") or "{}"),
-                )
-            )
-
-        content = "".join(content_parts).strip() or None
-        thinking = "".join(thinking_parts).strip() or None
-        content, parsed_thinking, provider_fields = strategy.extract_message(
-            {"reasoning_content": thinking} if thinking is not None else {},
-            content,
-        )
-        thinking = parsed_thinking if parsed_thinking is not None else thinking
-        if tool_calls:
-            provider_fields = strategy.provider_fields_for_tool_call(
-                provider_fields, request
-            )
-
-        return LLMResponse(
-            content=content,
-            tool_calls=tool_calls,
-            thinking=thinking,
-            cache_prompt_tokens=(usage.prompt_tokens_total if usage else None),
-            cache_hit_tokens=(usage.cache_read_tokens if usage else None),
-            usage=usage,
-            provider_fields=provider_fields,
-        )
-
-    @staticmethod
-    async def _notify_usage(
-        callback: UsageCallback | None,
-        usage: ProviderUsage | None,
-    ) -> None:
-        """通知 usage 观察者；观测失败不能改变模型请求结果。"""
-
-        if callback is None or usage is None:
-            return
-        try:
-            await callback(usage)
-        except Exception as error:
-            logger.warning("Provider usage 观察回调失败 error=%s", error)
-
-    async def _create_with_retry(self, request: dict[str, Any]) -> Any:
-        """执行请求，只重试临时网络、限流和服务端错误。
-
-        重试范围只覆盖“创建响应或流对象”。流建立后的 chunk 空闲超时直接
-        抛给上层，因为此时从头重试可能让用户收到重复的文本片段。
-        """
-
-        _save_llm_payload_snapshot(
-            request,
-            enabled=self._payload_snapshot_enabled,
-        )
-        last_error: Exception | None = None
-        for attempt in range(self._max_retries + 1):
-            try:
-                return await asyncio.wait_for(
-                    self._client.chat.completions.create(**request),
-                    timeout=self._request_timeout_s,
-                )
-            except Exception as error:
-                last_error = error
-                logger.warning(
-                    "LLM 请求失败 model=%s stream=%s base_url=%s tools=%d error=%s",
-                    request.get("model"),
-                    bool(request.get("stream")),
-                    self._base_url,
-                    len(request.get("tools") or []),
-                    type(error).__name__,
-                )
-                if self._is_safety_error(error):
-                    raise ContentSafetyError(str(error)) from error
-                # 上下文超限需要交给 Pipeline 做裁剪降级；若在这里重试同一
-                # payload 只会重复失败，因此必须先于通用重试判断转换异常。
-                if self._is_context_length_error(error):
-                    raise ContextLengthError(str(error)) from error
-
-                exhausted = attempt >= self._max_retries
-                if exhausted or not self._is_retryable(error):
-                    raise
-
-                wait_seconds = min(8.0, 1.0 * (2**attempt))
-                logger.warning(
-                    "LLM 请求暂时失败，将重试 attempt=%d/%d wait=%.1fs error=%s",
-                    attempt + 1,
-                    self._max_retries + 1,
-                    wait_seconds,
-                    type(error).__name__,
-                )
-                await asyncio.sleep(wait_seconds)
-
-        raise RuntimeError("LLM 请求在未返回结果的情况下结束") from last_error
-
-    @staticmethod
-    def _is_context_length_error(error: Exception) -> bool:
-        """根据兼容服务常见错误文本识别上下文超限。"""
-
-        text = str(error).lower()
-        return any(keyword in text for keyword in _CONTEXT_LENGTH_KEYWORDS)
-
-    @staticmethod
-    def _is_safety_error(error: Exception) -> bool:
-        """识别常见供应商的内容安全拒绝错误码。"""
-
-        text = str(error)
-        return any(code in text for code in _SAFETY_ERROR_CODES)
-
-    @staticmethod
-    def _is_retryable(error: Exception) -> bool:
-        """判断错误是否可能在短暂等待后恢复。"""
-
-        if isinstance(error, (TimeoutError, asyncio.TimeoutError)):
-            return True
-        if getattr(error, "status_code", None) in _RETRYABLE_STATUS_CODES:
-            return True
-        text = str(error).lower()
-        return any(keyword in text for keyword in _RETRYABLE_KEYWORDS)
-
 
 def _merge_leading_system_messages(
     messages: list[dict[str, Any]],
@@ -1329,7 +2023,12 @@ __all__ = [
     "LLMProvider",
     "OpenAIReasoningStrategy",
     "LLMResponse",
+    "ProviderRequestSnapshot",
+    "RequestPrefixGuardRejected",
     "ProviderStrategy",
     "ToolCall",
+    "WireProtocolError",
+    "WireTransportError",
     "create_vision_provider",
+    "supported_wire_apis",
 ]

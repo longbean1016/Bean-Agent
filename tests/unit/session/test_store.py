@@ -63,6 +63,61 @@ def test_context_usage_snapshot_is_persisted_without_overwriting_metadata(
         second.close()
 
 
+def test_reference_context_round_trips_without_overwriting_metadata(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "reference-context.db"
+    first = SessionStore(db_path)
+    first.create_session("web:reference")
+    snapshot = {
+        "version": 1,
+        "session_key": "web:reference",
+        "generation": 2,
+        "sections": [{"name": "active_tools", "content": "echo"}],
+    }
+    first.save_reference_context("web:reference", snapshot)
+    first.update_chat_session_title("web:reference", "恢复会话")
+    first.close()
+
+    second = SessionStore(db_path)
+    try:
+        assert second.get_reference_context("web:reference") == snapshot
+        meta = second.get_session_meta("web:reference")
+        assert meta is not None
+        assert meta["metadata"]["title"] == "恢复会话"
+    finally:
+        second.close()
+
+
+def test_metadata_upsert_does_not_restore_stale_reference_context(
+    tmp_path: Path,
+) -> None:
+    session_store = SessionStore(tmp_path / "reference-context-upsert.db")
+    try:
+        session_store.create_session("web:reference-upsert")
+        fresh = {"version": 1, "generation": 2, "sections": []}
+        session_store.save_reference_context(
+            "web:reference-upsert",
+            fresh,
+        )
+        session_store.upsert_session(
+            "web:reference-upsert",
+            created_at="2026-01-01T00:00:00+08:00",
+            updated_at="2026-01-01T00:01:00+08:00",
+            last_consolidated=0,
+            metadata={
+                "title": "旧缓存",
+                "reference_context": {"version": 1, "generation": 0},
+            },
+        )
+        assert (
+            session_store.get_reference_context("web:reference-upsert")
+            == fresh
+        )
+    finally:
+        session_store.close()
+
+
 def test_metadata_upsert_does_not_restore_stale_context_usage(tmp_path: Path) -> None:
     db_path = tmp_path / "context-usage-upsert.db"
     session_store = SessionStore(db_path)
