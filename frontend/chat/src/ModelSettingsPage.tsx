@@ -17,9 +17,11 @@ import {
   updateModelConnection,
   updateModelProfile,
 } from "./api";
+import { ConnectionTemplatePickerDialog } from "./ConnectionTemplatePickerDialog";
 import { ModelAdapterSelect } from "./ModelAdapterSelect";
 import { ModelProfileEditorDialog } from "./ModelProfileEditorDialog";
 import { WireApiSelect } from "./WireApiSelect";
+import type { ModelConnectionTemplate } from "./modelConnectionTemplates";
 import type { CapabilityRouteMode, ModelAdapterId, ModelCapability, ModelConnection, ModelProfile, ModelRoute, ModelSettingsPayload, ModelWireApi } from "./types";
 import { reasoningOptionsForModel, reasoningStatusForModel } from "./reasoning";
 
@@ -80,6 +82,7 @@ export function ModelSettingsPage(props: {
   const [modelQuery, setModelQuery] = useState("");
   const [editingModel, setEditingModel] = useState<ModelProfile | null>(null);
   const [addingModel, setAddingModel] = useState(false);
+  const [templatePickerOpen, setTemplatePickerOpen] = useState(false);
   const [testModelId, setTestModelId] = useState("");
   const [busy, setBusy] = useState("");
   const [notice, setNotice] = useState("");
@@ -200,6 +203,7 @@ export function ModelSettingsPage(props: {
     } : EMPTY_DRAFT);
     setEditingModel(null);
     setAddingModel(false);
+    setTemplatePickerOpen(false);
     const defaultRoute = props.settings.default_route;
     const defaultModelId = preferredModelId
       ?? (defaultRoute && connection && defaultRoute.connection_id === connection.id ? defaultRoute.model_id : "");
@@ -376,6 +380,7 @@ export function ModelSettingsPage(props: {
                     setCapabilityModeOverrides((current) => ({ ...current, [activeCapability]: "independent" }));
                   }
                   selectConnection(null);
+                  setTemplatePickerOpen(true);
                 }}><Plus size={15} /></button>
               </div>
               {props.settings.connections.map((connection) => (
@@ -521,6 +526,22 @@ export function ModelSettingsPage(props: {
         <span aria-hidden="true">{toast.kind === "error" ? "!" : "✓"}</span><p>{toast.message}</p>
         <button type="button" aria-label="关闭提示" onClick={() => setToast(null)}>×</button>
       </div> : null}
+      <ConnectionTemplatePickerDialog
+        open={templatePickerOpen}
+        onClose={() => setTemplatePickerOpen(false)}
+        onSelect={(template: ModelConnectionTemplate | null) => {
+          setDraft(template ? {
+            name: template.name,
+            provider: template.provider,
+            base_url: template.baseUrl,
+            api_key: "",
+            enabled: true,
+            default_adapter: template.defaultAdapter,
+            wire_api: template.wireApi,
+          } : EMPTY_DRAFT);
+          setTemplatePickerOpen(false);
+        }}
+      />
       {selected ? <DeleteConnectionDialog
         open={deleteConfirmationOpen}
         connectionName={selected.name}

@@ -226,6 +226,7 @@ it("新增连接保持独立草稿，不会切回并覆盖已有连接", async (
   />);
 
   fireEvent.click(screen.getByRole("button", { name: "新增连接" }));
+  fireEvent.click(screen.getByRole("button", { name: /^自定义连接/ }));
 
   const nameInput = screen.getByPlaceholderText("例如：DeepSeek 官方");
   expect(nameInput).toHaveValue("");
@@ -649,3 +650,39 @@ it("模型发现不可用时仍可手动添加完整模型", async () => {
     context_window: 32768,
   }));
 });
+
+it("从内置模板新增连接并预填接入配置", async () => {
+  let savedBody: Record<string, unknown> | undefined;
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input) === "/api/settings/connections") {
+      savedBody = JSON.parse(String(init?.body));
+      return { ok: true, json: async () => ({ ...settings.connections[0], id: "deepseek" }) } as Response;
+    }
+    return { ok: true, json: async () => ({}) } as Response;
+  }));
+  render(<ModelSettingsPage
+    settings={settings}
+    onBack={vi.fn()}
+    onRefresh={vi.fn(async () => settings)}
+    onDefaultRoute={vi.fn()}
+  />);
+
+  fireEvent.click(await screen.findByRole("button", { name: "新增连接" }));
+  expect(screen.getByRole("dialog", { name: "添加模型连接" })).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: /DeepSeek 官方/ }));
+
+  expect(screen.getByPlaceholderText("例如：DeepSeek 官方")).toHaveValue("DeepSeek 官方");
+  expect(screen.getByPlaceholderText("https://api.example.com/v1")).toHaveValue("https://api.deepseek.com/v1");
+  expect(screen.getByRole("button", { name: "默认适配器：DeepSeek" })).toBeVisible();
+  expect(screen.getByRole("button", { name: "默认 Wire API：Chat Completions" })).toBeVisible();
+
+  fireEvent.change(screen.getByPlaceholderText("输入 API Key"), { target: { value: "secret" } });
+  fireEvent.click(screen.getByRole("button", { name: "保存连接" }));
+  await waitFor(() => expect(savedBody).toMatchObject({
+    name: "DeepSeek 官方",
+    base_url: "https://api.deepseek.com/v1",
+    default_adapter: "deepseek",
+    wire_api: "chat_completions",
+  }));
+});
+
