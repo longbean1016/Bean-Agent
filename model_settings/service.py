@@ -99,7 +99,7 @@ class ModelSettingsService:
             secret_ref=secret_ref,
             enabled=bool(values.get("enabled", True)),
             default_adapter=_adapter(values.get("default_adapter")),
-            wire_api=_wire_api(values.get("wire_api")),
+            wire_api=_wire_api(values["wire_api"]) if "wire_api" in values else "chat_completions",
         )
         self._secrets.set(secret_ref, api_key)
         try:
@@ -121,7 +121,9 @@ class ModelSettingsService:
             base_url=normalize_base_url(values.get("base_url", current.base_url)),
             enabled=bool(values.get("enabled", current.enabled)),
             default_adapter=_adapter(values.get("default_adapter", current.default_adapter)),
-            wire_api=_wire_api(values.get("wire_api", current.wire_api)),
+            wire_api=(
+                _wire_api(values["wire_api"]) if "wire_api" in values else current.wire_api
+            ),
         )
         previous_key = self._secrets.get(current.secret_ref)
         if api_key:
@@ -568,6 +570,7 @@ class ModelSettingsService:
             enriched = self._catalog.enrich(
                 profile, provider=connection.provider, default_adapter=connection.default_adapter,
             )
+            # 只有模型没有显式协议覆盖时才跟随连接默认值，避免刷新目录静默改写用户选择。
             if "protocol" not in profile.user_overrides:
                 enriched = replace(enriched, protocol=connection.wire_api)
             if profile.user_overrides:
@@ -624,9 +627,7 @@ def _model_overrides(values: dict[str, Any]) -> dict[str, Any]:
         elif key == "adapter":
             value = _adapter(value)
         elif key == "protocol":
-            value = str(value or "chat_completions").strip()
-            if value not in {"chat_completions", "responses"}:
-                raise ModelSettingsValidationError("Wire API 无效")
+            value = _wire_api(value)
         elif key in {"capabilities_json", "prompt_cache"}:
             if not isinstance(value, dict):
                 raise ModelSettingsValidationError(f"{key} 必须是对象")
@@ -651,7 +652,7 @@ def _adapter(value: Any) -> str:
 
 
 def _wire_api(value: Any) -> str:
-    wire_api = str(value or "chat_completions").strip()
+    wire_api = str(value or "").strip()
     if wire_api not in WIRE_APIS:
         raise ModelSettingsValidationError("Wire API 无效")
     return wire_api
