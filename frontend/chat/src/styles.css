@@ -1237,3 +1237,4 @@ button, .icon-button, .send-button, .new-chat-button, .session-row, .session-men
   .model-capability-fields { grid-template-columns: 1fr; padding: 14px; }
   .model-capability-fields > label.wide, .model-capability-fields .model-capability-error { grid-column: auto; }
 }
+.model-capability-section-title { grid-column: 1 / -1; margin: 2px 0 -5px; color: var(--text-strong); font-size: 13px; font-weight: 650; }

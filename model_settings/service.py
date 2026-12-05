@@ -279,7 +279,10 @@ class ModelSettingsService:
         if current is None:
             raise ModelSettingsNotFound("模型不存在")
         overrides = {**current.user_overrides, **_model_overrides(values)}
-        if bool(values.get("inherit_protocol")):
+        inherit_protocol = values.get("inherit_protocol", False)
+        if not isinstance(inherit_protocol, bool):
+            raise ModelSettingsValidationError("inherit_protocol 必须是布尔值")
+        if inherit_protocol:
             if "protocol" in values:
                 raise ModelSettingsValidationError("不能同时覆盖并继承 Wire API")
             # 清除模型级协议覆盖时必须立刻回落到连接默认值；仅删 overrides 会保留旧的有效协议。
@@ -638,6 +641,8 @@ def _model_overrides(values: dict[str, Any]) -> dict[str, Any]:
             if not isinstance(value, dict):
                 raise ModelSettingsValidationError(f"{key} 必须是对象")
             value = dict(value)
+            if key == "capabilities_json":
+                _validate_capabilities_json(value)
         elif key == "reasoning_options":
             if not isinstance(value, list) or any(str(item) not in REASONING_EFFORTS for item in value):
                 raise ModelSettingsValidationError("推理选项无效")
@@ -648,6 +653,22 @@ def _model_overrides(values: dict[str, Any]) -> dict[str, Any]:
             value = bool(value)
         result[key] = value
     return result
+
+
+def _validate_capabilities_json(value: dict[str, Any]) -> None:
+    """校验运行时直接消费的高级能力对象，阻止结构错误进入模型快照。"""
+
+    for key in ("reasoning", "prompt_cache", "tool_schema"):
+        section = value.get(key)
+        if section is not None and not isinstance(section, dict):
+            raise ModelSettingsValidationError(f"能力配置 {key} 必须是对象")
+    reasoning = value.get("reasoning")
+    if isinstance(reasoning, dict):
+        native = reasoning.get("native")
+        if native is not None and (
+            not isinstance(native, list) or any(not isinstance(item, str) for item in native)
+        ):
+            raise ModelSettingsValidationError("能力配置 reasoning.native 必须是字符串数组")
 
 
 def _adapter(value: Any) -> str:

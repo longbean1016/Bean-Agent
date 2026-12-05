@@ -23,6 +23,7 @@ export function OptionSelect<T extends string>(props: {
 
   useEffect(() => {
     if (!open) return undefined;
+    // 打开即聚焦当前选项，键盘用户无需再从触发器跨过整个菜单。
     optionRefs.current[selectedIndex]?.focus();
     const closeOnOutsidePointer = (event: PointerEvent) => {
       if (!rootRef.current?.contains(event.target as Node)) setOpen(false);

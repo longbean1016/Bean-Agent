@@ -215,3 +215,55 @@ def test_model_can_restore_connection_wire_api_inheritance(tmp_path: Path) -> No
     assert profile is not None
     assert profile.protocol == "responses"
     assert "protocol" not in profile.user_overrides
+
+
+def test_model_capabilities_json_replaces_previous_override(tmp_path: Path) -> None:
+    settings = service(tmp_path)
+    connection = settings.create_connection({
+        "name": "连接",
+        "base_url": "https://example.com/v1",
+        "api_key": "top-secret",
+    })
+    settings.save_manual_model(connection["id"], {
+        "model_id": "model-a",
+        "capabilities_json": {
+            "reasoning": {"native": ["high"]},
+            "prompt_cache": {"key_policy": "session"},
+        },
+    })
+
+    settings.update_model(connection["id"], "model-a", {
+        "capabilities_json": {"prompt_cache": {"key_policy": "omit"}},
+    })
+    profile = settings.store.get_model(connection["id"], "model-a")
+
+    assert profile is not None
+    assert profile.capabilities_json == {"prompt_cache": {"key_policy": "omit"}}
+
+
+def test_model_capabilities_reject_invalid_known_sections(tmp_path: Path) -> None:
+    settings = service(tmp_path)
+    connection = settings.create_connection({
+        "name": "连接",
+        "base_url": "https://example.com/v1",
+        "api_key": "top-secret",
+    })
+    settings.save_manual_model(connection["id"], {"model_id": "model-a"})
+
+    with pytest.raises(ModelSettingsValidationError, match="能力配置"):
+        settings.update_model(connection["id"], "model-a", {
+            "capabilities_json": {"reasoning": "bad"},
+        })
+
+
+def test_inherit_protocol_requires_json_boolean(tmp_path: Path) -> None:
+    settings = service(tmp_path)
+    connection = settings.create_connection({
+        "name": "连接",
+        "base_url": "https://example.com/v1",
+        "api_key": "top-secret",
+    })
+    settings.save_manual_model(connection["id"], {"model_id": "model-a"})
+
+    with pytest.raises(ModelSettingsValidationError, match="inherit_protocol"):
+        settings.update_model(connection["id"], "model-a", {"inherit_protocol": "false"})

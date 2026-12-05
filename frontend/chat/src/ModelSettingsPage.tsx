@@ -20,7 +20,7 @@ import { ModelAdapterSelect } from "./ModelAdapterSelect";
 import { ModelProfileEditorDialog } from "./ModelProfileEditorDialog";
 import { WireApiSelect } from "./WireApiSelect";
 import type { CapabilityRouteMode, ModelAdapterId, ModelCapability, ModelConnection, ModelProfile, ModelRoute, ModelSettingsPayload, ModelWireApi } from "./types";
-import { REASONING_CHOICES, reasoningOptionsForModel, reasoningStatusForModel, updateReasoningOptions } from "./reasoning";
+import { reasoningOptionsForModel, reasoningStatusForModel } from "./reasoning";
 
 type ConnectionDraft = {
   name: string; provider: string; base_url: string; api_key: string;
