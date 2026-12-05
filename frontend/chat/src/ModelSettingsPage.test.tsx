@@ -405,3 +405,45 @@ it("允许手动覆盖推理能力并保存统一选项", async () => {
     });
   });
 });
+it("模型测试使用统一的推理档位来源", async () => {
+  let requestBody: Record<string, unknown> | undefined;
+  const reasoningSettings: ModelSettingsPayload = {
+    ...settings,
+    connections: [{
+      ...settings.connections[0],
+      models: [{
+        ...settings.connections[0].models[0],
+        supports_reasoning: true,
+        reasoning_options: ["none", "high"],
+        capabilities_json: { reasoning: { native: ["stale"] } },
+      }],
+    }],
+  };
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).endsWith("/models/model-a/test")) {
+      requestBody = JSON.parse(String(init?.body));
+      return {
+        ok: true,
+        json: async () => ({
+          ok: true,
+          connection_id: "company",
+          connection_name: "公司 API",
+          model_id: "model-a",
+          model_display_name: "Model A",
+          adapter: "generic_openai",
+          duration_ms: 20,
+        }),
+      } as Response;
+    }
+    return { ok: true, json: async () => ({}) } as Response;
+  }));
+  render(<ModelSettingsPage
+    settings={reasoningSettings}
+    onBack={vi.fn()}
+    onRefresh={vi.fn(async () => reasoningSettings)}
+    onDefaultRoute={vi.fn()}
+  />);
+
+  fireEvent.click(await screen.findByRole("button", { name: "测试所选模型" }));
+  await waitFor(() => expect(requestBody?.reasoning_effort).toBe("high"));
+});
