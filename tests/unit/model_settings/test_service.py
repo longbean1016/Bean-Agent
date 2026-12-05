@@ -138,3 +138,39 @@ def test_manual_reasoning_options_reject_unknown_value(tmp_path: Path) -> None:
             "supports_reasoning": True,
             "reasoning_options": ["turbo"],
         })
+def test_connection_wire_api_defaults_and_model_override(tmp_path: Path) -> None:
+    settings = service(tmp_path)
+    connection = settings.create_connection({
+        "name": "Responses 网关",
+        "base_url": "https://example.com/v1",
+        "api_key": "top-secret",
+        "wire_api": "responses",
+    })
+    assert connection["wire_api"] == "responses"
+
+    settings.save_manual_model(connection["id"], {"model_id": "inherit"})
+    settings.save_manual_model(connection["id"], {
+        "model_id": "override",
+        "protocol": "chat_completions",
+    })
+    inherited = settings.store.get_model(connection["id"], "inherit")
+    overridden = settings.store.get_model(connection["id"], "override")
+    assert inherited is not None and inherited.protocol == "responses"
+    assert overridden is not None and overridden.protocol == "chat_completions"
+
+    settings.update_connection(connection["id"], {"wire_api": "chat_completions"})
+    inherited = settings.store.get_model(connection["id"], "inherit")
+    overridden = settings.store.get_model(connection["id"], "override")
+    assert inherited is not None and inherited.protocol == "chat_completions"
+    assert overridden is not None and overridden.protocol == "chat_completions"
+
+
+def test_connection_rejects_unknown_wire_api(tmp_path: Path) -> None:
+    settings = service(tmp_path)
+    with pytest.raises(ModelSettingsValidationError, match="Wire API"):
+        settings.create_connection({
+            "name": "bad",
+            "base_url": "https://example.com/v1",
+            "api_key": "top-secret",
+            "wire_api": "unsupported",
+        })

@@ -403,6 +403,7 @@ export interface ProactiveNotificationRow {
 }
 
 export type ModelAdapterId = "generic_openai" | "deepseek" | "qwen_dashscope" | "openai_reasoning";
+export type ModelWireApi = "chat_completions" | "responses";
 
 /** 模型能力配置入口；primary 复用现有默认路由，另外两项可独立指定模型。 */
 export type ModelCapability = "primary" | "embedding" | "vision";
@@ -450,6 +451,7 @@ export interface ModelConnection {
   api_key_preview?: string | null;
   enabled: boolean;
   default_adapter: ModelAdapterId;
+  wire_api?: ModelWireApi;
   revision: number;
   created_at: string;
   updated_at: string;

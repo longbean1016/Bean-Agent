@@ -447,3 +447,24 @@ it("模型测试使用统一的推理档位来源", async () => {
   fireEvent.click(await screen.findByRole("button", { name: "测试所选模型" }));
   await waitFor(() => expect(requestBody?.reasoning_effort).toBe("high"));
 });
+it("配置连接级 Wire API 并在保存时提交", async () => {
+  let savedBody: Record<string, unknown> | undefined;
+  vi.stubGlobal("fetch", vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+    savedBody = JSON.parse(String(init?.body));
+    return {
+      ok: true,
+      json: async () => ({ ...settings.connections[0], wire_api: "responses" }),
+    } as Response;
+  }));
+  render(<ModelSettingsPage
+    settings={settings}
+    onBack={vi.fn()}
+    onRefresh={vi.fn(async () => settings)}
+    onDefaultRoute={vi.fn()}
+  />);
+
+  fireEvent.click(await screen.findByRole("button", { name: "默认 Wire API：Chat Completions" }));
+  fireEvent.click(screen.getByRole("option", { name: "Responses (/responses)" }));
+  fireEvent.click(screen.getByRole("button", { name: "保存连接" }));
+  await waitFor(() => expect(savedBody?.wire_api).toBe("responses"));
+});

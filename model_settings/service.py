@@ -15,6 +15,7 @@ from model_settings.catalog import CatalogUpdateError, ModelCatalogService
 from model_settings.discovery import OpenAIModelDiscovery
 from model_settings.models import (
     ADAPTER_IDS,
+    WIRE_APIS,
     INDEPENDENT_MODEL_CAPABILITIES,
     MODEL_CAPABILITIES,
     REASONING_EFFORTS,
@@ -98,6 +99,7 @@ class ModelSettingsService:
             secret_ref=secret_ref,
             enabled=bool(values.get("enabled", True)),
             default_adapter=_adapter(values.get("default_adapter")),
+            wire_api=_wire_api(values.get("wire_api")),
         )
         self._secrets.set(secret_ref, api_key)
         try:
@@ -119,6 +121,7 @@ class ModelSettingsService:
             base_url=normalize_base_url(values.get("base_url", current.base_url)),
             enabled=bool(values.get("enabled", current.enabled)),
             default_adapter=_adapter(values.get("default_adapter", current.default_adapter)),
+            wire_api=_wire_api(values.get("wire_api", current.wire_api)),
         )
         previous_key = self._secrets.get(current.secret_ref)
         if api_key:
@@ -133,7 +136,11 @@ class ModelSettingsService:
                     self._secrets.delete(current.secret_ref)
             raise
         saved_key = self._secrets.get(saved.secret_ref)
-        if (saved.provider, saved.default_adapter) != (current.provider, current.default_adapter):
+        if (saved.provider, saved.default_adapter, saved.wire_api) != (
+            current.provider,
+            current.default_adapter,
+            current.wire_api,
+        ):
             self._refresh_connection_profiles(saved)
         return saved.public_dict(
             has_api_key=bool(saved_key), api_key_preview=_api_key_preview(saved_key)
@@ -171,7 +178,12 @@ class ModelSettingsService:
             raise
         profiles = [
             self._catalog.enrich(
-                ModelProfile(connection.id, item.id, item.name),
+                ModelProfile(
+                    connection.id,
+                    item.id,
+                    item.name,
+                    protocol=connection.wire_api,
+                ),
                 provider=connection.provider,
                 default_adapter=connection.default_adapter,
             )
@@ -249,6 +261,7 @@ class ModelSettingsService:
             connection_id=connection.id,
             model_id=model_id,
             display_name=_optional_text(values.get("display_name"), 300) or model_id,
+            protocol=connection.wire_api,
         )
         enriched = self._catalog.enrich(
             profile, provider=connection.provider, default_adapter=connection.default_adapter
@@ -555,6 +568,8 @@ class ModelSettingsService:
             enriched = self._catalog.enrich(
                 profile, provider=connection.provider, default_adapter=connection.default_adapter,
             )
+            if "protocol" not in profile.user_overrides:
+                enriched = replace(enriched, protocol=connection.wire_api)
             if profile.user_overrides:
                 enriched = enriched.with_overrides(profile.user_overrides)
             # 无实际能力变化时不推进 revision，避免每次启动仅因时间戳淘汰客户端。
@@ -633,6 +648,13 @@ def _adapter(value: Any) -> str:
     if adapter not in ADAPTER_IDS:
         raise ModelSettingsValidationError("适配器无效")
     return adapter
+
+
+def _wire_api(value: Any) -> str:
+    wire_api = str(value or "chat_completions").strip()
+    if wire_api not in WIRE_APIS:
+        raise ModelSettingsValidationError("Wire API 无效")
+    return wire_api
 
 
 def _capability(value: Any) -> str:

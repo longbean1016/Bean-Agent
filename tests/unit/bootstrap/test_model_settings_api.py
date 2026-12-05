@@ -147,8 +147,13 @@ def test_settings_api_validates_url_and_adapter(tmp_path: Path) -> None:
             "name": "bad", "base_url": "https://example.com/v1", "api_key": "secret",
             "default_adapter": "arbitrary",
         })
+        invalid_wire_api = test_client.post("/api/settings/connections", json={
+            "name": "bad", "base_url": "https://example.com/v1", "api_key": "secret",
+            "wire_api": "unsupported",
+        })
     assert invalid_url.status_code == 400
     assert invalid_adapter.status_code == 400
+    assert invalid_wire_api.status_code == 400
 
 
 def test_first_web_turn_persists_and_freezes_requested_session_route(tmp_path: Path) -> None:

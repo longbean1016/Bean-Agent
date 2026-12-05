@@ -75,18 +75,19 @@ class ModelSettingsStore:
                 """
                 INSERT INTO model_connections (
                     id, name, provider, base_url, secret_ref, enabled,
-                    default_adapter, revision, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    default_adapter, wire_api, revision, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     name=excluded.name, provider=excluded.provider,
                     base_url=excluded.base_url, secret_ref=excluded.secret_ref,
                     enabled=excluded.enabled, default_adapter=excluded.default_adapter,
+                    wire_api=excluded.wire_api,
                     revision=excluded.revision, updated_at=excluded.updated_at
                 """,
                 (
                     saved.id, saved.name, saved.provider, saved.base_url,
                     saved.secret_ref, int(saved.enabled), saved.default_adapter,
-                    saved.revision, saved.created_at, saved.updated_at,
+                    saved.wire_api, saved.revision, saved.created_at, saved.updated_at,
                 ),
             )
             self._db.commit()
@@ -298,6 +299,7 @@ def _connection(row: sqlite3.Row) -> ModelConnection:
         id=row["id"], name=row["name"], provider=row["provider"],
         base_url=row["base_url"], secret_ref=row["secret_ref"],
         enabled=bool(row["enabled"]), default_adapter=row["default_adapter"],
+        wire_api=row["wire_api"],
         revision=int(row["revision"]), created_at=row["created_at"],
         updated_at=row["updated_at"],
     )
@@ -364,6 +366,14 @@ def _capability_probe(row: sqlite3.Row) -> CapabilityProbe:
 
 
 def _migrate_schema(db: sqlite3.Connection) -> None:
+    connection_columns = {
+        row[1] for row in db.execute("PRAGMA table_info(model_connections)").fetchall()
+    }
+    if "wire_api" not in connection_columns:
+        db.execute(
+            "ALTER TABLE model_connections "
+            "ADD COLUMN wire_api TEXT NOT NULL DEFAULT 'chat_completions'"
+        )
     columns = {
         row[1] for row in db.execute("PRAGMA table_info(connection_models)").fetchall()
     }
@@ -387,6 +397,7 @@ CREATE TABLE IF NOT EXISTS model_connections (
     secret_ref TEXT NOT NULL UNIQUE,
     enabled INTEGER NOT NULL DEFAULT 1,
     default_adapter TEXT NOT NULL DEFAULT 'generic_openai',
+    wire_api TEXT NOT NULL DEFAULT 'chat_completions',
     revision INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
