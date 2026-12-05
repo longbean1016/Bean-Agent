@@ -2,6 +2,7 @@ export const REASONING_CHOICES = [
   "none", "enabled", "minimal", "low", "medium", "high", "xhigh", "max",
 ] as const;
 
+// 空值表示由模型决定默认档位，不能在前端合成具体强度，避免改变 Provider 默认行为。
 export function reasoningEffortLabel(value: string | null | undefined): string {
   switch (value) {
     case null:
@@ -30,11 +31,34 @@ export function reasoningEffortLabel(value: string | null | undefined): string {
 }
 
 export function reasoningOptionsForModel(model: {
+  supports_reasoning?: boolean | null;
   reasoning_options: string[];
+  user_overrides?: Record<string, unknown>;
   capabilities_json?: { reasoning?: { native?: string[] } };
 }): string[] {
+  if (model.supports_reasoning === false) return [];
+  // 用户显式保存的模型档位优先于目录探测结果，避免设置页修改后仍显示旧 native 档位。
+  const hasExplicitOptions = Object.prototype.hasOwnProperty.call(
+    model.user_overrides ?? {},
+    "reasoning_options",
+  );
+  if (hasExplicitOptions) return [...new Set(model.reasoning_options)];
   const native = model.capabilities_json?.reasoning?.native;
-  return native?.length ? native : model.reasoning_options;
+  return [...new Set(native?.length ? native : model.reasoning_options)];
+}
+
+export function normalizeReasoningEffortForModel(
+  model: {
+    supports_reasoning?: boolean | null;
+    reasoning_options: string[];
+    user_overrides?: Record<string, unknown>;
+    capabilities_json?: { reasoning?: { native?: string[] } };
+  },
+  requested: string | null | undefined,
+): string | null {
+  const value = String(requested ?? "").trim();
+  if (!value) return null;
+  return reasoningOptionsForModel(model).includes(value) ? value : null;
 }
 
 export function reasoningStatusForModel(model: {
