@@ -18,7 +18,7 @@ import {
 } from "./api";
 import { ModelAdapterSelect } from "./ModelAdapterSelect";
 import type { CapabilityRouteMode, ModelAdapterId, ModelCapability, ModelConnection, ModelProfile, ModelRoute, ModelSettingsPayload } from "./types";
-import { REASONING_CHOICES, reasoningStatusForModel, updateReasoningOptions } from "./reasoning";
+import { REASONING_CHOICES, reasoningOptionsForModel, reasoningStatusForModel, updateReasoningOptions } from "./reasoning";
 
 type ConnectionDraft = {
   name: string; provider: string; base_url: string; api_key: string;
@@ -168,9 +168,7 @@ export function ModelSettingsPage(props: {
   const testModel = availableModels.find((model) => model.model_id === testModelId)
     ?? availableModels.find((model) => capabilityRouteForSelection?.connection_id === selected?.id && capabilityRouteForSelection?.model_id === model.model_id)
     ?? availableModels[0];
-  const testEffort = testModel?.supports_reasoning
-    ? (testModel.capabilities_json?.reasoning?.native?.at(-1) ?? testModel.reasoning_options.at(-1) ?? null)
-    : null;
+  const testEffort = testModel ? reasoningOptionsForModel(testModel).at(-1) ?? null : null;
 
   const currentModelLabel = (capability: ModelCapability): string => {
     const state = capability === "primary" ? null : capabilityState(capability);
