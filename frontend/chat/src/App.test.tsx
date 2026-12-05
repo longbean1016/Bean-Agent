@@ -2393,3 +2393,31 @@ it("ignores a stale session history response after navigating elsewhere", async 
   expect(screen.getByText("second history", { selector: ".user-text" })).toBeVisible();
   expect(screen.queryByText("stale first history", { selector: ".user-text" })).not.toBeInTheDocument();
 });
+
+it("失效默认路由会阻止发送", async () => {
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    if (String(input) === "/api/settings") return {
+      ok: true,
+      json: async () => ({
+        routing_required: true,
+        default_route: { connection_id: "disabled", model_id: "model-a" },
+        catalog: {},
+        connections: [{
+          id: "disabled", name: "停用连接", provider: "", base_url: "https://example.com/v1",
+          has_api_key: true, enabled: false, default_adapter: "generic_openai", revision: 1,
+          created_at: "", updated_at: "", models: [{
+            connection_id: "disabled", model_id: "model-a", display_name: "Model A",
+            context_window: 32000, max_output_tokens: 4000, supports_tools: true,
+            supports_vision: false, supports_reasoning: false, reasoning_options: [],
+            adapter: "generic_openai", metadata_source: "unknown", metadata_updated_at: null,
+            user_overrides: {}, available: true, revision: 1, discovered_at: "",
+          }],
+        }],
+      }),
+    } as Response;
+    return { ok: true, json: async () => ({ items: [], total: 0 }) } as Response;
+  }));
+  render(<App />);
+
+  await waitFor(() => expect(screen.getByRole("button", { name: "发送" })).toBeDisabled());
+});

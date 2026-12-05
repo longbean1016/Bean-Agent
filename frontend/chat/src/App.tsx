@@ -359,12 +359,22 @@ export function App() {
       .catch((error) => dispatch(errorFrame(error)));
   }, [chat.sessionId, modelSettings.connections, modelSettings.default_route, modelSettings.routing_required]);
 
-  const selectModelRoute = useCallback((route: ModelRoute) => {
-    const normalizedRoute = normalizeModelRoute(route, modelSettings.connections) ?? route;
+  const selectModelRoute = useCallback(async (route: ModelRoute) => {
+    const normalizedRoute = normalizeModelRoute(route, modelSettings.connections);
+    if (!normalizedRoute) {
+      const error = new Error("所选模型或连接当前不可用");
+      dispatch(errorFrame(error));
+      throw error;
+    }
     setSelectedModelRoute(normalizedRoute);
     if (chat.sessionId) dispatch({ type: "context.usage.reset", session_id: chat.sessionId });
     if (chat.sessionId && modelSettings.routing_required) {
-      void saveSessionModelRoute(chat.sessionId, normalizedRoute).catch((error) => dispatch(errorFrame(error)));
+      try {
+        await saveSessionModelRoute(chat.sessionId, normalizedRoute);
+      } catch (error) {
+        dispatch(errorFrame(error));
+        throw error;
+      }
     }
   }, [chat.sessionId, modelSettings.connections, modelSettings.routing_required]);
 
@@ -2418,9 +2428,10 @@ function SessionUsageStats({ usage }: { usage?: SessionUsage }) {
 
 function normalizeModelRoute(route: ModelRoute | null, connections: ModelConnection[]): ModelRoute | null {
   if (!route) return null;
-  const profile = connections.find((connection) => connection.id === route.connection_id)
-    ?.models.find((model) => model.model_id === route.model_id);
-  if (!profile) return route;
+  const connection = connections.find((item) => item.id === route.connection_id);
+  if (!connection?.enabled) return null;
+  const profile = connection.models.find((model) => model.model_id === route.model_id);
+  if (!profile?.available) return null;
   const reasoningEffort = normalizeReasoningEffortForModel(profile, route.reasoning_effort);
   return reasoningEffort === (route.reasoning_effort ?? null)
     ? route
@@ -2432,7 +2443,7 @@ function ModelRouteControl(props: {
   route: ModelRoute | null;
   profile?: ModelProfile;
   disabled: boolean;
-  onChange: (route: ModelRoute) => void;
+  onChange: (route: ModelRoute) => void | Promise<void>;
 }) {
   const [open, setOpen] = useState(false);
   const [view, setView] = useState<"overview" | "models" | "reasoning">("overview");
@@ -2497,6 +2508,10 @@ function ModelRouteControl(props: {
     setView("overview");
     setQuery("");
   };
+  const commitRoute = (route: ModelRoute) => {
+    // 路由持久化失败由上层展示；这里吞掉拒绝，避免 UI 事件产生未处理 Promise。
+    void Promise.resolve(props.onChange(route)).catch(() => undefined);
+  };
   const openView = (next: "models" | "reasoning") => {
     setQuery("");
     setView(next);
@@ -2547,7 +2562,7 @@ function ModelRouteControl(props: {
                     model,
                     props.route?.reasoning_effort,
                   );
-                  props.onChange({ connection_id: connection.id, model_id: model.model_id, reasoning_effort: keepEffort });
+                  commitRoute({ connection_id: connection.id, model_id: model.model_id, reasoning_effort: keepEffort });
                   close();
                 }}
               ><span><strong>{model.display_name}</strong><small>{model.model_id}</small></span><small>{model.context_window ? formatTokenCount(model.context_window) : "--"}</small>{selected ? <Check size={15} aria-hidden="true" /> : null}</button>;
@@ -2568,7 +2583,7 @@ function ModelRouteControl(props: {
               aria-pressed={selected}
               key={effort ?? "model-default"}
               onClick={() => {
-                if (props.route) props.onChange({ ...props.route, reasoning_effort: effort });
+                if (props.route) commitRoute({ ...props.route, reasoning_effort: effort });
                 close();
               }}
             ><span><strong>{label}</strong></span>{selected ? <Check size={15} aria-hidden="true" /> : null}</button>;

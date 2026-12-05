@@ -72,7 +72,7 @@ export function ModelSettingsPage(props: {
   settings: ModelSettingsPayload;
   onBack: () => void;
   onRefresh: () => Promise<ModelSettingsPayload>;
-  onDefaultRoute: (route: ModelRoute) => void;
+  onDefaultRoute: (route: ModelRoute) => void | Promise<void>;
 }) {
   const [activeCapability, setActiveCapability] = useState<ModelCapability>("primary");
   const [capabilityModeOverrides, setCapabilityModeOverrides] = useState<Partial<Record<ConfigurableCapability, "follow" | "independent">>>({});
@@ -276,7 +276,7 @@ export function ModelSettingsPage(props: {
       return run("default", async () => {
         const route = await saveDefaultModelRoute({ connection_id: selected?.id || model.connection_id, model_id: model.model_id });
         setTestModelId(model.model_id);
-        props.onDefaultRoute(route);
+        await props.onDefaultRoute(route);
         await props.onRefresh();
         setNotice("已设为默认并切换当前会话");
       });

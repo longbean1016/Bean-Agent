@@ -288,7 +288,18 @@ class ModelSettingsService:
             # 清除模型级协议覆盖时必须立刻回落到连接默认值；仅删 overrides 会保留旧的有效协议。
             overrides.pop("protocol", None)
             current = replace(current, protocol=self._connection(connection_id).wire_api)
-        return self.store.save_model(current.with_overrides(overrides)).public_dict()
+        saved = self.store.save_model(current.with_overrides(overrides))
+        allowed_efforts = (
+            set(saved.reasoning_options)
+            if saved.supports_reasoning is True
+            else set()
+        )
+        self.store.normalize_model_reasoning_routes(
+            connection_id,
+            model_id,
+            allowed_efforts,
+        )
+        return saved.public_dict()
 
     def get_route(self, session_key: str | None = None) -> ModelRoute | None:
         if session_key:

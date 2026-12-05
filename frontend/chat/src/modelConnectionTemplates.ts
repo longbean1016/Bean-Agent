@@ -17,7 +17,7 @@ export const MODEL_CONNECTION_TEMPLATE_GROUPS: ReadonlyArray<{
 }> = [
   {
     id: "common",
-    title: "常用服务",
+    title: "内置模板",
     templates: [
       {
         id: "deepseek",
@@ -59,7 +59,7 @@ export const MODEL_CONNECTION_TEMPLATE_GROUPS: ReadonlyArray<{
   },
   {
     id: "custom",
-    title: "自定义",
+    title: "自定义连接",
     templates: [],
   },
 ];
