@@ -344,7 +344,7 @@ export function App() {
   const refreshModelSettings = useCallback(async () => {
     const loaded = await fetchModelSettings();
     setModelSettings(loaded);
-    setSelectedModelRoute((current) => current ?? loaded.default_route);
+    setSelectedModelRoute((current) => normalizeModelRoute(current ?? loaded.default_route, loaded.connections));
     return loaded;
   }, []);
 
@@ -355,17 +355,18 @@ export function App() {
   useEffect(() => {
     if (!chat.sessionId || !modelSettings.routing_required) return;
     void fetchSessionModelRoute(chat.sessionId)
-      .then((route) => setSelectedModelRoute(route ?? modelSettings.default_route))
+      .then((route) => setSelectedModelRoute(normalizeModelRoute(route ?? modelSettings.default_route, modelSettings.connections)))
       .catch((error) => dispatch(errorFrame(error)));
-  }, [chat.sessionId, modelSettings.default_route, modelSettings.routing_required]);
+  }, [chat.sessionId, modelSettings.connections, modelSettings.default_route, modelSettings.routing_required]);
 
   const selectModelRoute = useCallback((route: ModelRoute) => {
-    setSelectedModelRoute(route);
+    const normalizedRoute = normalizeModelRoute(route, modelSettings.connections) ?? route;
+    setSelectedModelRoute(normalizedRoute);
     if (chat.sessionId) dispatch({ type: "context.usage.reset", session_id: chat.sessionId });
     if (chat.sessionId && modelSettings.routing_required) {
-      void saveSessionModelRoute(chat.sessionId, route).catch((error) => dispatch(errorFrame(error)));
+      void saveSessionModelRoute(chat.sessionId, normalizedRoute).catch((error) => dispatch(errorFrame(error)));
     }
-  }, [chat.sessionId, modelSettings.routing_required]);
+  }, [chat.sessionId, modelSettings.connections, modelSettings.routing_required]);
 
   useEffect(() => {
     if (initialPage === "chat" && !initialRouteSession && initialSession) {
@@ -2415,6 +2416,17 @@ function SessionUsageStats({ usage }: { usage?: SessionUsage }) {
   );
 }
 
+function normalizeModelRoute(route: ModelRoute | null, connections: ModelConnection[]): ModelRoute | null {
+  if (!route) return null;
+  const profile = connections.find((connection) => connection.id === route.connection_id)
+    ?.models.find((model) => model.model_id === route.model_id);
+  if (!profile) return route;
+  const reasoningEffort = normalizeReasoningEffortForModel(profile, route.reasoning_effort);
+  return reasoningEffort === (route.reasoning_effort ?? null)
+    ? route
+    : { ...route, reasoning_effort: reasoningEffort };
+}
+
 function ModelRouteControl(props: {
   connections: ModelConnection[];
   route: ModelRoute | null;
@@ -2453,14 +2465,6 @@ function ModelRouteControl(props: {
     )) : group.models,
   })).filter((group) => group.models.length);
 
-  useEffect(() => {
-    if (!props.route?.reasoning_effort || !currentProfile) return;
-    // 持久化路由可能来自旧客户端或旧模型能力；发现非法档位时主动回落为模型默认。
-    if (normalizeReasoningEffortForModel(currentProfile, props.route.reasoning_effort)
-      !== props.route.reasoning_effort) {
-      props.onChange({ ...props.route, reasoning_effort: null });
-    }
-  }, [currentProfile, props.onChange, props.route]);
   useEffect(() => {
     if (!open) return undefined;
     const onPointerDown = (event: PointerEvent) => {
@@ -2502,7 +2506,7 @@ function ModelRouteControl(props: {
     <button
       type="button"
       className="model-route-trigger"
-      aria-label={`模型与推理：${modelLabel}${currentProfile?.supports_reasoning ? ` ${selectedEffortLabel}` : ""}`}
+      aria-label={`模型与推理：${modelLabel}${efforts.length ? ` ${selectedEffortLabel}` : ""}`}
       aria-expanded={open}
       disabled={props.disabled}
       onClick={() => {
@@ -2512,7 +2516,7 @@ function ModelRouteControl(props: {
       }}
     >
       <strong>{modelLabel}</strong>
-      {currentProfile?.supports_reasoning ? <span>{selectedEffortLabel}</span> : null}
+      {efforts.length ? <span>{selectedEffortLabel}</span> : null}
       <ChevronDown size={17} aria-hidden="true" />
     </button>
     {open ? <div className="model-route-popover" role="menu" aria-label="模型与推理设置">

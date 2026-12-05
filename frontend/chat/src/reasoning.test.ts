@@ -37,5 +37,15 @@ it("按模型显式能力归一化思考档位", () => {
   expect(reasoningOptionsForModel(model)).toEqual(["none", "high"]);
   expect(normalizeReasoningEffortForModel(model, "high")).toBe("high");
   expect(normalizeReasoningEffortForModel(model, "max")).toBeNull();
-  expect(normalizeReasoningEffortForModel({ ...model, supports_reasoning: false }, "high")).toBeNull();
+expect(normalizeReasoningEffortForModel({ ...model, supports_reasoning: false }, "high")).toBeNull();
+  expect(reasoningOptionsForModel({
+    supports_reasoning: null,
+    reasoning_options: ["high"],
+  })).toEqual([]);
+  const withStaleNative = {
+    supports_reasoning: true,
+    reasoning_options: [],
+    capabilities_json: { reasoning: { native: ["stale"] } },
+  };
+  expect(reasoningOptionsForModel(withStaleNative)).toEqual([]);
 });
