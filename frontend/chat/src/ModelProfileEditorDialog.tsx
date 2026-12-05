@@ -32,18 +32,51 @@ function positiveInteger(value: string, label: string): number | null {
   return parsed;
 }
 
-function validateCapabilities(value: Record<string, unknown>): void {
-  for (const key of ["reasoning", "prompt_cache", "tool_schema"]) {
-    const section = value[key];
-    if (section !== undefined && (typeof section !== "object" || section === null || Array.isArray(section))) {
-      throw new Error(`高级能力 ${key} 必须是对象`);
-    }
+function asObject(value: unknown, label: string): Record<string, unknown> | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new Error(`高级能力 ${label} 必须是对象`);
   }
-  const reasoning = value.reasoning;
-  if (reasoning && typeof reasoning === "object" && !Array.isArray(reasoning)) {
-    const native = (reasoning as Record<string, unknown>).native;
+  return value as Record<string, unknown>;
+}
+
+function validateProtocols(value: Record<string, unknown>, label: string): void {
+  const protocols = asObject(value.protocols, `${label}.protocols`);
+  if (!protocols) return;
+  for (const [protocol, capabilities] of Object.entries(protocols)) {
+    if (protocol !== "chat_completions" && protocol !== "responses") {
+      throw new Error(`高级能力 ${label}.protocols 包含无效 Wire API`);
+    }
+    asObject(capabilities, `${label}.protocols.${protocol}`);
+  }
+}
+
+function validateCapabilities(value: Record<string, unknown>): void {
+  const reasoning = asObject(value.reasoning, "reasoning");
+  if (reasoning) {
+    const native = reasoning.native;
     if (native !== undefined && (!Array.isArray(native) || native.some((item) => typeof item !== "string"))) {
       throw new Error("高级能力 reasoning.native 必须是字符串数组");
+    }
+    asObject(reasoning.aliases, "reasoning.aliases");
+  }
+  const promptCache = asObject(value.prompt_cache, "prompt_cache");
+  if (promptCache) {
+    if (promptCache.key_policy !== undefined
+      && !["omit", "session", "custom"].includes(String(promptCache.key_policy))) {
+      throw new Error("高级能力 prompt_cache.key_policy 无效");
+    }
+    validateProtocols(promptCache, "prompt_cache");
+  }
+  const toolSchema = asObject(value.tool_schema, "tool_schema");
+  if (toolSchema) {
+    validateProtocols(toolSchema, "tool_schema");
+    const protocols = toolSchema.protocols as Record<string, Record<string, unknown>> | undefined;
+    for (const [protocol, capabilities] of Object.entries(protocols ?? {})) {
+      const mode = capabilities.mode;
+      if (mode !== undefined && !["explicit_epoch", "allowed_tools", "generic_dispatcher"].includes(String(mode))) {
+        throw new Error(`高级能力 tool_schema.protocols.${protocol}.mode 无效`);
+      }
     }
   }
 }
@@ -154,14 +187,15 @@ export function ModelProfileEditorDialog(props: {
           <h3 className="model-capability-section-title">容量</h3>
           <label htmlFor={contextWindowId}><span>上下文窗口</span><input id={contextWindowId} type="number" min="1" value={contextWindow} onChange={(event) => setContextWindow(event.target.value)} /></label>
           <label htmlFor={maxOutputId}><span>最大输出 token</span><input id={maxOutputId} type="number" min="1" value={maxOutputTokens} onChange={(event) => setMaxOutputTokens(event.target.value)} /></label>
-          <h3 className="model-capability-section-title">输入与工具</h3>
+          <h3 className="model-capability-section-title">输入能力</h3>
           <div className="model-capability-checkboxes">
-            <label><input type="checkbox" checked={supportsTools === true} onChange={(event) => setSupportsTools(event.target.checked)} />支持工具</label>
             <label><input type="checkbox" checked={supportsVision === true} onChange={(event) => setSupportsVision(event.target.checked)} />支持视觉</label>
           </div>
-          <h3 className="model-capability-section-title">推理与协议</h3>
-          <div className="model-adapter-field"><span>模型适配器</span><ModelAdapterSelect value={adapter} ariaLabel="模型适配器" onChange={setAdapter} /></div>
-          <div className="model-adapter-field"><span>连接 Wire API</span><label className="model-protocol-toggle"><input type="checkbox" checked={overrideProtocol} onChange={(event) => setOverrideProtocol(event.target.checked)} />覆盖连接 Wire API</label>{overrideProtocol ? <WireApiSelect value={wireApi} ariaLabel="模型 Wire API" onChange={setWireApi} /> : null}</div>
+          <h3 className="model-capability-section-title">工具能力</h3>
+          <div className="model-capability-checkboxes">
+            <label><input type="checkbox" checked={supportsTools === true} onChange={(event) => setSupportsTools(event.target.checked)} />支持工具</label>
+          </div>
+          <h3 className="model-capability-section-title">推理能力</h3>
           <fieldset className="model-reasoning-editor">
             <legend>推理能力</legend>
             <label className="model-reasoning-support"><input type="checkbox" checked={supportsReasoning === true} onChange={(event) => {
@@ -170,6 +204,9 @@ export function ModelProfileEditorDialog(props: {
             }} />支持推理</label>
             {supportsReasoning === true ? <div className="model-reasoning-options">{REASONING_CHOICES.map((choice) => <label key={choice}><input type="checkbox" checked={reasoningOptions.includes(choice)} onChange={(event) => toggleReasoningOption(choice, event.target.checked)} />{choice}</label>)}</div> : null}
           </fieldset>
+          <h3 className="model-capability-section-title">协议</h3>
+          <div className="model-adapter-field"><span>模型适配器</span><ModelAdapterSelect value={adapter} ariaLabel="模型适配器" onChange={setAdapter} /></div>
+          <div className="model-adapter-field"><span>连接 Wire API</span><label className="model-protocol-toggle"><input type="checkbox" checked={overrideProtocol} onChange={(event) => setOverrideProtocol(event.target.checked)} />覆盖连接 Wire API</label>{overrideProtocol ? <WireApiSelect value={wireApi} ariaLabel="模型 Wire API" onChange={setWireApi} /> : null}</div>
           <h3 className="model-capability-section-title">高级能力</h3>
           <label className="wide" htmlFor={capabilitiesId}><span>高级能力 JSON</span><textarea id={capabilitiesId} rows={7} value={capabilitiesText} onChange={(event) => setCapabilitiesText(event.target.value)} /></label>
           {error ? <p className="model-capability-error" role="alert">{error}</p> : null}
