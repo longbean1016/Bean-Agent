@@ -56,7 +56,7 @@ import { extensionKindFromPath, EXTENSION_PATHS, isModelSettingsPath, MODEL_SETT
 import type { ExtensionKind } from "./chatRoute";
 import { groupMessagesIntoNavigationTurns, TurnNavigator, turnsFromMessages } from "./TurnNavigator";
 import { BeanWebSocketClient } from "./websocketClient";
-import { reasoningOptionsForModel, reasoningStatusForModel } from "./reasoning";
+import { reasoningEffortLabel, reasoningOptionsForModel } from "./reasoning";
 
 const SESSION_STORAGE_KEY = "beanagent.session_id";
 const THEME_STORAGE_KEY = "beanagent.theme";
@@ -2441,6 +2441,7 @@ function ModelRouteControl(props: {
   const selectedEffort = efforts.includes(props.route?.reasoning_effort ?? "")
     ? props.route?.reasoning_effort ?? ""
     : "";
+  const selectedEffortLabel = reasoningEffortLabel(selectedEffort);
   const normalizedQuery = query.trim().toLocaleLowerCase();
   const filtered = available.map((group) => ({
     ...group,
@@ -2492,7 +2493,7 @@ function ModelRouteControl(props: {
     <button
       type="button"
       className="model-route-trigger"
-      aria-label={`模型与推理：${modelLabel}${selectedEffort ? ` ${selectedEffort}` : ""}`}
+      aria-label={`模型与推理：${modelLabel}${currentProfile?.supports_reasoning ? ` ${selectedEffortLabel}` : ""}`}
       aria-expanded={open}
       disabled={props.disabled}
       onClick={() => {
@@ -2502,7 +2503,7 @@ function ModelRouteControl(props: {
       }}
     >
       <strong>{modelLabel}</strong>
-      {currentProfile?.supports_reasoning ? <span>{selectedEffort || reasoningStatusForModel(currentProfile)}</span> : null}
+      {currentProfile?.supports_reasoning ? <span>{selectedEffortLabel}</span> : null}
       <ChevronDown size={17} aria-hidden="true" />
     </button>
     {open ? <div className="model-route-popover" role="menu" aria-label="模型与推理设置">
@@ -2510,8 +2511,8 @@ function ModelRouteControl(props: {
         <button type="button" role="menuitem" aria-label={`选择模型，当前 ${modelLabel}`} onClick={() => openView("models")}>
           <strong>模型</strong><span>{modelLabel}</span><ChevronRight size={18} aria-hidden="true" />
         </button>
-        {efforts.length ? <button type="button" role="menuitem" aria-label={`选择推理等级，当前 ${selectedEffort || "未选择"}`} onClick={() => openView("reasoning")}>
-          <strong>推理等级</strong><span>{selectedEffort || "未选择"}</span><ChevronRight size={18} aria-hidden="true" />
+        {efforts.length ? <button type="button" role="menuitem" aria-label={`选择推理等级，当前 ${selectedEffortLabel}`} onClick={() => openView("reasoning")}>
+          <strong>推理等级</strong><span>{selectedEffortLabel}</span><ChevronRight size={18} aria-hidden="true" />
         </button> : null}
       </div> : null}
       {view === "models" ? <div className="model-route-subview">
@@ -2543,6 +2544,15 @@ function ModelRouteControl(props: {
       {view === "reasoning" ? <div className="model-route-subview">
         <header><button type="button" className="icon-button" aria-label="返回模型与推理设置" onClick={() => setView("overview")}><ChevronLeft size={18} /></button><strong>选择推理等级</strong></header>
         <div className="model-route-options reasoning-options">
+          <button
+            type="button"
+            className={selectedEffort ? "" : "selected"}
+            aria-pressed={!selectedEffort}
+            onClick={() => {
+              if (props.route) props.onChange({ ...props.route, reasoning_effort: null });
+              close();
+            }}
+          ><span><strong>{reasoningEffortLabel(null)}</strong></span>{selectedEffort ? null : <Check size={15} aria-hidden="true" />}</button>
           {efforts.map((effort) => <button
             type="button"
             className={selectedEffort === effort ? "selected" : ""}
@@ -2552,7 +2562,7 @@ function ModelRouteControl(props: {
               if (props.route) props.onChange({ ...props.route, reasoning_effort: effort });
               close();
             }}
-          ><span><strong>{effort}</strong></span>{selectedEffort === effort ? <Check size={15} aria-hidden="true" /> : null}</button>)}
+          ><span><strong>{reasoningEffortLabel(effort)}</strong></span>{selectedEffort === effort ? <Check size={15} aria-hidden="true" /> : null}</button>)}
         </div>
       </div> : null}
     </div> : null}
