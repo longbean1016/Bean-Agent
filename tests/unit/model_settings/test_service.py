@@ -38,6 +38,7 @@ async def test_connection_discovery_and_route_round_trip_without_key_exposure(tm
 
     payload = settings.list_connections()[0]
     assert payload["base_url"] == "https://example.com/v1"
+    assert payload["wire_api"] == "chat_completions"
     assert payload["has_api_key"] is True
     assert payload["api_key_preview"] == "top-...cret"
     assert "api_key" not in payload
@@ -164,6 +165,12 @@ def test_connection_wire_api_defaults_and_model_override(tmp_path: Path) -> None
     assert inherited is not None and inherited.protocol == "chat_completions"
     assert overridden is not None and overridden.protocol == "chat_completions"
 
+    settings.update_connection(connection["id"], {"wire_api": "responses"})
+    inherited = settings.store.get_model(connection["id"], "inherit")
+    overridden = settings.store.get_model(connection["id"], "override")
+    assert inherited is not None and inherited.protocol == "responses"
+    assert overridden is not None and overridden.protocol == "chat_completions"
+
 
 def test_connection_rejects_unknown_wire_api(tmp_path: Path) -> None:
     settings = service(tmp_path)
@@ -173,4 +180,16 @@ def test_connection_rejects_unknown_wire_api(tmp_path: Path) -> None:
             "base_url": "https://example.com/v1",
             "api_key": "top-secret",
             "wire_api": "unsupported",
+        })
+
+
+@pytest.mark.parametrize("wire_api", [None, "", "  "])
+def test_connection_rejects_blank_wire_api(tmp_path: Path, wire_api: str | None) -> None:
+    settings = service(tmp_path)
+    with pytest.raises(ModelSettingsValidationError, match="Wire API"):
+        settings.create_connection({
+            "name": "bad",
+            "base_url": "https://example.com/v1",
+            "api_key": "top-secret",
+            "wire_api": wire_api,
         })
