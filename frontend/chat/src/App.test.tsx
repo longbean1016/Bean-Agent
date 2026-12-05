@@ -136,12 +136,13 @@ it("按连接选择同名模型并把路由加入发送帧", async () => {
   expect(screen.queryByRole("button", { name: "连接一 / 同名模型 · 32K" })).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "连接二 / 同名模型 · 128K" }));
   expect(await screen.findByRole("button", { name: "上下文容量 128K" })).toBeVisible();
-  fireEvent.click(screen.getByRole("button", { name: "模型与推理：同名模型" }));
-  fireEvent.click(screen.getByRole("menuitem", { name: "选择推理等级，当前 未选择" }));
-  expect(screen.getByRole("button", { name: "max" })).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "模型与推理：同名模型 模型默认" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "选择推理等级，当前 模型默认" }));
+  expect(screen.getByRole("button", { name: "模型默认" })).toBeVisible();
+  expect(screen.getByRole("button", { name: "最高" })).toBeVisible();
   expect(screen.queryByRole("button", { name: "默认" })).not.toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", { name: "high" }));
-  expect(screen.getByRole("button", { name: "模型与推理：同名模型 high" })).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "高" }));
+  expect(screen.getByRole("button", { name: "模型与推理：同名模型 高" })).toBeVisible();
   fireEvent.change(screen.getByPlaceholderText("输入消息，或附加文本与图片"), { target: { value: "route test" } });
   fireEvent.click(screen.getByRole("button", { name: "发送" }));
 

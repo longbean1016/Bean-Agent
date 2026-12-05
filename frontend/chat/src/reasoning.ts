@@ -2,6 +2,33 @@ export const REASONING_CHOICES = [
   "none", "enabled", "minimal", "low", "medium", "high", "xhigh", "max",
 ] as const;
 
+export function reasoningEffortLabel(value: string | null | undefined): string {
+  switch (value) {
+    case null:
+    case undefined:
+    case "":
+      return "模型默认";
+    case "none":
+      return "关闭";
+    case "enabled":
+      return "开启";
+    case "minimal":
+      return "极低";
+    case "low":
+      return "低";
+    case "medium":
+      return "中";
+    case "high":
+      return "高";
+    case "xhigh":
+      return "极高";
+    case "max":
+      return "最高";
+    default:
+      return value;
+  }
+}
+
 export function reasoningOptionsForModel(model: {
   reasoning_options: string[];
   capabilities_json?: { reasoning?: { native?: string[] } };
