@@ -16,8 +16,9 @@ from tools.memorize import MemorizeTool
 from tools.message_lookup import FetchMessagesTool, SearchMessagesTool
 from tools.recall_memory import RecallMemoryTool
 from tools.registry import ToolRegistry
-from tools.tool_search import ToolSearchTool
 from tools.shell import ShellTool
+from tools.tool_dispatch import ToolDispatchTool
+from tools.tool_search import ToolSearchTool
 from tools.vision import ReadImageVisionTool
 from tools.web_fetch import AsyncHttpClient as FetchHttpClient, WebFetchTool
 from tools.web_search import AsyncHttpClient as SearchHttpClient, WebSearchTool
@@ -100,6 +101,7 @@ def register_all(
     """注册当前依赖实际支持的全部内置工具。"""
 
     registry.register(ToolSearchTool(registry), always_on=True)
+    registry.register(ToolDispatchTool(registry), always_on=False)
     registry.register(
         ShellTool(
             allow_network=allow_shell_network,

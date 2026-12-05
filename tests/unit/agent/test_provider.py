@@ -17,7 +17,16 @@ from agent.provider import (
     ContentSafetyError,
     ContextLengthError,
     LLMProvider,
+    RequestPrefixGuardRejected,
+    WireProtocolError,
     create_vision_provider,
+)
+from agent.provider_cache import ProviderCachePolicy
+from agent.tool_schema_plan import (
+    ToolSchemaMode,
+    ToolSchemaPlan,
+    ToolSchemaPolicy,
+    ToolSchemaPlanner,
 )
 
 
@@ -115,6 +124,175 @@ def test_provider_exposes_context_budget_and_estimator() -> None:
         [{"role": "user", "content": "问题"}],
         [{"type": "function", "function": {"name": "tool"}}],
     ) > 0
+
+
+@pytest.mark.asyncio
+async def test_provider_uses_explicit_chat_completions_wire_api() -> None:
+    response = _ns(
+        choices=[_ns(message=_ns(content="完成", tool_calls=[]))],
+        usage=None,
+    )
+    client = _Client(response)
+    config = LLMConfig(api_key="test-key", model="responses-looking-model")
+    provider = LLMProvider(
+        config,
+        wire_api="chat_completions",
+    )
+    provider._client = client
+
+    result = await provider.complete([{"role": "user", "content": "问题"}])
+
+    assert result.content == "完成"
+    assert provider.wire_api == "chat_completions"
+    assert len(client.completions.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_unknown_wire_api_fails_before_provider_request() -> None:
+    client = _Client()
+    config = LLMConfig(api_key="test-key", model="test-model")
+    provider = LLMProvider(
+        config,
+        wire_api="unknown_wire",
+    )
+    provider._client = client
+
+    with pytest.raises(ValueError, match="不支持的 Wire API"):
+        await provider.complete([{"role": "user", "content": "问题"}])
+
+    assert client.completions.calls == []
+
+
+@pytest.mark.asyncio
+async def test_malformed_wire_response_is_normalized_without_retry() -> None:
+    client = _Client(_ns(choices=[], usage=None))
+    provider = _provider(client)
+
+    with pytest.raises(WireProtocolError, match="choices"):
+        await provider.complete([{"role": "user", "content": "问题"}])
+
+    assert len(client.completions.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_chat_wire_serializes_resolved_cache_policy_fields() -> None:
+    response = _ns(
+        choices=[_ns(message=_ns(content="完成", tool_calls=[]))],
+        usage=None,
+    )
+    client = _Client(response)
+    provider = _provider(client)
+    policy = ProviderCachePolicy(
+        protocol="chat_completions",
+        cache_key="shared-prefix",
+        retention="24h",
+        request_fields={
+            "prompt_cache_key": "shared-prefix",
+            "prompt_cache_retention": "24h",
+        },
+    )
+
+    await provider.complete(
+        [{"role": "user", "content": "问题"}],
+        prompt_cache_policy=policy,
+    )
+
+    request = client.completions.calls[0]
+    assert request["prompt_cache_key"] == "shared-prefix"
+    assert request["prompt_cache_retention"] == "24h"
+
+
+@pytest.mark.asyncio
+async def test_chat_wire_strips_unapproved_cache_fields_from_extra_body() -> None:
+    response = _ns(
+        choices=[_ns(message=_ns(content="完成", tool_calls=[]))],
+        usage=None,
+    )
+    client = _Client(response)
+    provider = _provider(
+        client,
+        extra_body={
+            "prompt_cache_key": "leaked",
+            "prompt_cache_retention": "24h",
+            "cache_control": {"type": "ephemeral"},
+            "allowed_tools": ["unsafe"],
+            "temperature": 0.2,
+        },
+    )
+
+    await provider.complete([{"role": "user", "content": "问题"}])
+
+    request = client.completions.calls[0]
+    assert request["extra_body"] == {"temperature": 0.2}
+    assert "prompt_cache_key" not in request
+
+
+@pytest.mark.asyncio
+async def test_cache_policy_cannot_override_core_wire_fields() -> None:
+    response = _ns(
+        choices=[_ns(message=_ns(content="完成", tool_calls=[]))],
+        usage=None,
+    )
+    client = _Client(response)
+    provider = _provider(client)
+    policy = ProviderCachePolicy(
+        protocol="chat_completions",
+        request_fields={
+            "model": "hijacked",
+            "messages": [],
+            "prompt_cache_key": "safe-key",
+        },
+    )
+
+    await provider.complete(
+        [{"role": "user", "content": "问题"}],
+        prompt_cache_policy=policy,
+    )
+
+    request = client.completions.calls[0]
+    assert request["model"] == provider.model
+    assert request["messages"][0]["content"] == "问题"
+    assert request["prompt_cache_key"] == "safe-key"
+
+
+@pytest.mark.asyncio
+async def test_chat_wire_serializes_allowed_tools_without_changing_schema() -> None:
+    response = _ns(
+        choices=[_ns(message=_ns(content="完成", tool_calls=[]))],
+        usage=None,
+    )
+    client = _Client(response)
+    provider = _provider(client)
+    schemas = [{
+        "type": "function",
+        "function": {"name": "tool_search", "parameters": {"type": "object"}},
+    }, {
+        "type": "function",
+        "function": {"name": "hidden", "parameters": {"type": "object"}},
+    }]
+    planner = ToolSchemaPlanner.create(
+        policy=ToolSchemaPolicy(
+            mode=ToolSchemaMode.ALLOWED_TOOLS,
+            allowed_tools_field="allowed_tools",
+        ),
+        schema_order=("tool_search", "hidden"),
+        visible_order=("tool_search",),
+        schema_loader=lambda names: schemas,
+    )
+    plan = planner.update_visible_names(
+        ("tool_search", "hidden"),
+        reason="tool_search_unlocked",
+    )
+
+    await provider.complete(
+        [{"role": "user", "content": "问题"}],
+        tools=schemas,
+        tool_schema_plan=plan,
+    )
+
+    request = client.completions.calls[0]
+    assert request["extra_body"]["allowed_tools"] == ["tool_search", "hidden"]
+    assert request["tools"] == schemas
 
 
 def test_create_vision_provider_builds_independent_configured_client(
@@ -331,7 +509,7 @@ async def test_request_observer_sees_normalized_provider_messages() -> None:
     )
     client = _Client(response)
     provider = _provider(client, provider="openai", model="gpt-test")
-    observed: list[tuple[list[dict[str, Any]], list[dict[str, Any]]]] = []
+    observed: list[object] = []
 
     await provider.chat(
         [
@@ -339,19 +517,128 @@ async def test_request_observer_sees_normalized_provider_messages() -> None:
             {"role": "system", "content": "规则二"},
             {"role": "user", "content": "问题"},
         ],
-        on_request=lambda messages, tools: observed.append((messages, tools)),
+        on_request=observed.append,
     )
 
-    assert observed == [
-        (
-            [
-                {"role": "system", "content": "规则一\n\n规则二"},
-                {"role": "user", "content": "问题"},
-            ],
-            [],
-        )
-    ]
+    assert len(observed) == 1
+    snapshot = observed[0]
+    assert snapshot.messages == (
+        {"role": "system", "content": "规则一\n\n规则二"},
+        {"role": "user", "content": "问题"},
+    )
+    assert snapshot.tools == ()
     assert "on_request" not in client.completions.calls[-1]
+
+
+@pytest.mark.asyncio
+async def test_request_observer_sees_final_chat_request_domain() -> None:
+    response = _ns(
+        choices=[_ns(message=_ns(content="完成", tool_calls=[]))],
+        usage=None,
+    )
+    client = _Client(response)
+    provider = _provider(client, provider="openai", model="gpt-test")
+    observed: list[object] = []
+    tool = {
+        "type": "function",
+        "function": {
+            "name": "echo",
+            "description": "回显",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    }
+    policy = ProviderCachePolicy(
+        protocol="chat_completions",
+        cache_key="shared",
+        retention="24h",
+        request_fields={
+            "prompt_cache_key": "shared",
+            "prompt_cache_retention": "24h",
+        },
+    )
+
+    await provider.chat(
+        [{"role": "user", "content": "问题"}],
+        [tool],
+        tool_choice="auto",
+        max_tokens=100,
+        extra_body={"service_tier": "priority"},
+        prompt_cache_policy=policy,
+        on_request=observed.append,
+    )
+
+    assert len(observed) == 1
+    snapshot = observed[0]
+    assert snapshot.protocol == "chat_completions"
+    assert snapshot.messages == ({"role": "user", "content": "问题"},)
+    assert snapshot.tools == (tool,)
+    assert snapshot.properties == {
+        "model": "gpt-test",
+        "max_tokens": 100,
+        "tool_choice": "auto",
+        "extra_body": {"service_tier": "priority"},
+        "prompt_cache_key": "shared",
+        "prompt_cache_retention": "24h",
+    }
+    assert "on_request" not in client.completions.calls[-1]
+
+
+@pytest.mark.asyncio
+async def test_request_guard_rejection_stops_request_before_transport() -> None:
+    response = _ns(
+        choices=[_ns(message=_ns(content="不应发送", tool_calls=[]))],
+        usage=None,
+    )
+    client = _Client(response)
+    provider = _provider(client)
+
+    def reject(_snapshot: object) -> None:
+        raise RequestPrefixGuardRejected("input_mismatch")
+
+    with pytest.raises(RequestPrefixGuardRejected, match="input_mismatch"):
+        await provider.chat(
+            [{"role": "user", "content": "问题"}],
+            on_request=reject,
+        )
+
+    assert client.completions.calls == []
+
+
+@pytest.mark.asyncio
+async def test_request_observer_sees_final_chat_stream_payload() -> None:
+    stream = _Stream(
+        _ns(
+            choices=[
+                _ns(
+                    delta=_ns(
+                        content="完成",
+                        reasoning_content=None,
+                        tool_calls=[],
+                    )
+                )
+            ],
+            usage=None,
+        ),
+        _ns(choices=[], usage=None),
+    )
+    client = _Client(stream)
+    provider = _provider(client)
+    observed: list[object] = []
+
+    async def collect(_delta: dict[str, str]) -> None:
+        return None
+
+    await provider.chat(
+        [{"role": "user", "content": "问题"}],
+        on_content_delta=collect,
+        on_request=observed.append,
+    )
+
+    assert observed[0].properties["stream"] is True
+    assert observed[0].properties["stream_options"] == {
+        "include_usage": True
+    }
+    assert client.completions.calls[0]["stream"] is True
 
 
 def test_base_url_removes_completion_endpoint_suffix(

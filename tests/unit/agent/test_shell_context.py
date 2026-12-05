@@ -1,4 +1,4 @@
-"""环境摘要随会话环境下沉到 system 前缀，不进入每轮动态帧。"""
+"""环境摘要按 session 基线冻结在稳定层，变化时才追加动态差分。"""
 
 from unittest.mock import AsyncMock
 from types import SimpleNamespace

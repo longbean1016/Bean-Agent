@@ -91,11 +91,20 @@ class ModelProfile:
             "display_name", "context_window", "max_output_tokens",
             "supports_tools", "supports_vision", "supports_reasoning",
             "reasoning_options", "adapter",
-            "protocol",
+            "protocol", "capabilities_json", "prompt_cache",
         }
         values = {key: value for key, value in overrides.items() if key in allowed}
         if "reasoning_options" in values:
             values["reasoning_options"] = tuple(values["reasoning_options"] or ())
+        capabilities = dict(self.capabilities_json)
+        raw_capabilities = values.pop("capabilities_json", None)
+        if isinstance(raw_capabilities, dict):
+            capabilities.update(raw_capabilities)
+        prompt_cache = values.pop("prompt_cache", None)
+        if isinstance(prompt_cache, dict):
+            capabilities["prompt_cache"] = dict(prompt_cache)
+        if capabilities != self.capabilities_json:
+            values["capabilities_json"] = capabilities
         return replace(self, **values, user_overrides=dict(overrides))
 
     def public_dict(self) -> dict[str, Any]:

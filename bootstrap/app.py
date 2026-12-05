@@ -646,6 +646,8 @@ def build_core_runtime(
         workspace_loader=resolve_session_workspace,
         skill_snapshot_loader=sessions.load_skill_snapshot,
         skill_snapshot_writer=sessions.save_skill_snapshot,
+        reference_context_loader=sessions.load_reference_context,
+        reference_context_writer=sessions.save_reference_context,
         mcp_tool_names_loader=load_session_project_mcp_tools,
         shell_environment_loader=getattr(shell_tool, "environment_context", None),
     )

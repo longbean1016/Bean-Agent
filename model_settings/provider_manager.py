@@ -3,13 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 from dataclasses import dataclass, replace
 from time import perf_counter
 from typing import Any
 
 from agent.config_models import LLMConfig
 from agent.model_capabilities import resolve_context_window
-from agent.provider import LLMProvider
+from agent.provider import LLMProvider, supported_wire_apis
+from agent.provider_cache import (
+    ProviderCachePolicy,
+    resolve_provider_cache_policy,
+)
+from agent.tool_schema_plan import ToolSchemaPolicy, resolve_tool_schema_policy
 from model_settings.adapters import AdapterRegistry
 from model_settings.models import CapabilityProbe, ModelConnection, ModelProfile, ModelRoute
 from model_settings.secrets import SecretStore
@@ -27,7 +34,10 @@ class FrozenModelRoute:
     reasoning_effort: str | None
     effective_reasoning_effort: str | None
     runtime_id: str
-    cache_key: str
+    provider_key: str
+    lease_key: str
+    prompt_cache_policy: ProviderCachePolicy
+    tool_schema_policy: ToolSchemaPolicy
     connection_name: str = ""
     model_display_name: str = ""
 
@@ -43,7 +53,9 @@ class FrozenModelRoute:
             "reasoning_effort": self.reasoning_effort,
             "effective_reasoning_effort": self.effective_reasoning_effort,
             "model_runtime_id": self.runtime_id,
-            "lease_key": self.cache_key,
+            "lease_key": self.lease_key,
+            "prompt_cache_policy": self.prompt_cache_policy.to_dict(),
+            "tool_schema_policy": self.tool_schema_policy.to_dict(),
         }
         if self.connection_name:
             metadata["connection_name"] = self.connection_name
@@ -104,6 +116,21 @@ class ProviderManager:
             str(profile.revision), route.reasoning_effort or "",
         ))
         runtime_id = f"{connection.id}:{connection.revision}:{profile.model_id}:{profile.revision}"
+        # Provider 客户端可跨会话复用，但缓存策略和 lease 必须按会话冻结；
+        # 两者用同一个键保存会让后一次 freeze 覆盖前一会话的 cache key。
+        prompt_cache_policy = resolve_provider_cache_policy(
+            profile,
+            session_key=session_key,
+        )
+        policy_identity = json.dumps(
+            prompt_cache_policy.to_dict(),
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        lease_key = hashlib.sha256(
+            f"{key}\0{policy_identity}".encode("utf-8")
+        ).hexdigest()[:32]
         frozen = FrozenModelRoute(
             connection_id=connection.id,
             connection_revision=connection.revision,
@@ -113,13 +140,16 @@ class ProviderManager:
             reasoning_effort=route.reasoning_effort,
             effective_reasoning_effort=effective_effort,
             runtime_id=runtime_id,
-            cache_key=key,
+            provider_key=key,
+            lease_key=lease_key,
+            prompt_cache_policy=prompt_cache_policy,
+            tool_schema_policy=resolve_tool_schema_policy(profile),
             connection_name=connection.name,
             model_display_name=profile.display_name,
         )
         if key not in self._providers:
             self._providers[key] = self._create_provider(connection, profile, route, runtime_id)
-        self._routes[key] = frozen
+        self._routes[lease_key] = frozen
         return frozen
 
     async def acquire(self, metadata: dict[str, Any]) -> ProviderLease:
@@ -127,15 +157,19 @@ class ProviderManager:
         async with self._lock:
             if self._closed:
                 raise RuntimeError("ProviderManager 已关闭")
-            provider = self._providers.get(key)
             route = self._routes.get(key)
+            provider = (
+                self._providers.get(route.provider_key)
+                if route is not None
+                else None
+            )
             if provider is None or route is None:
                 raise ModelSettingsValidationError("模型路由快照已失效")
             self._active[key] = self._active.get(key, 0) + 1
         return ProviderLease(provider, route)
 
     async def release(self, lease: ProviderLease) -> None:
-        key = lease.route.cache_key
+        key = lease.route.lease_key
         async with self._lock:
             count = self._active.get(key, 0)
             if count <= 1:
@@ -278,6 +312,11 @@ class ProviderManager:
     def _create_provider(
         self, connection: ModelConnection, profile: ModelProfile, route: ModelRoute, runtime_id: str
     ) -> LLMProvider:
+        protocol = str(profile.protocol or "").strip()
+        if protocol not in supported_wire_apis():
+            raise ModelSettingsValidationError(
+                f"不支持的 Wire API: {protocol or '<empty>'}"
+            )
         api_key = self._secrets.get(connection.secret_ref) or ""
         if not api_key:
             raise ModelSettingsValidationError("连接尚未配置 API Key")
@@ -323,6 +362,7 @@ class ProviderManager:
             config,
             strategy=self._adapters.create(profile.adapter),
             runtime_id=runtime_id,
+            wire_api=protocol,
         )
 
 

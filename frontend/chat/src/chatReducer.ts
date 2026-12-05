@@ -287,6 +287,10 @@ export function reduceChatFrame(state: ChatState, action: ChatAction): ChatState
       totalInputTokens: clean(action.total_input_tokens),
       cacheHitRate: action.cache_hit_rate === null ? null : Math.max(0, Number(action.cache_hit_rate) || 0),
       totalOutputTokens: clean(action.total_output_tokens),
+      requestHitRate: action.request_hit_rate == null ? null : Math.max(0, Number(action.request_hit_rate) || 0),
+      availableRequestCount: clean(action.available_request_count || 0),
+      unavailableRequestCount: clean(action.unavailable_request_count || 0),
+      scenarios: action.scenarios || {},
     };
     return {
       ...state,

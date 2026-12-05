@@ -41,7 +41,7 @@ async def test_existing_profile_refresh_keeps_identity_route_and_frozen_request(
     assert store.get_connection("one").provider == "deep seek"
     fresh = manager.freeze(settings, session_key="web:s", requested=route)
     lease = await manager.acquire(fresh.metadata())
-    assert fresh.cache_key != old.cache_key
+    assert fresh.lease_key != old.lease_key
     assert lease.provider.context_window == 1_000_000
     assert lease.provider.context_window_source == "models.dev:deepseek"
     assert lease.provider.max_tokens == 8192

@@ -5,8 +5,17 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
+import pytest
+
 from agent.prompt_assembler import MessageEnvelopeBuilder, PromptAssembler
-from agent.prompt_block import SectionCache, SystemPromptBuilder, TurnContext, default_prompt_blocks
+from agent.prompt_block import (
+    PromptChangeScope,
+    PromptPlacement,
+    SectionCache,
+    SystemPromptBuilder,
+    TurnContext,
+    default_prompt_blocks,
+)
 
 
 class Memory:
@@ -25,6 +34,140 @@ class Skills:
     def load_skills_for_context(self, names: list[str]) -> str:
         bodies = {"base": "始终遵循基础流程", "review": "检查行为回归"}
         return "\n".join(bodies[name] for name in names if name in bodies)
+
+
+class PlacementBlock:
+    def __init__(
+        self,
+        *,
+        label: str,
+        content: str,
+        placement: PromptPlacement,
+        change_scope: PromptChangeScope,
+        priority: int,
+    ) -> None:
+        self.label = label
+        self._content = content
+        self.placement = placement
+        self.change_scope = change_scope
+        self.priority = priority
+        self.is_static = False
+
+    def render(
+        self,
+        ctx: TurnContext,
+        cached_signature: str | None = None,
+    ) -> str:
+        return self._content
+
+    def cache_signature(self, ctx: TurnContext) -> str | None:
+        return None
+
+
+def test_placement_controls_request_layers_without_a_name_whitelist() -> None:
+    assembler = PromptAssembler(
+        SystemPromptBuilder([
+            PlacementBlock(
+                label="new_dynamic",
+                content="本轮动态内容",
+                placement=PromptPlacement.TURN_DYNAMIC,
+                change_scope=PromptChangeScope.TURN,
+                priority=-100,
+            ),
+            PlacementBlock(
+                label="release",
+                content="全局稳定内容",
+                placement=PromptPlacement.GLOBAL_STABLE,
+                change_scope=PromptChangeScope.RELEASE,
+                priority=100,
+            ),
+            PlacementBlock(
+                label="generation",
+                content="代际稳定内容",
+                placement=PromptPlacement.GENERATION_STABLE,
+                change_scope=PromptChangeScope.GENERATION,
+                priority=10,
+            ),
+            PlacementBlock(
+                label="session",
+                content="会话稳定内容",
+                placement=PromptPlacement.SESSION_STABLE,
+                change_scope=PromptChangeScope.SESSION,
+                priority=20,
+            ),
+            PlacementBlock(
+                label="stable_tail",
+                content="稳定层末尾",
+                placement=PromptPlacement.STABLE_TAIL,
+                change_scope=PromptChangeScope.SESSION,
+                priority=5,
+            ),
+        ]),
+        MessageEnvelopeBuilder(),
+    )
+
+    result = assembler.assemble(
+        turn_ctx=TurnContext(
+            workspace="D:/workspace",
+            channel="web",
+            chat_id="c",
+        ),
+        history=[{"role": "assistant", "content": "保留历史"}],
+        current_message="当前问题",
+    )
+
+    system = str(result.messages[0]["content"])
+    assert system.index("全局稳定内容") < system.index("会话稳定内容")
+    assert system.index("会话稳定内容") < system.index("代际稳定内容")
+    assert system.index("代际稳定内容") < system.index("稳定层末尾")
+    assert "本轮动态内容" not in system
+    assert result.messages[1] == {"role": "assistant", "content": "保留历史"}
+    assert "本轮动态内容" in str(result.messages[2]["content"])
+    assert result.messages[-1]["role"] == "user"
+    assert "当前问题" in str(result.messages[-1]["content"])
+    assert [item.name for item in result.debug_breakdown[:5]] == [
+        "release",
+        "session",
+        "generation",
+        "stable_tail",
+        "new_dynamic",
+    ]
+
+
+def test_invalid_placement_and_change_scope_fail_closed() -> None:
+    block = PlacementBlock(
+        label="invalid",
+        content="不允许的层级组合",
+        placement=PromptPlacement.GLOBAL_STABLE,
+        change_scope=PromptChangeScope.TURN,
+        priority=0,
+    )
+
+    with pytest.raises(ValueError, match="change_scope"):
+        SystemPromptBuilder([block])
+
+
+def test_checkpoint_is_generation_stable_before_stable_tail_and_history() -> None:
+    assembler = PromptAssembler(
+        SystemPromptBuilder(default_prompt_blocks(), cache=SectionCache()),
+        MessageEnvelopeBuilder(),
+    )
+    result = assembler.assemble(
+        turn_ctx=TurnContext(
+            workspace="D:/workspace",
+            channel="web",
+            chat_id="c",
+            checkpoint_summary="## Progress\n已完成第一步",
+        ),
+        history=[{"role": "assistant", "content": "保留历史"}],
+        current_message="当前问题",
+    )
+
+    system = str(result.messages[0]["content"])
+    assert "已完成第一步" in system
+    assert system.index("已完成第一步") < system.index("## 会话环境")
+    assert result.messages[1] == {"role": "assistant", "content": "保留历史"}
+    assert result.messages[-1]["role"] == "user"
 
 
 def test_static_prefix_cache_and_dynamic_context_frame_are_separated() -> None:
@@ -145,20 +288,6 @@ def test_envelope_order_is_system_history_reminder_current_message() -> None:
     )
 
 
-def test_checkpoint_summary_is_dynamic_system_message_before_history() -> None:
-    envelope = MessageEnvelopeBuilder().build(
-        history=[{"role": "user", "content": "保留的原文"}],
-        current_message="当前问题",
-        system_prompt="稳定系统提示",
-        checkpoint_summary="## Progress\n已完成第一步",
-        context_frame="",
-    )
-
-    assert [item["role"] for item in envelope] == ["system", "system", "user", "user"]
-    assert "已完成第一步" in str(envelope[1]["content"])
-    assert envelope[2]["content"] == "保留的原文"
-
-
 def test_checkpoint_summary_is_the_only_compaction_context_before_history() -> None:
     assembler = PromptAssembler(
         SystemPromptBuilder(default_prompt_blocks(), cache=SectionCache()),
@@ -178,8 +307,8 @@ def test_checkpoint_summary_is_the_only_compaction_context_before_history() -> N
 
     assert result.messages[0]["role"] == "system"
     assert "会话近期摘要" not in str(result.messages[0]["content"])
-    assert "已完成第一步" in str(result.messages[1]["content"])
-    assert result.messages[2] == {"role": "assistant", "content": "旧回答"}
+    assert "已完成第一步" in str(result.messages[0]["content"])
+    assert result.messages[1] == {"role": "assistant", "content": "旧回答"}
 
 
 def test_stable_behavior_rules_request_chinese_answer_and_reasoning() -> None:

@@ -142,6 +142,18 @@ class ToolRegistry:
             if (meta := self._metadata.get(name)) is not None and meta.always_on
         ]
 
+    def get_registered_order(
+        self,
+        allowed_names: set[str] | None = None,
+    ) -> list[str]:
+        """按注册顺序返回可用工具，供稳定 Schema Plan 使用。"""
+
+        return [
+            name
+            for name in self._tools
+            if allowed_names is None or name in allowed_names
+        ]
+
     def get_tool_names_by_source(self, source_type: str, source_name: str) -> list[str]:
         """按注册顺序返回同一来源的工具，供外部服务整体卸载。"""
 
@@ -241,6 +253,20 @@ class ToolRegistry:
             if context and "_skills_view" in context:
                 # 会话快照是运行时身份，不能被模型参数覆盖后退回实时磁盘读取。
                 merged["_skills_view"] = context["_skills_view"]
+            if context and "_tool_dispatch_context" in context:
+                # 通用调度范围属于运行时身份，模型只能提供目标参数，不能扩大可调用集合。
+                merged["_tool_dispatch_context"] = context[
+                    "_tool_dispatch_context"
+                ]
+            for protected_key in (
+                "allowed_tool_names",
+                "excluded_names",
+                "_generic_dispatch_mode",
+            ):
+                if context and protected_key in context:
+                    # 搜索范围和调度模式来自 Pipeline 的运行时快照；
+                    # 目标工具参数不能覆盖它们来扩大动态目录。
+                    merged[protected_key] = context[protected_key]
             return await tool.execute(**merged)
         except Exception as error:
             logger.error("工具 %s 执行出错: %s", name, error, exc_info=True)

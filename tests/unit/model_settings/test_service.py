@@ -74,6 +74,29 @@ def test_route_rejects_unsupported_reasoning_effort(tmp_path: Path) -> None:
         settings.set_route(ModelRoute(connection["id"], "plain", "high"))
 
 
+def test_manual_model_accepts_explicit_prompt_cache_capabilities(tmp_path: Path) -> None:
+    settings = service(tmp_path)
+    connection = settings.create_connection({
+        "name": "连接",
+        "base_url": "https://example.com/v1",
+        "api_key": "top-secret",
+    })
+
+    saved = settings.save_manual_model(connection["id"], {
+        "model_id": "cached-model",
+        "prompt_cache": {
+            "key_policy": "session",
+            "protocols": {
+                "chat_completions": {"supports_cache_key": True},
+            },
+        },
+    })
+
+    profile = settings.store.get_model(connection["id"], saved["model_id"])
+    assert profile is not None
+    assert profile.capabilities_json["prompt_cache"]["key_policy"] == "session"
+
+
 def test_route_explains_that_disabled_connection_must_be_enabled(tmp_path: Path) -> None:
     settings = service(tmp_path)
     connection = settings.create_connection({
