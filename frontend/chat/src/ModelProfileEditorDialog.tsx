@@ -7,6 +7,7 @@ import type { ModelAdapterId, ModelProfile, ModelWireApi } from "./types";
 import { WireApiSelect } from "./WireApiSelect";
 
 export type ModelProfileUpdate = {
+  model_id: string;
   display_name: string;
   context_window: number | null;
   max_output_tokens: number | null;
@@ -83,16 +84,19 @@ function validateCapabilities(value: Record<string, unknown>): void {
 
 export function ModelProfileEditorDialog(props: {
   model: ModelProfile;
+  mode?: "add" | "edit";
   open: boolean;
   busy: boolean;
   onClose: () => void;
   onSave: (values: ModelProfileUpdate) => Promise<void>;
 }) {
   const titleId = useId();
+  const modelId = useId();
   const displayNameId = useId();
   const contextWindowId = useId();
   const maxOutputId = useId();
   const capabilitiesId = useId();
+  const [modelIdentifier, setModelIdentifier] = useState(props.model.model_id);
   const [displayName, setDisplayName] = useState(props.model.display_name);
   const [contextWindow, setContextWindow] = useState(
     props.model.context_window ? String(props.model.context_window) : "",
@@ -117,6 +121,7 @@ export function ModelProfileEditorDialog(props: {
 
   useEffect(() => {
     if (!props.open) return;
+    setModelIdentifier(props.model.model_id);
     setDisplayName(props.model.display_name);
     setContextWindow(props.model.context_window ? String(props.model.context_window) : "");
     setMaxOutputTokens(props.model.max_output_tokens ? String(props.model.max_output_tokens) : "");
@@ -152,8 +157,10 @@ export function ModelProfileEditorDialog(props: {
       if (context && maxOutput && maxOutput >= context) {
         throw new Error("最大输出 token 必须小于上下文窗口");
       }
+      if (!modelIdentifier.trim()) throw new Error("模型 ID 不能为空");
       if (!displayName.trim()) throw new Error("显示名称不能为空");
       await props.onSave({
+        model_id: modelIdentifier.trim(),
         display_name: displayName.trim(),
         context_window: context,
         max_output_tokens: maxOutput,
@@ -178,11 +185,12 @@ export function ModelProfileEditorDialog(props: {
       <Dialog.Overlay className="dialog-overlay" />
       <Dialog.Content className="model-capability-dialog" aria-labelledby={titleId}>
         <header>
-          <div><Dialog.Title id={titleId}>{props.model.display_name} 模型能力</Dialog.Title><p>集中配置容量、模态、工具、推理和协议能力。</p></div>
+          <div><Dialog.Title id={titleId}>{props.mode === "add" ? "添加模型" : `${props.model.display_name} 模型能力`}</Dialog.Title><p>集中配置容量、模态、工具、推理和协议能力。</p></div>
           <Dialog.Close asChild><button type="button" className="icon-button" aria-label="关闭模型能力编辑器" disabled={isBusy}>×</button></Dialog.Close>
         </header>
         <div className="model-capability-fields">
           <h3 className="model-capability-section-title">基础信息</h3>
+          <label htmlFor={modelId}><span>模型 ID</span><input id={modelId} value={modelIdentifier} readOnly={props.mode !== "add"} onChange={(event) => setModelIdentifier(event.target.value)} /></label>
           <label htmlFor={displayNameId}><span>显示名称</span><input id={displayNameId} value={displayName} onChange={(event) => setDisplayName(event.target.value)} /></label>
           <h3 className="model-capability-section-title">容量</h3>
           <label htmlFor={contextWindowId}><span>上下文窗口</span><input id={contextWindowId} type="number" min="1" value={contextWindow} onChange={(event) => setContextWindow(event.target.value)} /></label>
