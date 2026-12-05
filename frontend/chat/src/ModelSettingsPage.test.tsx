@@ -390,6 +390,7 @@ it("允许手动覆盖推理能力并保存统一选项", async () => {
   />);
 
   fireEvent.click(screen.getByRole("button", { name: /Model Amodel-a/ }));
+  expect(screen.getByRole("dialog", { name: "Model A 模型能力" })).toBeVisible();
   fireEvent.click(screen.getByRole("checkbox", { name: "支持推理" }));
   expect(screen.getByRole("checkbox", { name: "none" })).toBeChecked();
   expect(screen.getByRole("checkbox", { name: "enabled" })).toBeChecked();
@@ -467,4 +468,104 @@ it("配置连接级 Wire API 并在保存时提交", async () => {
   fireEvent.click(screen.getByRole("option", { name: "Responses (/responses)" }));
   fireEvent.click(screen.getByRole("button", { name: "保存连接" }));
   await waitFor(() => expect(savedBody?.wire_api).toBe("responses"));
+});
+
+
+it("模型能力编辑器保存完整能力配置", async () => {
+  let savedBody: Record<string, unknown> | undefined;
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).endsWith("/models/model-a")) {
+      savedBody = JSON.parse(String(init?.body));
+    }
+    return { ok: true, json: async () => ({}) } as Response;
+  }));
+  render(<ModelSettingsPage
+    settings={settings}
+    onBack={vi.fn()}
+    onRefresh={vi.fn(async () => settings)}
+    onDefaultRoute={vi.fn()}
+  />);
+
+  fireEvent.click(screen.getByRole("button", { name: /Model Amodel-a/ }));
+  fireEvent.change(screen.getByRole("textbox", { name: "显示名称" }), {
+    target: { value: "Model A Pro" },
+  });
+  fireEvent.change(screen.getByRole("spinbutton", { name: "上下文窗口" }), {
+    target: { value: "64000" },
+  });
+  fireEvent.change(screen.getByRole("spinbutton", { name: "最大输出 token" }), {
+    target: { value: "8000" },
+  });
+  fireEvent.click(screen.getByRole("checkbox", { name: "支持视觉" }));
+  fireEvent.click(screen.getByRole("checkbox", { name: "覆盖连接 Wire API" }));
+  fireEvent.click(screen.getByRole("button", { name: "模型 Wire API：Chat Completions" }));
+  fireEvent.click(screen.getByRole("option", { name: "Responses (/responses)" }));
+  fireEvent.change(screen.getByRole("textbox", { name: "高级能力 JSON" }), {
+    target: { value: JSON.stringify({ prompt_cache: { key_policy: "session" } }) },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "保存能力" }));
+
+  await waitFor(() => {
+    expect(savedBody).toMatchObject({
+      display_name: "Model A Pro",
+      context_window: 64000,
+      max_output_tokens: 8000,
+      supports_tools: true,
+      supports_vision: true,
+      protocol: "responses",
+      capabilities_json: { prompt_cache: { key_policy: "session" } },
+    });
+  });
+});
+
+it("模型能力编辑器拒绝无效高级能力 JSON", async () => {
+  const fetchMock = vi.fn();
+  vi.stubGlobal("fetch", fetchMock);
+  render(<ModelSettingsPage
+    settings={settings}
+    onBack={vi.fn()}
+    onRefresh={vi.fn(async () => settings)}
+    onDefaultRoute={vi.fn()}
+  />);
+
+  fireEvent.click(screen.getByRole("button", { name: /Model Amodel-a/ }));
+  fireEvent.change(screen.getByRole("textbox", { name: "高级能力 JSON" }), {
+    target: { value: "{invalid" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "保存能力" }));
+
+  expect(await screen.findByRole("alert")).toBeVisible();
+  expect(fetchMock).not.toHaveBeenCalled();
+});
+
+it("关闭模型协议覆盖时恢复连接默认协议", async () => {
+  let savedBody: Record<string, unknown> | undefined;
+  const overriddenSettings: ModelSettingsPayload = {
+    ...settings,
+    connections: [{
+      ...settings.connections[0],
+      models: [{
+        ...settings.connections[0].models[0],
+        protocol: "responses",
+        user_overrides: { protocol: "responses" },
+      }],
+    }],
+  };
+  vi.stubGlobal("fetch", vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+    savedBody = JSON.parse(String(init?.body));
+    return { ok: true, json: async () => ({}) } as Response;
+  }));
+  render(<ModelSettingsPage
+    settings={overriddenSettings}
+    onBack={vi.fn()}
+    onRefresh={vi.fn(async () => overriddenSettings)}
+    onDefaultRoute={vi.fn()}
+  />);
+
+  fireEvent.click(screen.getByRole("button", { name: /Model Amodel-a/ }));
+  fireEvent.click(screen.getByRole("checkbox", { name: "覆盖连接 Wire API" }));
+  fireEvent.click(screen.getByRole("button", { name: "保存能力" }));
+
+  await waitFor(() => expect(savedBody).toMatchObject({ inherit_protocol: true }));
+  expect(savedBody).not.toHaveProperty("protocol");
 });

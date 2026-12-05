@@ -193,3 +193,25 @@ def test_connection_rejects_blank_wire_api(tmp_path: Path, wire_api: str | None)
             "api_key": "top-secret",
             "wire_api": wire_api,
         })
+
+
+def test_model_can_restore_connection_wire_api_inheritance(tmp_path: Path) -> None:
+    settings = service(tmp_path)
+    connection = settings.create_connection({
+        "name": "连接",
+        "base_url": "https://example.com/v1",
+        "api_key": "top-secret",
+        "wire_api": "responses",
+    })
+    settings.save_manual_model(connection["id"], {
+        "model_id": "model-a",
+        "protocol": "chat_completions",
+    })
+
+    saved = settings.update_model(connection["id"], "model-a", {"inherit_protocol": True})
+    profile = settings.store.get_model(connection["id"], "model-a")
+
+    assert saved["protocol"] == "responses"
+    assert profile is not None
+    assert profile.protocol == "responses"
+    assert "protocol" not in profile.user_overrides

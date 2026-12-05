@@ -203,8 +203,7 @@ it("从设置页设为默认时同步切换当前会话模型", async () => {
   expect(screen.queryByRole("button", { name: "设置" })).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "新建会话" })).not.toBeInTheDocument();
   expect(screen.queryByRole("navigation", { name: "会话列表" })).not.toBeInTheDocument();
-  fireEvent.click(await screen.findByRole("button", { name: /Model Bmodel-b/ }));
-  fireEvent.click(screen.getByRole("button", { name: "设为默认" }));
+  fireEvent.click(await screen.findByRole("button", { name: "设为默认" }));
 
   await waitFor(() => expect(sessionRouteWrites).toContainEqual(routeB));
   fireEvent.click(screen.getByRole("button", { name: "返回会话" }));
