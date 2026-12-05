@@ -1213,3 +1213,27 @@ button, .icon-button, .send-button, .new-chat-button, .session-row, .session-men
   .extension-row > .icon-button { grid-column: 3; grid-row: 1; }
   .extension-detail-line span { max-width: 46vw; }
 }
+
+.model-capability-dialog { position: fixed; z-index: 50; top: 50%; left: 50%; display: grid; grid-template-rows: auto minmax(0, 1fr) auto; width: min(720px, calc(100vw - 32px)); max-height: min(760px, calc(100vh - 32px)); overflow: hidden; border: 1px solid var(--border-strong); border-radius: 10px; background: var(--surface); box-shadow: var(--shadow-lg); transform: translate(-50%, -50%); animation: dialog-in .16s ease-out; }
+.model-capability-dialog > header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; padding: 18px 20px 14px; border-bottom: 1px solid var(--border); }
+.model-capability-dialog h2 { margin: 0; color: var(--text-strong); font-size: 17px; }
+.model-capability-dialog header p { margin: 5px 0 0; color: var(--text-muted); font-size: 12px; }
+.model-capability-fields { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; overflow-y: auto; padding: 18px 20px; }
+.model-capability-fields > label, .model-capability-fields .model-adapter-field { display: flex; min-width: 0; flex-direction: column; gap: 6px; color: var(--text-muted); font-size: 11px; }
+.model-capability-fields > label.wide, .model-capability-fields .model-capability-error { grid-column: 1 / -1; }
+.model-capability-fields input:not([type="checkbox"]), .model-capability-fields textarea { width: 100%; min-width: 0; min-height: 36px; padding: 8px 10px; border: 1px solid var(--border-input); border-radius: 7px; outline: none; background: color-mix(in srgb, var(--primary-tint) 32%, var(--surface)); color: var(--text); }
+.model-capability-fields textarea { min-height: 150px; resize: vertical; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11px; line-height: 1.5; }
+.model-capability-fields input:focus, .model-capability-fields textarea:focus { border-color: var(--primary-border); box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary) 10%, transparent); }
+.model-capability-checkboxes { display: flex; align-items: center; gap: 16px; }
+.model-capability-checkboxes label, .model-protocol-toggle { display: inline-flex; align-items: center; gap: 6px; color: var(--text); font-size: 12px; }
+.model-capability-error { margin: 0; padding: 8px 10px; border: 1px solid var(--danger-border); border-radius: 6px; background: var(--danger-soft); color: var(--danger-text); font-size: 12px; }
+.model-capability-dialog > footer { display: flex; justify-content: flex-end; gap: 8px; padding: 14px 20px; border-top: 1px solid var(--border); background: var(--surface-muted); }
+.model-capability-dialog > footer button { min-height: 34px; padding: 0 13px; border: 1px solid var(--border-strong); border-radius: 7px; background: var(--surface); color: var(--text); cursor: pointer; }
+.model-capability-dialog > footer .primary-action { border-color: var(--primary-border); background: var(--primary-tint); color: var(--primary-active); }
+.model-capability-dialog > footer button:disabled { cursor: default; opacity: .55; }
+
+@media (max-width: 760px) {
+  .model-capability-dialog { width: calc(100vw - 20px); max-height: calc(100vh - 20px); }
+  .model-capability-fields { grid-template-columns: 1fr; padding: 14px; }
+  .model-capability-fields > label.wide, .model-capability-fields .model-capability-error { grid-column: auto; }
+}

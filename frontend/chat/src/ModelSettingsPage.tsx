@@ -17,6 +17,7 @@ import {
   updateModelProfile,
 } from "./api";
 import { ModelAdapterSelect } from "./ModelAdapterSelect";
+import { ModelProfileEditorDialog } from "./ModelProfileEditorDialog";
 import { WireApiSelect } from "./WireApiSelect";
 import type { CapabilityRouteMode, ModelAdapterId, ModelCapability, ModelConnection, ModelProfile, ModelRoute, ModelSettingsPayload, ModelWireApi } from "./types";
 import { REASONING_CHOICES, reasoningOptionsForModel, reasoningStatusForModel, updateReasoningOptions } from "./reasoning";
@@ -78,7 +79,6 @@ export function ModelSettingsPage(props: {
   const [modelQuery, setModelQuery] = useState("");
   const [editingModel, setEditingModel] = useState<ModelProfile | null>(null);
   const [testModelId, setTestModelId] = useState("");
-  const [contextDraft, setContextDraft] = useState("");
   const [busy, setBusy] = useState("");
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
@@ -469,7 +469,6 @@ export function ModelSettingsPage(props: {
                         setTestModelId(model.model_id);
                         if (activeCapability === "primary") {
                           setEditingModel(model);
-                          setContextDraft(model.context_window ? String(model.context_window) : "");
                         } else {
                           setEditingModel(null);
                         }
@@ -486,35 +485,18 @@ export function ModelSettingsPage(props: {
                     </div>;
                   }) : <p className="model-list-empty">{availableModels.length ? "没有匹配的模型。" : "请先获取模型。"}</p>}
                 </div>
-                {editingModel && activeCapability === "primary" ? <div className="model-override-editor">
-                  <div><strong>{editingModel.display_name}</strong><span>覆盖模型容量、推理能力与适配器</span></div>
-                  <label><span>上下文 token</span><input type="number" min="1" value={contextDraft} onChange={(e) => setContextDraft(e.target.value)} placeholder="未知" /></label>
-                  <div className="model-adapter-field"><span>适配器</span><ModelAdapterSelect value={editingModel.adapter} ariaLabel="模型适配器" onChange={(adapter) => setEditingModel({ ...editingModel, adapter })} /></div>
-                  <fieldset className="model-reasoning-editor">
-                    <legend>推理能力</legend>
-                    <label className="model-reasoning-support"><input type="checkbox" checked={Boolean(editingModel.supports_reasoning)} onChange={(event) => setEditingModel({
-                      ...editingModel,
-                      supports_reasoning: event.target.checked,
-                      reasoning_options: event.target.checked
-                        ? (editingModel.reasoning_options.length ? editingModel.reasoning_options : ["none", "enabled"])
-                        : [],
-                    })} />支持推理</label>
-                    {editingModel.supports_reasoning ? <div className="model-reasoning-options">
-                      {REASONING_CHOICES.map((choice) => <label key={choice}><input type="checkbox" checked={editingModel.reasoning_options.includes(choice)} onChange={(event) => setEditingModel({
-                        ...editingModel,
-                        reasoning_options: updateReasoningOptions(editingModel.reasoning_options, choice, event.target.checked),
-                      })} />{choice}</label>)}
-                    </div> : null}
-                  </fieldset>
-                  <button disabled={Boolean(busy)} onClick={() => run("model", async () => {
-                    await updateModelProfile(selected.id, editingModel.model_id, {
-                      context_window: contextDraft || null,
-                      adapter: editingModel.adapter,
-                      supports_reasoning: Boolean(editingModel.supports_reasoning),
-                      reasoning_options: editingModel.supports_reasoning ? editingModel.reasoning_options : [],
-                    }); await props.onRefresh(); setEditingModel(null); setNotice("模型能力已保存");
-                  })}>保存能力</button>
-                </div> : null}
+                {editingModel && activeCapability === "primary" && selected ? <ModelProfileEditorDialog
+                  model={editingModel}
+                  open
+                  busy={false}
+                  onClose={() => setEditingModel(null)}
+                  onSave={async (values) => {
+                    await updateModelProfile(selected.id, editingModel.model_id, values);
+                    await props.onRefresh();
+                    setEditingModel(null);
+                    setNotice("模型能力已保存");
+                  }}
+                /> : null}
               </> : <div className="new-connection-empty"><Settings size={28} /><strong>新增模型连接</strong><span>保存后即可测试地址并获取模型。</span></div>}
             </section>
       </div>
