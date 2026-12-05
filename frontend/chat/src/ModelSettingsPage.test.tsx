@@ -614,3 +614,38 @@ it("模型能力编辑器拒绝无效缓存协议结构", async () => {
   expect(await screen.findByRole("alert")).toHaveTextContent("prompt_cache.protocols");
   expect(fetchMock).not.toHaveBeenCalled();
 });
+
+it("模型发现不可用时仍可手动添加完整模型", async () => {
+  let savedBody: Record<string, unknown> | undefined;
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).endsWith("/connections/company/models")) {
+      savedBody = JSON.parse(String(init?.body));
+    }
+    return { ok: true, json: async () => ({}) } as Response;
+  }));
+  render(<ModelSettingsPage
+    settings={settings}
+    onBack={vi.fn()}
+    onRefresh={vi.fn(async () => settings)}
+    onDefaultRoute={vi.fn()}
+  />);
+
+  fireEvent.click(await screen.findByRole("button", { name: "手动添加" }));
+  expect(screen.getByRole("dialog", { name: "添加模型" })).toBeVisible();
+  fireEvent.change(screen.getByRole("textbox", { name: "模型 ID" }), {
+    target: { value: "private-model" },
+  });
+  fireEvent.change(screen.getByRole("textbox", { name: "显示名称" }), {
+    target: { value: "Private Model" },
+  });
+  fireEvent.change(screen.getByRole("spinbutton", { name: "上下文窗口" }), {
+    target: { value: "32768" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "保存能力" }));
+
+  await waitFor(() => expect(savedBody).toMatchObject({
+    model_id: "private-model",
+    display_name: "Private Model",
+    context_window: 32768,
+  }));
+});

@@ -3,6 +3,7 @@ import { ArrowLeft, Bot, BrainCircuit, Check, CircleCheck, Database, Eye, EyeOff
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import {
+  createManualModel,
   createModelConnection,
   deleteModelConnection,
   fetchModelConnectionApiKey,
@@ -78,6 +79,7 @@ export function ModelSettingsPage(props: {
   const [draft, setDraft] = useState<ConnectionDraft>(EMPTY_DRAFT);
   const [modelQuery, setModelQuery] = useState("");
   const [editingModel, setEditingModel] = useState<ModelProfile | null>(null);
+  const [addingModel, setAddingModel] = useState(false);
   const [testModelId, setTestModelId] = useState("");
   const [busy, setBusy] = useState("");
   const [notice, setNotice] = useState("");
@@ -197,6 +199,7 @@ export function ModelSettingsPage(props: {
       wire_api: connection.wire_api ?? "chat_completions",
     } : EMPTY_DRAFT);
     setEditingModel(null);
+    setAddingModel(false);
     const defaultRoute = props.settings.default_route;
     const defaultModelId = preferredModelId
       ?? (defaultRoute && connection && defaultRoute.connection_id === connection.id ? defaultRoute.model_id : "");
@@ -442,6 +445,7 @@ export function ModelSettingsPage(props: {
                 {!selected.enabled ? <p className="connection-disabled-message">连接已停用。启用并保存后，才能设为默认或调用模型。</p> : null}
                 <div className="model-list-heading">
                   <div><strong>可用模型</strong><span>{selected.base_url}</span></div>
+                  <button disabled={Boolean(busy)} onClick={() => setAddingModel(true)}><Plus size={15} />手动添加</button>
                   <button disabled={Boolean(busy)} onClick={() => run("refresh", async () => {
                     const result = await refreshConnectionModels(selected.id); await props.onRefresh();
                     setNotice(`连接“${selected.name}”已获取 ${result.items.filter((item) => item.available).length} 个模型${result.catalog_warning ? "，公共资料库暂不可用" : ""}`);
@@ -485,6 +489,19 @@ export function ModelSettingsPage(props: {
                     </div>;
                   }) : <p className="model-list-empty">{availableModels.length ? "没有匹配的模型。" : "请先获取模型。"}</p>}
                 </div>
+                {addingModel && activeCapability === "primary" && selected ? <ModelProfileEditorDialog
+                  mode="add"
+                  model={emptyModelDraft(selected)}
+                  open
+                  busy={false}
+                  onClose={() => setAddingModel(false)}
+                  onSave={async (values) => {
+                    await createManualModel(selected.id, values);
+                    await props.onRefresh();
+                    setAddingModel(false);
+                    setNotice("模型已添加");
+                  }}
+                /> : null}
                 {editingModel && activeCapability === "primary" && selected ? <ModelProfileEditorDialog
                   model={editingModel}
                   open
@@ -521,6 +538,31 @@ export function ModelSettingsPage(props: {
       /> : null}
     </section>
   );
+}
+
+function emptyModelDraft(connection: ModelConnection): ModelProfile {
+  return {
+    connection_id: connection.id,
+    model_id: "",
+    display_name: "",
+    context_window: null,
+    max_output_tokens: null,
+    supports_tools: null,
+    supports_vision: null,
+    supports_reasoning: null,
+    reasoning_options: [],
+    adapter: connection.default_adapter,
+    metadata_source: "manual",
+    metadata_updated_at: null,
+    user_overrides: {},
+    available: true,
+    revision: 1,
+    discovered_at: "",
+    protocol: connection.wire_api ?? "chat_completions",
+    capability_source: "manual",
+    capability_confidence: "high",
+    capabilities_json: {},
+  };
 }
 
 function DeleteConnectionDialog(props: {
