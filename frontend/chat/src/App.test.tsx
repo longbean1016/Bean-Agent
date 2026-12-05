@@ -121,6 +121,7 @@ it("按连接选择同名模型并把路由加入发送帧", async () => {
         ] },
         { id: "second", name: "连接二", provider: "", base_url: "https://two.example/v1", has_api_key: true, enabled: true, default_adapter: "generic_openai", revision: 1, created_at: "", updated_at: "", models: [
           { connection_id: "second", model_id: "same", display_name: "同名模型", context_window: 128000, max_output_tokens: 8000, supports_tools: true, supports_vision: false, supports_reasoning: true, reasoning_options: ["none", "low", "high", "max"], adapter: "deepseek", metadata_source: "models.dev:deepseek", metadata_updated_at: null, user_overrides: {}, available: true, revision: 1, discovered_at: "" },
+          { connection_id: "second", model_id: "limited", display_name: "限制模型", context_window: 64000, max_output_tokens: 4000, supports_tools: true, supports_vision: false, supports_reasoning: true, reasoning_options: ["none", "low"], adapter: "deepseek", metadata_source: "models.dev:deepseek", metadata_updated_at: null, user_overrides: {}, available: true, revision: 1, discovered_at: "" },
         ] },
       ],
     }) } as Response;
@@ -147,6 +148,16 @@ fireEvent.click(screen.getByRole("button", { name: "模型与推理：同名模�
   fireEvent.click(screen.getByRole("menuitem", { name: "选择推理等级，当前 高" }));
   fireEvent.click(screen.getByRole("button", { name: "模型默认" }));
   expect(screen.getByRole("button", { name: "模型与推理：同名模型 模型默认" })).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "模型与推理：同名模型 模型默认" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "选择推理等级，当前 模型默认" }));
+  fireEvent.click(screen.getByRole("button", { name: "高" }));
+  fireEvent.click(screen.getByRole("button", { name: "模型与推理：同名模型 高" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "选择模型，当前 同名模型" }));
+  fireEvent.click(screen.getByRole("button", { name: "连接二 / 限制模型 · 64K" }));
+  expect(screen.getByRole("button", { name: "模型与推理：限制模型 模型默认" })).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "模型与推理：限制模型 模型默认" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "选择模型，当前 限制模型" }));
+  fireEvent.click(screen.getByRole("button", { name: "连接二 / 同名模型 · 128K" }));
   fireEvent.click(screen.getByRole("button", { name: "模型与推理：同名模型 模型默认" }));
   fireEvent.click(screen.getByRole("menuitem", { name: "选择推理等级，当前 模型默认" }));
   fireEvent.click(screen.getByRole("button", { name: "高" }));
