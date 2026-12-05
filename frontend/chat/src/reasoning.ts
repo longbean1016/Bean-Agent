@@ -30,30 +30,18 @@ export function reasoningEffortLabel(value: string | null | undefined): string {
   }
 }
 
-export function reasoningOptionsForModel(model: {
+export interface ReasoningCapableModel {
   supports_reasoning?: boolean | null;
   reasoning_options: string[];
-  user_overrides?: Record<string, unknown>;
-  capabilities_json?: { reasoning?: { native?: string[] } };
-}): string[] {
-  if (model.supports_reasoning === false) return [];
-  // 用户显式保存的模型档位优先于目录探测结果，避免设置页修改后仍显示旧 native 档位。
-  const hasExplicitOptions = Object.prototype.hasOwnProperty.call(
-    model.user_overrides ?? {},
-    "reasoning_options",
-  );
-  if (hasExplicitOptions) return [...new Set(model.reasoning_options)];
-  const native = model.capabilities_json?.reasoning?.native;
-  return [...new Set(native?.length ? native : model.reasoning_options)];
 }
 
+export function reasoningOptionsForModel(model: ReasoningCapableModel): string[] {
+  // 后端只接受明确支持推理且出现在 reasoning_options 中的档位，前端不能从目录提示另造可选值。
+  if (model.supports_reasoning !== true) return [];
+  return [...new Set(model.reasoning_options)];
+}
 export function normalizeReasoningEffortForModel(
-  model: {
-    supports_reasoning?: boolean | null;
-    reasoning_options: string[];
-    user_overrides?: Record<string, unknown>;
-    capabilities_json?: { reasoning?: { native?: string[] } };
-  },
+  model: ReasoningCapableModel,
   requested: string | null | undefined,
 ): string | null {
   const value = String(requested ?? "").trim();
