@@ -23,7 +23,7 @@ import { ModelProfileEditorDialog } from "./ModelProfileEditorDialog";
 import { WireApiSelect } from "./WireApiSelect";
 import { MODEL_CONNECTION_TEMPLATE_GROUPS, type ModelConnectionTemplate } from "./modelConnectionTemplates";
 import type { CapabilityRouteMode, ModelAdapterId, ModelCapability, ModelConnection, ModelProfile, ModelRoute, ModelSettingsPayload, ModelWireApi } from "./types";
-import { reasoningOptionsForModel, reasoningStatusForModel } from "./reasoning";
+import { normalizeReasoningEffortForModel, reasoningOptionsForModel, reasoningStatusForModel } from "./reasoning";
 
 type ConnectionDraft = {
   name: string; provider: string; base_url: string; api_key: string;
@@ -192,24 +192,35 @@ export function ModelSettingsPage(props: {
 
   const renderConnectionItem = (connection: ModelConnection, custom = false) => {
     const modelCount = connection.models.filter((model) => model.available).length;
-    const isDefaultConnection = props.settings.default_route?.connection_id === connection.id;
-    const routedModel = isDefaultConnection
-      ? connection.models.find((model) => model.model_id === props.settings.default_route?.model_id)
+    const activeRoute = activeCapability === "primary"
+      ? props.settings.default_route
+      : capabilityRouteForSelection;
+    const isActiveRouteConnection = activeRoute?.connection_id === connection.id;
+    const routedModel = isActiveRouteConnection
+      ? connection.models.find((model) => model.model_id === activeRoute?.model_id)
       : null;
+    const routeLabel = activeCapability === "primary"
+      ? "当前主模型路由"
+      : activeCapability === "embedding"
+        ? "当前 Embedding 路由"
+        : "当前视觉路由";
+    const reasoningValid = !activeRoute?.reasoning_effort || !routedModel
+      || normalizeReasoningEffortForModel(routedModel, activeRoute.reasoning_effort) === activeRoute.reasoning_effort;
     let status = `${modelCount} 个模型 · 可用`;
     if (!connection.enabled) {
       status = modelCount ? `${modelCount} 个模型 · 已停用` : "已停用 · 无可用模型";
     } else if (!modelCount) {
       status = "无可用模型";
-    } else if (isDefaultConnection && !routedModel?.available) {
-      status = "当前路由失效";
-    } else if (isDefaultConnection) {
-      status = `当前路由 · ${modelCount} 个模型`;
+    } else if (isActiveRouteConnection && (!routedModel?.available || !reasoningValid)) {
+      status = `${routeLabel}失效`;
+    } else if (isActiveRouteConnection) {
+      status = `${routeLabel} · ${modelCount} 个模型`;
     }
+    const routeOnline = !isActiveRouteConnection || Boolean(routedModel?.available && reasoningValid);
     return <button type="button" key={connection.id} className={`connection-item ${selectedId === connection.id ? "active" : ""}`} onClick={() => selectConnection(connection)}>
       <span className={`provider-avatar${custom ? " custom" : ""}`}><Bot size={17} aria-hidden="true" /></span>
       <span><strong>{connection.name}</strong><small>{status}</small></span>
-      <span className={`connection-dot ${connection.enabled && modelCount > 0 && (!isDefaultConnection || Boolean(routedModel?.available)) ? "online" : ""}`} />
+      <span className={`connection-dot ${connection.enabled && modelCount > 0 && routeOnline ? "online" : ""}`} />
     </button>;
   };
 
