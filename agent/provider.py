@@ -29,6 +29,7 @@ from agent.context_budget import estimate_payload_tokens, estimate_tokens
 from agent.model_capabilities import resolve_context_window
 from agent.provider_cache import ProviderCachePolicy
 from wire_api import WIRE_APIS
+from agent.provider_profile import RequestProfileDefinition
 from agent.tool_schema_plan import (
     ToolSchemaPlan,
     ToolSchemaMode,
@@ -529,6 +530,226 @@ class OpenAIReasoningStrategy(ProviderStrategy):
                 return content, text, {field: text}
         return super().extract_message(message, content)
 
+
+class ConfiguredRequestProfileStrategy(ProviderStrategy):
+    """直接执行声明式 Profile，不依赖厂商策略类或适配器注册表。"""
+
+    def __init__(self, definition: RequestProfileDefinition) -> None:
+        self.definition = definition
+
+    def normalize_messages(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        normalized = _normalize_chat_messages(
+            messages,
+            fill_tool_call_content=self.definition.fill_tool_call_content,
+        )
+        if self.definition.strip_image_blocks:
+            normalized = _strip_image_url_blocks(normalized)
+        return _strip_chat_provider_fields(
+            normalized,
+            keep_reasoning_content=self.definition.keep_reasoning_content,
+        )
+
+    def normalize_effort(self, model_id: str, requested_effort: str | None) -> str | None:
+        value = super().normalize_effort(model_id, requested_effort)
+        if value is None:
+            return None
+        return self.definition.normalize_effort_map.get(value, value)
+
+    def build_request(
+        self,
+        request: dict[str, Any],
+        extra_body: dict[str, Any] | None = None,
+        *,
+        model_id: str = "",
+        disable_thinking: bool = False,
+    ) -> dict[str, Any]:
+        source_body = dict(request.get("extra_body") or {})
+        source_body.update(extra_body or {})
+        built = super().build_request(
+            request,
+            extra_body,
+            model_id=model_id,
+            disable_thinking=disable_thinking,
+        )
+        body = dict(built.pop("extra_body", {}) or {})
+        effort = self._canonical_effort(source_body, disable_thinking=disable_thinking)
+
+        # Profile 声明的输入别名只在归一化阶段读取；最终请求只保留规范字段，
+        # 避免同一请求同时携带 enable_thinking、thinking 和 reasoning_effort。
+        for key in self.definition.drop_extra_body_keys:
+            body.pop(key, None)
+        if self.definition.thinking_parameter and effort is not None:
+            _set_path(
+                body,
+                self.definition.thinking_parameter,
+                self.definition.thinking_disabled_value
+                if effort == "none"
+                else self.definition.thinking_enabled_value,
+            )
+        self._apply_effort(built, body, effort)
+        for key, value in self.definition.extra_body.items():
+            body.setdefault(key, value)
+        if body:
+            built["extra_body"] = body
+
+        # token 上限字段名是模型协议差异，不能在 Wire API 层硬编码；仅在
+        # Profile 明确要求改名时移动，未配置的通用请求保持 max_tokens。
+        token_parameter = self.definition.token_limit_parameter
+        if token_parameter != "max_tokens" and "max_tokens" in built:
+            max_tokens = built.pop("max_tokens")
+            built[token_parameter] = max_tokens
+
+        # 思考历史需要协议要求时，在发送前补齐 assistant 字段；只复制当前请求，
+        # 不能污染 Session 中保存的原始历史。明确关闭思考时不补齐。
+        thinking_requested = effort not in {None, "none"} and (
+            self.definition.thinking_requested_when_effort_present
+            or self.definition.ensure_tool_reasoning_content
+        )
+        if (
+            thinking_requested
+            and not disable_thinking
+            and isinstance(built.get("messages"), list)
+        ):
+            built["messages"] = _ensure_deepseek_reasoning_content(built["messages"])
+        return built
+
+    def apply_protocol_body(
+        self,
+        protocol: str,
+        body: dict[str, Any],
+        *,
+        source_extra_body: dict[str, Any],
+        model_id: str,
+        disable_thinking: bool,
+    ) -> dict[str, Any]:
+        if disable_thinking:
+            return body
+        effort = self._canonical_effort(source_extra_body, disable_thinking=False)
+        if self.definition.thinking_parameter and effort is not None:
+            if self.definition.thinking_parameter != "thinking.type":
+                body.pop("thinking", None)
+            _set_path(
+                body,
+                self.definition.thinking_parameter,
+                self.definition.thinking_disabled_value
+                if effort == "none"
+                else self.definition.thinking_enabled_value,
+            )
+        if self.definition.reasoning_effort_parameter and effort is not None:
+            if self.definition.reasoning_effort_parameter != "reasoning.effort":
+                body.pop("reasoning", None)
+            self._write_effort(body, effort)
+        for key, value in self.definition.extra_body.items():
+            body.setdefault(key, value)
+        return body
+
+    def extract_protocol_reasoning(self, protocol: str, payload: Any) -> str | None:
+        return self._reasoning_from_paths(payload)
+
+    def extract_message(
+        self,
+        message: Any,
+        content: str | None,
+    ) -> tuple[str | None, str | None, dict[str, Any]]:
+        extracted_content, thinking, fields = super().extract_message(message, content)
+        if thinking is None:
+            thinking = self._reasoning_from_paths(message)
+            if thinking is not None:
+                fields = {self.definition.tool_reasoning_field: thinking}
+        return extracted_content, thinking, fields
+
+    def provider_fields_for_tool_call(
+        self,
+        fields: dict[str, Any],
+        request: dict[str, Any],
+    ) -> dict[str, Any]:
+        if not self.definition.ensure_tool_reasoning_content:
+            return fields
+        # 工具续轮是否补字段必须复用同一套思考归一化逻辑，避免 disable 与
+        # enabled 两种表示在请求体和续轮字段之间出现分叉。
+        effort = self._canonical_effort(
+            dict(request.get("extra_body") or {}), disable_thinking=False
+        )
+        if effort == "none":
+            return fields
+        field = self.definition.tool_reasoning_field
+        if field in fields:
+            return fields
+        return {**fields, field: ""}
+
+    def prepare_stream_request(self, request: dict[str, Any]) -> dict[str, Any]:
+        stream_request = super().prepare_stream_request(request)
+        if self.definition.stream_include_usage:
+            stream_options = dict(stream_request.get("stream_options") or {})
+            stream_options["include_usage"] = True
+            stream_request["stream_options"] = stream_options
+        return stream_request
+
+    def _canonical_effort(
+        self, source_body: dict[str, Any], *, disable_thinking: bool
+    ) -> str | None:
+        # 单次禁用优先于持久化配置；其次使用显式 effort，最后才兼容旧的
+        # enable_thinking/thinking 开关。这个顺序保证请求只产生一个规范档位。
+        if disable_thinking:
+            return "none"
+        raw_effort = source_body.get("reasoning_effort")
+        if raw_effort is not None:
+            return self.normalize_effort("", str(raw_effort))
+        if "enable_thinking" in source_body:
+            return "enabled" if bool(source_body.get("enable_thinking")) else "none"
+        thinking = source_body.get("thinking")
+        if isinstance(thinking, dict):
+            thinking_type = str(thinking.get("type", "") or "").lower()
+            if thinking_type == "enabled":
+                return "enabled"
+            if thinking_type == "disabled":
+                return "none"
+        return None
+
+    def _apply_effort(
+        self, request: dict[str, Any], body: dict[str, Any], effort: str | None
+    ) -> None:
+        # enabled 表示使用模型默认强度，不应伪造成具体等级；none 只有 Profile
+        # 声明可发送时才保留。其余档位按声明位置写入，防止两套字段同时出现。
+        if effort is None:
+            return
+        if effort == "enabled" or (
+            effort == "none" and not self.definition.send_reasoning_effort_none
+        ):
+            return
+        parameter = self.definition.reasoning_effort_parameter
+        if not parameter:
+            return
+        if (
+            self.definition.reasoning_effort_location == "request"
+            or parameter != "reasoning_effort"
+        ):
+            body.pop("reasoning_effort", None)
+        target = (
+            request
+            if self.definition.reasoning_effort_location == "request"
+            else body
+        )
+        self._write_effort(target, effort)
+
+    def _write_effort(self, target: dict[str, Any], effort: str) -> None:
+        parameter = self.definition.reasoning_effort_parameter
+        if not parameter:
+            return
+        mapped = self.definition.reasoning_effort_map.get(effort, effort)
+        _set_path(target, parameter, mapped)
+
+    def _reasoning_from_paths(self, payload: Any) -> str | None:
+        # reasoning_details 是列表结构，必须先转成可展示文本；其他路径按
+        # 点号读取普通字段，保持 Profile 对响应形态的声明能力。
+        for path in self.definition.response_reasoning_paths:
+            value = _get_path(payload, path)
+            if path == "reasoning_details" or path.endswith(".reasoning_details"):
+                value = _reasoning_details_text(value)
+            if value is None or not str(value).strip():
+                continue
+            return str(value)
+        return None
 
 @dataclass(frozen=True, slots=True)
 class ProviderRequestSnapshot:
@@ -2568,6 +2789,38 @@ def _get_field(value: Any, name: str) -> Any:
     return getattr(value, name, None)
 
 
+def _set_path(value: dict[str, Any], path: str, assigned: Any) -> None:
+    """按点号路径写入请求字段，先覆盖旧协议字段再建立新字段。"""
+
+    if assigned is None or not path:
+        return
+    current = value
+    parts = path.split(".")
+    for part in parts[:-1]:
+        child = current.get(part)
+        if not isinstance(child, dict):
+            child = {}
+            current[part] = child
+        current = child
+    current[parts[-1]] = assigned
+
+
+def _get_path(value: Any, path: str) -> Any:
+    """按点号路径读取普通对象或列表，缺失时返回 None。"""
+
+    current = value
+    for part in path.split("."):
+        if isinstance(current, dict):
+            current = current.get(part)
+        elif isinstance(current, (list, tuple)) and part.isdigit():
+            index = int(part)
+            current = current[index] if index < len(current) else None
+        else:
+            current = getattr(current, part, None)
+        if current is None:
+            return None
+    return current
+
 def _reasoning_details_text(value: Any) -> str | None:
     """提取 reasoning_details 中可展示的摘要，忽略加密 reasoning。"""
 
@@ -2772,6 +3025,7 @@ def create_vision_provider(config: VisionConfig | None) -> LLMProvider | None:
 
 
 __all__ = [
+    "ConfiguredRequestProfileStrategy",
     "ContentSafetyError",
     "ContextLengthError",
     "DashScopeStrategy",

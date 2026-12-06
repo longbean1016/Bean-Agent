@@ -203,7 +203,8 @@ def test_provider_config_loads_request_profiles_and_model_rule_selection(tmp_pat
 
     profile = config.request_profile("deepseek_reasoning")
     assert profile is not None
-    assert profile.strategy == "deepseek"
+    assert profile.profile_id == "deepseek_reasoning"
+    assert profile.normalize_effort_map == {"medium": "high", "xhigh": "max"}
     assert profile.extra_body == {"thinking_mode": "deep"}
     assert profile.response_reasoning_paths == ("reasoning_content", "reasoning")
     assert profile.allowed_wire_apis == ("chat_completions",)
