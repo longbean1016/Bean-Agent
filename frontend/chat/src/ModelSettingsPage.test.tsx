@@ -193,6 +193,34 @@ it("独立能力尚未选择路由时不展示主模型为当前模型", () => {
   expect(screen.getByRole("button", { name: /Embedding 模型当前：未选择模型独立/ })).toBeVisible();
 });
 
+it("切换能力标签后保留独立连接草稿，不回落主模型", () => {
+  const followSettings: ModelSettingsPayload = {
+    ...settings,
+    capability_routes: {
+      embedding: {
+        capability: "embedding",
+        mode: "follow",
+        follows_primary: true,
+        route: settings.default_route,
+      },
+    },
+  };
+  render(<ModelSettingsPage
+    settings={followSettings}
+    onBack={vi.fn()}
+    onRefresh={vi.fn(async () => followSettings)}
+    onDefaultRoute={vi.fn()}
+  />);
+
+  fireEvent.click(screen.getByRole("button", { name: /Embedding 模型/ }));
+  fireEvent.click(screen.getByRole("radio", { name: "独立连接" }));
+  fireEvent.click(screen.getByRole("button", { name: /视觉模型/ }));
+  fireEvent.click(screen.getByRole("button", { name: /Embedding 模型/ }));
+
+  expect(screen.getByRole("button", { name: /Embedding 模型当前：未选择模型独立/ })).toBeVisible();
+  expect(screen.getByRole("button", { name: "设为当前" })).toBeVisible();
+});
+
 it("独立模式保存主连接草稿时新增连接，不更新主连接", async () => {
   const capabilitySettings: ModelSettingsPayload = {
     ...settings,
@@ -426,6 +454,7 @@ it("模型列表保留不可用模型并阻止设为默认", () => {
   expect(within(retiredRow as HTMLElement).getByText("不可用")).toBeVisible();
   expect(within(retiredRow as HTMLElement).getByRole("button", { name: "设为默认" })).toBeDisabled();
   expect(screen.getByText("2/2")).toBeVisible();
+  expect(screen.getByRole("button", { name: /公司 API当前主模型路由 · 1 可用 · 2 已配置/ })).toBeVisible();
 });
 
 it("允许手动覆盖推理能力并保存统一选项", async () => {
