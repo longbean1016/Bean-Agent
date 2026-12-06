@@ -62,7 +62,10 @@ class ModelCatalogService:
         modalities = model.get("modalities") if isinstance(model.get("modalities"), dict) else {}
         input_modes = modalities.get("input") if isinstance(modalities.get("input"), list) else []
         supports_reasoning = bool(model.get("reasoning"))
-        reasoning_options = _reasoning_values(model.get("reasoning_options"))
+        reasoning_options = (
+            _reasoning_values(model.get("reasoning_options"))
+            or _known_reasoning_options(catalog_provider, profile.model_id)
+        )
         if supports_reasoning and not reasoning_options:
             # 目录只声明“支持思考”但未给出档位时，按开关型能力处理；
             # 否则前端会因空选项完全隐藏思考入口，用户无法显式开启。
@@ -235,6 +238,23 @@ def _reasoning_values(value: Any) -> tuple[str, ...]:
         if not values.difference({"none"}):
             values.add("enabled")
     return tuple(item for item in REASONING_EFFORT_ORDER if item in values)
+
+
+def _known_reasoning_options(provider: str, model_id: str) -> tuple[str, ...]:
+    """补齐目录缺失、但供应商协议已明确存在的推理档位。"""
+
+    if normalize_provider_id(provider) != "deepseek":
+        return ()
+    normalized = str(model_id or "").strip().casefold().rsplit("/", 1)[-1]
+    if (
+        normalized.startswith("deepseek-v4.1-flash")
+        or normalized.startswith("deepseek-v4-1-flash")
+        or normalized.startswith("deepseek-v4-flash")
+        or normalized.startswith("deepseek-v4-pro")
+        or normalized.startswith("deepseek-flash")
+    ):
+        return ("none", "low", "high", "max")
+    return ()
 
 
 def _suggest_adapter(

@@ -615,8 +615,27 @@ class ModelSettingsService:
             if profile.user_overrides:
                 enriched = enriched.with_overrides(profile.user_overrides)
             # 无实际能力变化时不推进 revision，避免每次启动仅因时间戳淘汰客户端。
-            if replace(enriched, metadata_updated_at=profile.metadata_updated_at) != profile:
+            saved = (
                 self.store.save_model(enriched)
+                if replace(enriched, metadata_updated_at=profile.metadata_updated_at) != profile
+                else profile
+            )
+            allowed = (
+                set(saved.reasoning_options)
+                if saved.supports_reasoning is True
+                else set()
+            )
+            replacements = {}
+            if "enabled" not in allowed and "high" in allowed:
+                # 旧 toggle 路由无法直接表达新 effort 能力；保留用户“要思考”
+                # 的意图，迁移到 high，而不是静默退回模型默认。
+                replacements["enabled"] = "high"
+            self.store.normalize_model_reasoning_routes(
+                saved.connection_id,
+                saved.model_id,
+                allowed,
+                replacements=replacements,
+            )
 
     def _connection(self, connection_id: str) -> ModelConnection:
         connection = self.store.get_connection(connection_id)

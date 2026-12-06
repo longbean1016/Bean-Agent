@@ -42,7 +42,7 @@ async def test_openai_reasoning_adapter_maps_effort_and_output_limit() -> None:
     [
         ("deepseek", "none", {"thinking": {"type": "disabled"}}, None),
         ("deepseek", "enabled", {"thinking": {"type": "enabled"}}, None),
-        ("deepseek", "high", None, "high"),
+        ("deepseek", "high", {"thinking": {"type": "enabled"}}, "high"),
         ("qwen_dashscope", "none", {"enable_thinking": False}, None),
         ("qwen_dashscope", "enabled", {"enable_thinking": True}, None),
         ("qwen_dashscope", "high", {"enable_thinking": True}, "high"),
