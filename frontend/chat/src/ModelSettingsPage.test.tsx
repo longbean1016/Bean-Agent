@@ -375,6 +375,35 @@ it("停用连接说明原因并禁止设为默认", async () => {
   expect(screen.getByRole("button", { name: "默认" })).toBeDisabled();
 });
 
+it("模型列表保留不可用模型并阻止设为默认", () => {
+  const unavailableSettings: ModelSettingsPayload = {
+    ...settings,
+    connections: [{
+      ...settings.connections[0],
+      models: [
+        settings.connections[0].models[0],
+        {
+          ...settings.connections[0].models[0],
+          model_id: "model-retired",
+          display_name: "Retired Model",
+          available: false,
+        },
+      ],
+    }],
+  };
+  render(<ModelSettingsPage
+    settings={unavailableSettings}
+    onBack={vi.fn()}
+    onRefresh={vi.fn(async () => unavailableSettings)}
+    onDefaultRoute={vi.fn()}
+  />);
+
+  const retiredRow = screen.getByRole("button", { name: /Retired Modelmodel-retired/ }).closest(".model-profile-row");
+  expect(retiredRow).not.toBeNull();
+  expect(within(retiredRow as HTMLElement).getByText("不可用")).toBeVisible();
+  expect(within(retiredRow as HTMLElement).getByRole("button", { name: "设为默认" })).toBeDisabled();
+});
+
 it("允许手动覆盖推理能力并保存统一选项", async () => {
   let savedRequest: RequestInit | undefined;
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
