@@ -802,3 +802,42 @@ it("模型级 Anthropic Messages 覆盖不会被重置为 Chat Completions", asy
   fireEvent.click(screen.getByRole("button", { name: "保存能力" }));
   await waitFor(() => expect(savedBody).toMatchObject({ protocol: "anthropic_messages" }));
 });
+
+it("供应商导航反映当前视觉能力路由", async () => {
+  const privateModel = {
+    ...settings.connections[0].models[0],
+    connection_id: "private",
+    model_id: "vision-model",
+    display_name: "Vision Model",
+  };
+  const routedSettings: ModelSettingsPayload = {
+    ...settings,
+    connections: [
+      settings.connections[0],
+      {
+        ...settings.connections[0],
+        id: "private",
+        name: "私有视觉网关",
+        provider: "openai",
+        models: [privateModel],
+      },
+    ],
+    capability_routes: {
+      vision: {
+        capability: "vision",
+        mode: "independent",
+        follows_primary: false,
+        route: { connection_id: "private", model_id: "vision-model" },
+      },
+    },
+  };
+  render(<ModelSettingsPage
+    settings={routedSettings}
+    onBack={vi.fn()}
+    onRefresh={vi.fn(async () => routedSettings)}
+    onDefaultRoute={vi.fn()}
+  />);
+
+  fireEvent.click(await screen.findByRole("button", { name: /视觉模型/ }));
+  expect(screen.getByRole("button", { name: /私有视觉网关当前视觉路由 · 1 个模型/ })).toBeVisible();
+});
