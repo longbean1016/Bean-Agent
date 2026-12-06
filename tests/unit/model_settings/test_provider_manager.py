@@ -421,9 +421,11 @@ async def test_reasoning_probe_respects_context_window_budget(tmp_path: Path) ->
     class Provider:
         max_tokens = provider_max_tokens
         context_window = 1000
+        system_prompt = "固定系统提示"
 
         def estimate_context_tokens(self, messages, tools=None):
-            return 6
+            assert messages[0] == {"role": "system", "content": "固定系统提示"}
+            return 8
 
         async def chat(self, messages, tools=None, **kwargs):
             calls.append(kwargs)
@@ -435,7 +437,7 @@ async def test_reasoning_probe_respects_context_window_budget(tmp_path: Path) ->
     manager._providers[frozen.provider_key] = Provider()
     await manager.test_model(settings, ModelRoute("one", "reasoner", "high"))
 
-    assert calls[0]["max_tokens"] == 994
+    assert calls[0]["max_tokens"] == 992
     assert calls[0]["max_tokens"] <= provider_max_tokens
     assert calls[0]["disable_thinking"] is True
     await manager.close()
