@@ -97,6 +97,34 @@ def test_connection_creation_rejects_invalid_builtin_model_ids(tmp_path: Path) -
         })
 
 
+def test_connection_creation_rolls_back_when_builtin_model_save_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = service(tmp_path)
+    original_save_model = settings.store.save_model
+    calls = 0
+
+    def fail_second_model(profile):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("model write failed")
+        return original_save_model(profile)
+
+    monkeypatch.setattr(settings.store, "save_model", fail_second_model)
+
+    with pytest.raises(RuntimeError, match="model write failed"):
+        settings.create_connection({
+            "name": "DeepSeek 官方",
+            "base_url": "https://api.deepseek.com/v1",
+            "api_key": "top-secret",
+            "builtin_model_ids": ["deepseek-v4.1-flash", "deepseek-v4-pro"],
+        })
+
+    assert settings.store.list_connections() == []
+    assert settings._secrets._values == {}
+
+
 def test_route_rejects_unsupported_reasoning_effort(tmp_path: Path) -> None:
     settings = service(tmp_path)
     connection = settings.create_connection({
