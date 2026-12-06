@@ -21,7 +21,7 @@ import { ConnectionTemplatePickerDialog } from "./ConnectionTemplatePickerDialog
 import { ModelAdapterSelect } from "./ModelAdapterSelect";
 import { ModelProfileEditorDialog } from "./ModelProfileEditorDialog";
 import { WireApiSelect } from "./WireApiSelect";
-import type { ModelConnectionTemplate } from "./modelConnectionTemplates";
+import { MODEL_CONNECTION_TEMPLATE_GROUPS, type ModelConnectionTemplate } from "./modelConnectionTemplates";
 import type { CapabilityRouteMode, ModelAdapterId, ModelCapability, ModelConnection, ModelProfile, ModelRoute, ModelSettingsPayload, ModelWireApi } from "./types";
 import { reasoningOptionsForModel, reasoningStatusForModel } from "./reasoning";
 
@@ -146,6 +146,20 @@ export function ModelSettingsPage(props: {
     return () => window.clearTimeout(timer);
   }, [notice, error]);
 
+  const builtinProviderIds = useMemo(
+    () => new Set(MODEL_CONNECTION_TEMPLATE_GROUPS.flatMap((group) => (
+      group.id === "common" ? group.templates.map((template) => template.provider) : []
+    ))),
+    [],
+  );
+  const builtinConnections = useMemo(
+    () => props.settings.connections.filter((connection) => builtinProviderIds.has(connection.provider)),
+    [builtinProviderIds, props.settings.connections],
+  );
+  const customConnections = useMemo(
+    () => props.settings.connections.filter((connection) => !builtinProviderIds.has(connection.provider)),
+    [builtinProviderIds, props.settings.connections],
+  );
   const availableModels = useMemo(
     () => selected?.models.filter((model) => model.available) ?? [],
     [selected],
@@ -351,7 +365,7 @@ export function ModelSettingsPage(props: {
     <section className="model-settings-page" aria-labelledby="model-settings-title">
       <header className="model-settings-header">
         <button type="button" className="icon-button" aria-label="返回会话" title="返回会话" onClick={props.onBack}><ArrowLeft size={18} /></button>
-        <div><h1 id="model-settings-title">模型连接</h1><p>管理 OpenAI-compatible 地址、密钥和模型能力</p></div>
+        <div><h1 id="model-settings-title">模型设置</h1><p>管理供应商、Wire API、密钥和模型能力</p></div>
       </header>
       <nav className="model-capability-tabs" aria-label="模型能力">
         {CAPABILITY_TABS.map((tab) => {
@@ -372,23 +386,39 @@ export function ModelSettingsPage(props: {
         })}
       </nav>
       <div className="model-settings-layout">
-            <aside className="connection-list">
-              <div className="connection-list-heading">
-                <strong>连接</strong>
+            <aside className="provider-navigation" aria-label="供应商导航">
+              <div className="provider-navigation-head">
+                <div><strong>供应商</strong><small>配置模型接入与能力</small></div>
                 <button type="button" aria-label="新增连接" title="新增连接" onClick={() => {
                   if (activeCapability !== "primary") {
                     setCapabilityModeOverrides((current) => ({ ...current, [activeCapability]: "independent" }));
                   }
                   selectConnection(null);
                   setTemplatePickerOpen(true);
-                }}><Plus size={15} /></button>
+                }}><Plus size={16} /><span>添加供应商</span></button>
               </div>
-              {props.settings.connections.map((connection) => (
-                <button type="button" key={connection.id} className={`connection-item ${selectedId === connection.id ? "active" : ""}`} onClick={() => selectConnection(connection)}>
-                  <span className={`connection-dot ${connection.enabled ? "online" : ""}`} />
-                  <span><strong>{connection.name}</strong><small>{connection.models.filter((model) => model.available).length} 个模型 · {connection.has_api_key ? "Key 已配置" : "Key 未配置"}</small></span>
-                </button>
-              ))}
+              <div className="provider-navigation-scroll">
+                {builtinConnections.length ? <section className="provider-navigation-group">
+                  <h3>内置供应商</h3>
+                  {builtinConnections.map((connection) => (
+                    <button type="button" key={connection.id} className={`connection-item ${selectedId === connection.id ? "active" : ""}`} onClick={() => selectConnection(connection)}>
+                      <span className="provider-avatar"><Bot size={17} aria-hidden="true" /></span>
+                      <span><strong>{connection.name}</strong><small>{connection.models.filter((model) => model.available).length} 个模型 · {connection.enabled ? "可用" : "已停用"}</small></span>
+                      <span className={`connection-dot ${connection.enabled ? "online" : ""}`} />
+                    </button>
+                  ))}
+                </section> : null}
+                {customConnections.length ? <section className="provider-navigation-group">
+                  <h3>自定义供应商</h3>
+                  {customConnections.map((connection) => (
+                    <button type="button" key={connection.id} className={`connection-item ${selectedId === connection.id ? "active" : ""}`} onClick={() => selectConnection(connection)}>
+                      <span className="provider-avatar custom"><Bot size={17} aria-hidden="true" /></span>
+                      <span><strong>{connection.name}</strong><small>{connection.models.filter((model) => model.available).length} 个模型 · {connection.enabled ? "可用" : "已停用"}</small></span>
+                      <span className={`connection-dot ${connection.enabled ? "online" : ""}`} />
+                    </button>
+                  ))}
+                </section> : null}
+              </div>
               <button type="button" className="catalog-update" disabled={Boolean(busy)} onClick={() => run("catalog", async () => {
                 const result = await updateModelCatalog(); await props.onRefresh();
                 setNotice(`资料库已更新，共 ${result.models} 个模型`);
@@ -396,12 +426,15 @@ export function ModelSettingsPage(props: {
             </aside>
             <section className="connection-editor">
               <header className="connection-editor-header">
-                <div>
-                  <span className="connection-editor-title">
-                    <strong>{selected?.name || "新增连接"}</strong>
-                    {selected ? <small className={selected.enabled ? "enabled" : "disabled"}><i />{selected.enabled ? "连接已启用" : "连接已停用"}</small> : null}
-                  </span>
-                  <p>{selected ? `${selected.provider || "OpenAI-compatible"} · ${availableModels.length} 个可用模型` : "配置地址、密钥和默认适配器"}</p>
+                <div className="connection-editor-identity">
+                  <span className="connection-provider-avatar"><Bot size={20} aria-hidden="true" /></span>
+                  <div>
+                    <span className="connection-editor-title">
+                      <strong>{selected?.name || "新增连接"}</strong>
+                      {selected ? <small className={selected.enabled ? "enabled" : "disabled"}><i />{selected.enabled ? "连接已启用" : "连接已停用"}</small> : null}
+                    </span>
+                    <p>{selected ? `${selected.provider || "自定义供应商"} · ${selected.wire_api === "anthropic_messages" ? "Anthropic Messages" : selected.wire_api === "responses" ? "Responses" : "Chat Completions"} · ${availableModels.length} 个可用模型` : "选择模板或配置自定义接入"}</p>
+                  </div>
                 </div>
                 <div className="connection-editor-actions">
                   {selected && connectionEditable ? <button type="button" className="danger-text" disabled={Boolean(busy)} onClick={() => setDeleteConfirmationOpen(true)}><Trash2 size={15} />删除</button> : null}
@@ -428,7 +461,7 @@ export function ModelSettingsPage(props: {
                 </div>
               <div className="connection-form-grid">
                 <label><span>连接名称</span><input disabled={!connectionEditable} maxLength={80} value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} placeholder="例如：DeepSeek 官方" /></label>
-                <label><span>目录供应商</span><input disabled={!connectionEditable} maxLength={80} value={draft.provider} onChange={(e) => setDraft({ ...draft, provider: e.target.value })} placeholder="models.dev provider id，可留空" /></label>
+                <label><span>供应商 ID</span><input disabled={!connectionEditable} maxLength={80} value={draft.provider} onChange={(e) => setDraft({ ...draft, provider: e.target.value })} placeholder="如 deepseek、qwen、openai，可留空" /></label>
                 <label className="wide"><span>Base URL</span><input disabled={!connectionEditable} value={draft.base_url} onChange={(e) => setDraft({ ...draft, base_url: e.target.value })} placeholder="https://api.example.com/v1" /></label>
                 <div className="model-adapter-field"><span>Wire API</span><WireApiSelect value={draft.wire_api} disabled={!connectionEditable} ariaLabel="默认 Wire API" onChange={(wire_api) => setDraft({ ...draft, wire_api })} /></div>
                 <label className="wide api-key-field"><span className="field-label"><span>API Key</span>{selected ? <span className={`api-key-state ${selected.has_api_key ? "configured" : "missing"}`}>{selected.has_api_key ? <CircleCheck size={13} /> : <KeyRound size={13} />}{selected.has_api_key ? "已配置" : "未配置"}</span> : null}</span>

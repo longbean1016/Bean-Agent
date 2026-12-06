@@ -84,7 +84,7 @@ it("明确显示密钥状态并反馈模型列表和所选模型测试结果", a
   />);
 
   expect(await screen.findByText("已配置", { selector: ".api-key-state" })).toBeVisible();
-  expect(screen.getByRole("heading", { name: "模型连接" })).toBeVisible();
+  expect(screen.getByRole("heading", { name: "模型设置" })).toBeVisible();
   expect(screen.queryByRole("dialog", { name: "模型连接" })).not.toBeInTheDocument();
   expect(screen.getByText("sk-t...5678")).toBeVisible();
   expect(screen.getByText("仅显示掩码")).toBeVisible();
@@ -709,4 +709,65 @@ it("设为默认时会话路由保存失败不显示成功提示", async () => {
   fireEvent.click(await screen.findByRole("button", { name: "设为默认" }));
   expect(await screen.findByText("会话路由保存失败")).toBeVisible();
   expect(screen.queryByText(/已设为默认并切换当前会话/)).not.toBeInTheDocument();
+});
+
+it("从 Anthropic Messages 模板创建连接", async () => {
+  let savedBody: Record<string, unknown> | undefined;
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input) === "/api/settings/connections") {
+      savedBody = JSON.parse(String(init?.body));
+      return { ok: true, json: async () => ({ ...settings.connections[0], id: "anthropic" }) } as Response;
+    }
+    return { ok: true, json: async () => ({}) } as Response;
+  }));
+  render(<ModelSettingsPage
+    settings={settings}
+    onBack={vi.fn()}
+    onRefresh={vi.fn(async () => settings)}
+    onDefaultRoute={vi.fn()}
+  />);
+
+  fireEvent.click(await screen.findByRole("button", { name: "新增连接" }));
+  fireEvent.click(screen.getByRole("button", { name: /Anthropic Messages/ }));
+  expect(screen.getByPlaceholderText("https://api.example.com/v1")).toHaveValue("https://api.anthropic.com");
+  expect(screen.getByRole("button", { name: "默认 Wire API：Anthropic Messages" })).toBeVisible();
+  fireEvent.change(screen.getByPlaceholderText("输入 API Key"), { target: { value: "anthropic-secret" } });
+  fireEvent.click(screen.getByRole("button", { name: "保存连接" }));
+
+  await waitFor(() => expect(savedBody).toMatchObject({
+    name: "Anthropic",
+    base_url: "https://api.anthropic.com",
+    wire_api: "anthropic_messages",
+  }));
+});
+
+it("供应商工作区按内置和自定义供应商分组", async () => {
+  const groupedSettings: ModelSettingsPayload = {
+    ...settings,
+    connections: [
+      {
+        ...settings.connections[0],
+        id: "deepseek",
+        name: "DeepSeek",
+        provider: "deepseek",
+      },
+      {
+        ...settings.connections[0],
+        id: "private",
+        name: "私有网关",
+        provider: "",
+      },
+    ],
+  };
+  render(<ModelSettingsPage
+    settings={groupedSettings}
+    onBack={vi.fn()}
+    onRefresh={vi.fn(async () => groupedSettings)}
+    onDefaultRoute={vi.fn()}
+  />);
+
+  expect(await screen.findByRole("heading", { name: "内置供应商" })).toBeVisible();
+  expect(screen.getByRole("heading", { name: "自定义供应商" })).toBeVisible();
+  expect(screen.getByRole("button", { name: /DeepSeek/ })).toBeVisible();
+  expect(screen.getByRole("button", { name: /私有网关/ })).toBeVisible();
 });

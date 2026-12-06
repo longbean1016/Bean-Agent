@@ -4,6 +4,7 @@ import type { ModelWireApi } from "./types";
 export const WIRE_API_OPTIONS: ReadonlyArray<{ id: ModelWireApi; label: string; triggerLabel: string }> = [
   { id: "chat_completions", label: "Chat Completions (/chat/completions)", triggerLabel: "Chat Completions" },
   { id: "responses", label: "Responses (/responses)", triggerLabel: "Responses" },
+  { id: "anthropic_messages", label: "Anthropic Messages (/v1/messages)", triggerLabel: "Anthropic Messages" },
 ];
 
 export function WireApiSelect(props: {

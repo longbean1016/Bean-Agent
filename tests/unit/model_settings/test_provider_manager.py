@@ -362,3 +362,20 @@ async def test_provider_label_falls_back_to_url_not_connection_name(tmp_path: Pa
     finally:
         await manager.close()
         store.close()
+@pytest.mark.asyncio
+async def test_anthropic_messages_protocol_is_frozen_from_model_profile(tmp_path: Path) -> None:
+    _store, settings, manager, _connection, _profile = setup(
+        tmp_path,
+        protocol="anthropic_messages",
+    )
+
+    frozen = manager.freeze(
+        settings,
+        session_key="web:anthropic",
+        requested=ModelRoute("one", "reasoner"),
+    )
+    lease = await manager.acquire(frozen.metadata())
+
+    assert lease.provider.wire_api == "anthropic_messages"
+    await manager.release(lease)
+    await manager.close()

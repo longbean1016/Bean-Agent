@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
 from agent.config_models import LLMConfig, VisionConfig
@@ -19,6 +20,7 @@ from agent.provider import (
     LLMProvider,
     RequestPrefixGuardRejected,
     WireProtocolError,
+    WireTransportError,
     create_vision_provider,
 )
 from agent.provider_cache import ProviderCachePolicy
@@ -1266,3 +1268,282 @@ def test_extract_provider_usage_normalizes_openai_cached_details() -> None:
     assert usage.uncached_input_tokens == 300
     assert usage.cache_read_tokens == 600
     assert usage.output_tokens == 18
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_non_streaming_converts_request_and_response() -> None:
+    captured: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["url"] = str(request.url)
+        captured["headers"] = dict(request.headers)
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(200, json={
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "先分析", "signature": "sig-1"},
+                {"type": "text", "text": "完成"},
+                {"type": "tool_use", "id": "tool-1", "name": "read_file", "input": {"path": "a.txt"}},
+            ],
+            "stop_reason": "tool_use",
+            "usage": {
+                "input_tokens": 10,
+                "cache_creation_input_tokens": 3,
+                "cache_read_input_tokens": 2,
+                "output_tokens": 4,
+            },
+        })
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = LLMProvider(
+        LLMConfig(api_key="anthropic-secret", base_url="https://anthropic.example", model="claude-test"),
+        wire_api="anthropic_messages",
+    )
+    provider._http_client = client
+
+    result = await provider.complete(
+        [
+            {"role": "system", "content": "系统一"},
+            {"role": "system", "content": "系统二"},
+            {"role": "user", "content": "读取文件"},
+        ],
+        tools=[{
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "读取文件",
+                "parameters": {"type": "object", "properties": {"path": {"type": "string"}}},
+            },
+        }],
+        max_tokens=128,
+    )
+
+    assert captured["url"] == "https://anthropic.example/v1/messages"
+    assert captured["headers"]["x-api-key"] == "anthropic-secret"
+    assert captured["headers"]["anthropic-version"] == "2023-06-01"
+    assert captured["body"]["system"] == "系统一\n\n系统二"
+    assert captured["body"]["messages"] == [{"role": "user", "content": [{"type": "text", "text": "读取文件"}]}]
+    assert captured["body"]["tools"] == [{
+        "name": "read_file",
+        "description": "读取文件",
+        "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}},
+    }]
+    assert result.content == "完成"
+    assert result.thinking == "先分析"
+    assert [call.name for call in result.tool_calls] == ["read_file"]
+    assert result.tool_calls[0].arguments == {"path": "a.txt"}
+    assert result.provider_fields["anthropic_content"][0]["type"] == "thinking"
+    assert result.usage is not None
+    assert result.usage.uncached_input_tokens == 10
+    assert result.usage.cache_write_tokens == 3
+    assert result.usage.cache_read_tokens == 2
+    assert result.usage.output_tokens == 4
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_streaming_emits_text_and_assembles_tool_input() -> None:
+    sse = "".join([
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":8,\"cache_read_input_tokens\":2,\"output_tokens\":0}}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"你好\"}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tool-1\",\"name\":\"read_file\",\"input\":{}}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"a.txt\\\"}\"}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":5}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    ])
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=sse.encode("utf-8"), headers={"content-type": "text/event-stream"})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = LLMProvider(
+        LLMConfig(api_key="anthropic-secret", base_url="https://anthropic.example/v1", model="claude-test"),
+        wire_api="anthropic_messages",
+    )
+    provider._http_client = client
+    deltas: list[dict[str, str]] = []
+
+    async def on_delta(delta: dict[str, str]) -> None:
+        deltas.append(delta)
+
+    result = await provider.chat(
+        [{"role": "user", "content": "读取 a.txt"}],
+        tools=[{"type": "function", "function": {"name": "read_file", "parameters": {"type": "object"}}}],
+        on_content_delta=on_delta,
+    )
+
+    assert deltas == [{"content_delta": "你好"}]
+    assert result.content == "你好"
+    assert [call.name for call in result.tool_calls] == ["read_file"]
+    assert result.tool_calls[0].arguments == {"path": "a.txt"}
+    assert result.usage is not None
+    assert result.usage.uncached_input_tokens == 8
+    assert result.usage.cache_read_tokens == 2
+    assert result.usage.output_tokens == 5
+    await client.aclose()
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_replays_assistant_tool_blocks_without_duplication() -> None:
+    captured: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(200, json={
+            "type": "message",
+            "content": [{"type": "text", "text": "继续"}],
+            "usage": {"input_tokens": 2, "output_tokens": 1},
+        })
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = LLMProvider(
+        LLMConfig(api_key="anthropic-secret", base_url="https://anthropic.example/v1", model="claude-test"),
+        wire_api="anthropic_messages",
+    )
+    provider._http_client = client
+
+    await provider.complete([
+        {"role": "user", "content": "读取 a.txt"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "tool-1",
+                "type": "function",
+                "function": {"name": "read_file", "arguments": "{\"path\":\"a.txt\"}"},
+            }],
+            "anthropic_content": [
+                {"type": "thinking", "thinking": "需要读取", "signature": "sig-1"},
+                {"type": "tool_use", "id": "tool-1", "name": "read_file", "input": {"path": "a.txt"}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "tool-1", "content": "文件内容"},
+    ])
+
+    messages = captured["body"]["messages"]
+    assert messages[1] == {
+        "role": "assistant",
+        "content": [
+            {"type": "thinking", "thinking": "需要读取", "signature": "sig-1"},
+            {"type": "tool_use", "id": "tool-1", "name": "read_file", "input": {"path": "a.txt"}},
+        ],
+    }
+    assert messages[2] == {
+        "role": "user",
+        "content": [{"type": "tool_result", "tool_use_id": "tool-1", "content": "文件内容"}],
+    }
+    await client.aclose()
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_streaming_preserves_thinking_signature() -> None:
+    sse = "".join([
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":4,\"output_tokens\":0}}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"推理\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig-stream\"}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    ])
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=sse.encode("utf-8"), headers={"content-type": "text/event-stream"})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = LLMProvider(
+        LLMConfig(api_key="anthropic-secret", base_url="https://anthropic.example/v1", model="claude-test"),
+        wire_api="anthropic_messages",
+    )
+    provider._http_client = client
+    deltas: list[dict[str, str]] = []
+
+    async def on_delta(delta: dict[str, str]) -> None:
+        deltas.append(delta)
+
+    result = await provider.chat(
+        [{"role": "user", "content": "思考"}],
+        on_content_delta=on_delta,
+    )
+
+    assert deltas == [{"thinking_delta": "推理"}]
+    assert result.thinking == "推理"
+    assert result.provider_fields["anthropic_content"] == [{
+        "type": "thinking",
+        "thinking": "推理",
+        "signature": "sig-stream",
+    }]
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_http_error_is_normalized_and_not_retried() -> None:
+    calls = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(401, json={"error": {"message": "invalid key"}})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = LLMProvider(
+        LLMConfig(api_key="bad", base_url="https://anthropic.example/v1", model="claude-test"),
+        wire_api="anthropic_messages",
+        max_retries=2,
+    )
+    provider._http_client = client
+
+    with pytest.raises(WireTransportError, match="HTTP 401") as error:
+        await provider.complete([{"role": "user", "content": "问题"}])
+
+    assert error.value.status_code == 401
+    assert calls == 1
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_retries_retryable_http_error() -> None:
+    calls = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(429, json={"error": {"message": "rate limited"}})
+        return httpx.Response(200, json={
+            "type": "message",
+            "content": [{"type": "text", "text": "成功"}],
+            "usage": {"input_tokens": 3, "output_tokens": 1},
+        })
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = LLMProvider(
+        LLMConfig(api_key="secret", base_url="https://anthropic.example/v1", model="claude-test"),
+        wire_api="anthropic_messages",
+        max_retries=1,
+    )
+    provider._http_client = client
+
+    result = await provider.complete([{"role": "user", "content": "问题"}])
+
+    assert result.content == "成功"
+    assert calls == 2
+    await client.aclose()

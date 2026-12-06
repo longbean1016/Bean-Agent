@@ -621,7 +621,7 @@ def normalize_base_url(value: Any) -> str:
         raise ModelSettingsValidationError("Base URL 不能包含用户名或密码")
     path = parsed.path.rstrip("/")
     for suffix in (
-        "/chat/completions", "/completions", "/responses", "/models", "/embeddings",
+        "/chat/completions", "/completions", "/responses", "/messages", "/models", "/embeddings",
     ):
         if path.endswith(suffix):
             path = path[: -len(suffix)].rstrip("/")
