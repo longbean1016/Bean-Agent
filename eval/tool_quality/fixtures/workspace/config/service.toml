@@ -1,0 +1,5 @@
+# 合成配置，仅用于评测
+[service]
+name = "sample-inspector"
+enabled = true
+timeout_s = 30
