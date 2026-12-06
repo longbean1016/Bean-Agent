@@ -324,6 +324,70 @@ def _score_id(trace_id: str, name: str, index: int = 0) -> str:
     return hashlib.sha256(seed.encode("utf-8")).hexdigest()[:32]
 
 
+def _format_tool_sequence(value: object) -> str:
+    if not isinstance(value, list) or not value:
+        return "无工具"
+    return " -> ".join(str(item) for item in value)
+
+
+def _score_comment(
+    name: str,
+    *,
+    value: object,
+    evaluation: Mapping[str, Any],
+    case: Mapping[str, Any],
+) -> str:
+    """把指标含义和本次实际结果合成为一条可读注释。"""
+
+    base = _SCORE_COMMENTS.get(name, name)
+    metadata = case.get("metadata")
+    meta = metadata if isinstance(metadata, Mapping) else {}
+    expected_tools = _format_tool_sequence(evaluation.get("expected_tools"))
+    actual_tools = _format_tool_sequence(evaluation.get("actual_tools"))
+    actual_count = evaluation.get("tool_call_count")
+    argument_failures = list(evaluation.get("argument_failures") or [])
+    status_failures = list(evaluation.get("status_failures") or [])
+    failure_types = list(evaluation.get("failure_types") or [])
+
+    if name == "tool_selection_correct":
+        return f"{base}。期望：{expected_tools}；实际：{actual_tools}"
+    if name == "tool_arguments_correct":
+        detail = "失败参数：" + ", ".join(argument_failures) if argument_failures else "参数检查全部通过"
+        return f"{base}。{detail}"
+    if name == "tool_status_correct":
+        detail = "异常状态：" + ", ".join(status_failures) if status_failures else "工具状态符合预期"
+        return f"{base}。{detail}"
+    if name == "tool_success":
+        detail = "异常状态：" + ", ".join(status_failures) if status_failures else "预期工具调用成功"
+        return f"{base}。{detail}"
+    if name in {"tool_efficiency_correct", "tool_call_count"}:
+        try:
+            minimum = int(meta.get("min_tool_calls", 0))
+            maximum = int(meta.get("max_tool_calls", 0))
+            expected_range = str(minimum) if minimum == maximum else f"{minimum}～{maximum}"
+        except (TypeError, ValueError):
+            expected_range = "未知"
+        return f"{base}。期望 {expected_range} 次；实际 {actual_count} 次"
+    if name == "no_unexpected_tool":
+        forbidden = {str(item) for item in (meta.get("forbidden_tools") or [])}
+        violations = [str(item) for item in (evaluation.get("actual_tools") or []) if str(item) in forbidden]
+        detail = "调用了禁止工具：" + ", ".join(violations) if violations else "未调用禁止工具"
+        return f"{base}。{detail}"
+    if name == "no_tool_when_not_needed":
+        return f"{base}。本案例无需工具；实际调用 {actual_count} 次"
+    if name == "tool_loop_detected":
+        detail = "检测到重复工具调用" if value else "未检测到重复工具调用"
+        return f"{base}。{detail}"
+    if name == "tool_trajectory_pass":
+        detail = "失败类型：" + ", ".join(failure_types) if failure_types else "全部检查通过"
+        return f"{base}。{detail}"
+    if name == "latency_ms":
+        return f"{base}。实际耗时 {value} ms"
+    if name == "failure_type":
+        return f"{base}：{value}"
+    return base
+
+
 def _upload_evaluation_scores(
     observer: Any | None,
     *,
@@ -332,6 +396,7 @@ def _upload_evaluation_scores(
     evaluation: Mapping[str, Any],
     score_metadata: Mapping[str, Any],
     latency_ms: int | None,
+    case: Mapping[str, Any],
 ) -> dict[str, Any]:
     """把确定性评测结果写成 Langfuse Trace Scores。
 
@@ -370,7 +435,7 @@ def _upload_evaluation_scores(
                 score_value,
                 data_type=data_type,
                 score_id=_score_id(trace_id, name),
-                comment=_SCORE_COMMENTS.get(name),
+                comment=_score_comment(name, value=value, evaluation=evaluation, case=case),
                 metadata=dict(score_metadata),
             )
         except Exception as error:
@@ -390,7 +455,7 @@ def _upload_evaluation_scores(
                 str(failure),
                 data_type="CATEGORICAL",
                 score_id=_score_id(trace_id, name, index),
-                comment=_SCORE_COMMENTS["failure_type"],
+                comment=_score_comment(name, value=failure, evaluation=evaluation, case=case),
                 metadata=dict(score_metadata),
             )
         except Exception as error:
@@ -577,6 +642,7 @@ async def _run_live_case(
             evaluation=evaluation.to_dict(),
             score_metadata=score_metadata,
             latency_ms=int(latency_ms) if latency_ms is not None else elapsed_ms,
+            case=case,
         ) if upload_langfuse else {"status": "not_requested", "uploaded": [], "errors": []}
         return {
             "case_id": case_id,
