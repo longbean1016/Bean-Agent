@@ -18,28 +18,26 @@ const renderText = (text: string) => <p>{text}</p>;
 const props = () => ({ message, parts: presentation.parts, disclosure: new Map<string, boolean>(), disclosureKey: "session:turn",
   approvals: [], approvalDecisionRequests: {}, renderText });
 
-it("过程与思考默认折叠，只有用户点击后才显示内容", () => {
+it("有思考时展示思考入口，但思考内容默认折叠", () => {
   const initial = props();
   const { container, rerender } = render(<TurnProcess {...initial} />);
   const trigger = screen.getByRole("button", { name: /工作中/ });
-  expect(trigger).toHaveAttribute("aria-expanded", "false");
+  expect(trigger).toHaveAttribute("aria-expanded", "true");
+  const thinking = screen.getByRole("button", { name: "思考" });
+  expect(thinking).toHaveAttribute("aria-expanded", "false");
   expect(screen.queryByText("先查看天气")).not.toBeInTheDocument();
   expect(screen.queryByText("喜欢晚上跑步")).not.toBeInTheDocument();
   expect(screen.queryByText("天气指引")).not.toBeInTheDocument();
-  fireEvent.click(trigger);
-  expect(trigger).toHaveAttribute("aria-expanded", "true");
   expect(container.textContent!.indexOf("已检索记忆")).toBeLessThan(container.textContent!.indexOf("思考"));
   expect(container.textContent!.indexOf("先查实时信息")).toBeLessThan(container.textContent!.indexOf("使用了技能"));
   fireEvent.click(screen.getByRole("button", { name: /已检索记忆/ }));
   expect(screen.getByText("喜欢晚上跑步")).toBeVisible();
   const final = { ...message, presentation: { ...presentation, final: true } };
   rerender(<TurnProcess {...initial} message={final} />);
-  expect(trigger).toHaveAttribute("aria-expanded", "false");
-  fireEvent.click(trigger);
-  const thinking = screen.getByRole("button", { name: "思考" });
-  expect(thinking).toHaveAttribute("aria-expanded", "false");
+  expect(trigger).toHaveAttribute("aria-expanded", "true");
+  expect(screen.getByRole("button", { name: "思考" })).toHaveAttribute("aria-expanded", "false");
   expect(screen.queryByText("先查看天气")).not.toBeInTheDocument();
-  fireEvent.click(thinking);
+  fireEvent.click(screen.getByRole("button", { name: "思考" }));
   expect(screen.getByText("先查看天气")).toBeVisible();
   fireEvent.click(trigger);
   expect(trigger).toHaveAttribute("aria-expanded", "false");
@@ -56,7 +54,6 @@ it("思考展开时仅在用户位于底部时跟随新内容滚动", () => {
   const streaming = { ...message, streaming: true, presentation: thinkingPresentation };
   const initial = { ...props(), message: streaming, parts: thinkingPresentation.parts };
   const { container, rerender } = render(<TurnProcess {...initial} />);
-  fireEvent.click(screen.getByRole("button", { name: /工作中/ }));
   fireEvent.click(screen.getByRole("button", { name: "正在思考…" }));
   const details = container.querySelector(".process-details-scroll") as HTMLElement;
   Object.defineProperty(details, "clientHeight", { configurable: true, value: 100 });

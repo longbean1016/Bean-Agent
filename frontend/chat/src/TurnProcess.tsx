@@ -18,14 +18,16 @@ export const TurnProcess = memo(function TurnProcess({ message, parts, disclosur
   approvals, approvalDecisionRequests, onApprovalDecision, renderText }: Props) {
   const final = Boolean(message.presentation?.final || !message.streaming);
   const phaseKey = `${disclosureKey}:process:${final ? "final" : "running"}`;
-  const [choice, setChoice] = useState<{ key: string; open: boolean } | null>(null);
-  // 每个阶段只应用一次默认值；用户手动切换后不再被流式更新覆盖。
-  const open = choice?.key === phaseKey ? choice.open : disclosure.get(phaseKey) ?? false;
+  const hasThinking = parts.some((part) => part.kind === "thinking");
+  const failedOrStopped = message.status === "interrupted" || message.status === "error";
+  const [choice, setChoice] = useState<boolean | null>(null);
+  // 有思考时自动露出“思考”入口行，但真正的思考正文仍由内层折叠项控制。
+  const open = choice ?? disclosure.get(phaseKey) ?? (hasThinking && !failedOrStopped);
   const toolProps = { disclosure, disclosureKey, approvalDecisionRequests, onApprovalDecision };
   const toolsById = new Map(message.tools.map((tool) => [tool.callId, tool]));
   return <section className="turn-process">
     <Collapsible.Root open={open} onOpenChange={(value) => {
-      disclosure.set(phaseKey, value); setChoice({ key: phaseKey, open: value });
+      disclosure.set(phaseKey, value); setChoice(value);
     }}>
       <Collapsible.Trigger className="turn-work-trigger">
         {message.streaming ? <LoaderCircle size={14} className="turn-work-spinner" aria-hidden="true" /> : null}
