@@ -61,12 +61,17 @@ class ModelCatalogService:
         limit = model.get("limit") if isinstance(model.get("limit"), dict) else {}
         modalities = model.get("modalities") if isinstance(model.get("modalities"), dict) else {}
         input_modes = modalities.get("input") if isinstance(modalities.get("input"), list) else []
-        reasoning_options = _reasoning_values(model.get("reasoning_options"))
         supports_reasoning = bool(model.get("reasoning"))
+        reasoning_options = _reasoning_values(model.get("reasoning_options"))
+        if supports_reasoning and not reasoning_options:
+            # 目录只声明“支持思考”但未给出档位时，按开关型能力处理；
+            # 否则前端会因空选项完全隐藏思考入口，用户无法显式开启。
+            reasoning_options = ("none", "enabled")
+        has_effort_levels = bool(set(reasoning_options) - {"none", "enabled"})
         adapter = _suggest_adapter(catalog_provider, profile.model_id, supports_reasoning, default_adapter)
         catalog_capabilities = {
             "reasoning": {
-                "mode": "effort" if reasoning_options else "toggle",
+                "mode": "effort" if has_effort_levels else "toggle",
                 "native": list(reasoning_options),
             }
         } if supports_reasoning else {}
