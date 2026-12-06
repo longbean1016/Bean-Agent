@@ -1,0 +1,287 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://beanagent.local/eval/tool_quality/tool_usage_v1.schema.json",
+  "title": "BeanAgent tool_usage_v1 Dataset",
+  "description": "工具调用准确性评测数据集结构。顶层为 rows 数组，校验脚本会把 JSONL 逐行解析后放入 rows。",
+  "type": "object",
+  "required": [
+    "rows"
+  ],
+  "properties": {
+    "rows": {
+      "type": "array",
+      "minItems": 16,
+      "items": {
+        "$ref": "#/$defs/case"
+      }
+    }
+  },
+  "$defs": {
+    "case": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "input",
+        "expected_output",
+        "metadata"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[a-z0-9][a-z0-9-]*$"
+        },
+        "input": {
+          "$ref": "#/$defs/input"
+        },
+        "expected_output": {
+          "$ref": "#/$defs/expectedOutput"
+        },
+        "metadata": {
+          "$ref": "#/$defs/metadata"
+        }
+      }
+    },
+    "input": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "question",
+        "context"
+      ],
+      "properties": {
+        "question": {
+          "type": "string",
+          "minLength": 1
+        },
+        "context": {
+          "type": "array",
+          "maxItems": 0,
+          "description": "v1 只支持单轮评测，context 固定为空数组。"
+        }
+      }
+    },
+    "expectedOutput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "task_status",
+        "answer_facts",
+        "should_abstain"
+      ],
+      "properties": {
+        "task_status": {
+          "type": "string",
+          "enum": [
+            "success",
+            "abstain",
+            "failure"
+          ]
+        },
+        "answer_facts": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "should_abstain": {
+          "type": "boolean"
+        },
+        "task_success_criteria": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "metadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "case_id",
+        "category",
+        "split",
+        "difficulty",
+        "should_use_tools",
+        "expected_tools",
+        "forbidden_tools",
+        "max_tool_calls",
+        "requires_tool_success",
+        "make_equivalent_arguments_allowed",
+        "network_required",
+        "fixture",
+        "notes",
+        "expected_calls",
+        "min_tool_calls",
+        "allow_tool_error"
+      ],
+      "properties": {
+        "case_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "category": {
+          "type": "string",
+          "enum": [
+            "single_tool",
+            "multi_tool",
+            "no_tool",
+            "unanswerable",
+            "failure_recovery"
+          ]
+        },
+        "split": {
+          "type": "string",
+          "enum": [
+            "development",
+            "validation",
+            "blind_test"
+          ]
+        },
+        "difficulty": {
+          "type": "string",
+          "enum": [
+            "easy",
+            "medium",
+            "hard"
+          ]
+        },
+        "should_use_tools": {
+          "type": "boolean"
+        },
+        "expected_tools": {
+          "type": "array",
+          "uniqueItems": false,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "forbidden_tools": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "max_tool_calls": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "requires_tool_success": {
+          "type": "boolean"
+        },
+        "make_equivalent_arguments_allowed": {
+          "type": "boolean"
+        },
+        "network_required": {
+          "type": "boolean"
+        },
+        "fixture": {
+          "type": "object"
+        },
+        "notes": {
+          "type": "string",
+          "minLength": 1
+        },
+        "expected_calls": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/expectedCall"
+          }
+        },
+        "min_tool_calls": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "allow_tool_error": {
+          "type": "boolean"
+        }
+      }
+    },
+    "expectedCall": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "tool",
+        "argument_checks",
+        "allowed_statuses",
+        "must_be_truncated"
+      ],
+      "properties": {
+        "tool": {
+          "type": "string",
+          "minLength": 1
+        },
+        "argument_checks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/argumentCheck"
+          }
+        },
+        "allowed_statuses": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "error",
+              "interrupted"
+            ]
+          }
+        },
+        "must_be_truncated": {
+          "type": "boolean"
+        }
+      }
+    },
+    "argumentCheck": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "argument",
+        "operator"
+      ],
+      "properties": {
+        "argument": {
+          "type": "string",
+          "minLength": 1
+        },
+        "operator": {
+          "type": "string",
+          "enum": [
+            "path_equals",
+            "non_empty",
+            "regex",
+            "absent",
+            "absent_or_zero",
+            "between",
+            "min",
+            "line_window_covers"
+          ]
+        },
+        "value": {
+          "type": "string"
+        },
+        "min": {
+          "type": "number"
+        },
+        "max": {
+          "type": "number"
+        },
+        "start": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "end": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    }
+  }
+}
