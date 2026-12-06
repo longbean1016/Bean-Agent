@@ -8,6 +8,7 @@ import pytest
 from eval.tool_quality.run_tool_usage_eval import (
     DEFAULT_DATASET,
     _run_live_case,
+    _upload_evaluation_scores,
     dry_run_report,
     load_cases,
     select_cases,
@@ -304,9 +305,106 @@ async def test_live_runner_executes_fixture_with_fake_provider(monkeypatch, tmp_
     )
 
     assert record["status"] == "ok"
+    assert record["turn_id"]
+    assert record["trace_id"] is None
+    assert record["langfuse_upload"]["status"] == "not_requested"
     assert provider.calls == 2
     assert provider.closed is True
     assert record["evaluation"]["tool_selection_correct"] is True
     assert record["evaluation"]["tool_arguments_correct"] is True
     assert record["evaluation"]["tool_trajectory_pass"] is True
     assert record["actual_calls"][0]["tool"] == "list_dir"
+
+
+class _RecordingObserver:
+    def __init__(self) -> None:
+        self.calls: list[dict] = []
+        self.trace_id = "b" * 32
+        self.trace_config: dict | None = None
+
+    def configure_next_trace(self, **kwargs) -> None:
+        self.trace_config = kwargs
+
+    def trace_id_for_turn(self, turn_id: str) -> str:
+        return self.trace_id
+
+    def score_trace(self, turn_id: str, name: str, value, **kwargs) -> bool:
+        self.calls.append({"turn_id": turn_id, "name": name, "value": value, **kwargs})
+        return True
+
+    async def close(self) -> None:
+        return None
+
+
+def test_upload_evaluation_scores_writes_bool_numeric_and_failures() -> None:
+    observer = _RecordingObserver()
+    result = _upload_evaluation_scores(
+        observer,
+        turn_id="turn-1",
+        trace_id="a" * 32,
+        evaluation={
+            "tool_selection_correct": True,
+            "tool_arguments_correct": False,
+            "tool_status_correct": True,
+            "tool_success": True,
+            "tool_efficiency_correct": True,
+            "no_unexpected_tool": True,
+            "no_tool_when_not_needed": None,
+            "tool_loop_detected": False,
+            "tool_trajectory_pass": False,
+            "tool_call_count": 2,
+            "failure_types": ["wrong_arguments"],
+        },
+        score_metadata={"case_id": "case-1"},
+        latency_ms=123,
+    )
+
+    assert result["status"] == "ok"
+    by_name = {call["name"]: call for call in observer.calls}
+    assert by_name["tool_selection_correct"]["data_type"] == "BOOLEAN"
+    assert by_name["tool_call_count"]["data_type"] == "NUMERIC"
+    assert by_name["failure_type"]["value"] == "wrong_arguments"
+    assert by_name["failure_type"]["data_type"] == "CATEGORICAL"
+    assert "tool_trajectory_pass" in result["uploaded"]
+    assert result["errors"] == []
+
+
+def test_upload_evaluation_scores_reports_disabled_observer() -> None:
+    result = _upload_evaluation_scores(
+        None,
+        turn_id="turn-1",
+        trace_id="a" * 32,
+        evaluation={},
+        score_metadata={},
+        latency_ms=None,
+    )
+    assert result["status"] == "disabled"
+
+
+@pytest.mark.asyncio
+async def test_live_runner_uploads_scores_to_injected_observer(monkeypatch) -> None:
+    from agent.config_models import Config
+
+    monkeypatch.delenv("LANGFUSE_ENABLED", raising=False)
+    case = _load_case("tool-list-dir-notes")
+    provider = _FakeProvider()
+    observer = _RecordingObserver()
+    config = Config()
+    config.memory.enabled = False
+
+    record = await _run_live_case(
+        case,
+        timeout_s=30,
+        config_override=config,
+        provider_override=provider,
+        run_name="tool-baseline-v1",
+        dataset_hash="dataset-hash",
+        variant="baseline",
+        upload_langfuse=True,
+        langfuse_observer_override=observer,
+    )
+
+    assert record["trace_id"] == "b" * 32
+    assert record["langfuse_upload"]["status"] == "ok"
+    assert observer.trace_config["metadata"]["case_id"] == "tool-list-dir-notes"
+    assert any(call["name"] == "tool_trajectory_pass" for call in observer.calls)
