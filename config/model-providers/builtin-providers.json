@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "revision": 2,
+  "revision": 4,
   "model_rules": [
     {
       "match": ".*",
@@ -241,7 +241,8 @@
         "high",
         "xhigh",
         "max"
-      ]
+      ],
+      "request_profile": "openai_reasoning"
     },
     {
       "match": ".*gpt-5\\.3-codex.*",
@@ -253,7 +254,8 @@
         "medium",
         "high",
         "xhigh"
-      ]
+      ],
+      "request_profile": "openai_reasoning"
     },
     {
       "match": ".*gpt-6-astra.*",
@@ -266,7 +268,8 @@
         "high",
         "xhigh",
         "max"
-      ]
+      ],
+      "request_profile": "openai_reasoning"
     },
     {
       "match": ".*gpt-5\\.4.*",
@@ -279,7 +282,8 @@
         "medium",
         "high",
         "xhigh"
-      ]
+      ],
+      "request_profile": "openai_reasoning"
     },
     {
       "match": ".*gpt-5\\.4-pro.*",
@@ -290,7 +294,8 @@
         "medium",
         "high",
         "xhigh"
-      ]
+      ],
+      "request_profile": "openai_reasoning"
     },
     {
       "match": ".*gpt-5\\.4-mini.*",
@@ -303,7 +308,8 @@
         "medium",
         "high",
         "xhigh"
-      ]
+      ],
+      "request_profile": "openai_reasoning"
     },
     {
       "match": ".*gpt-5\\.4-nano.*",
@@ -316,7 +322,8 @@
         "medium",
         "high",
         "xhigh"
-      ]
+      ],
+      "request_profile": "openai_reasoning"
     },
     {
       "match": ".*claude-(?:fable|opus|sonnet)-5.*",
@@ -530,7 +537,9 @@
         "low",
         "high",
         "max"
-      ]
+      ],
+      "request_profile": "deepseek_reasoning",
+      "wire_api": "chat_completions"
     },
     {
       "match": ".*deepseek-v4-pro.*",
@@ -542,7 +551,9 @@
         "low",
         "high",
         "max"
-      ]
+      ],
+      "request_profile": "deepseek_reasoning",
+      "wire_api": "chat_completions"
     },
     {
       "match": ".*deepseek-flash.*",
@@ -554,7 +565,9 @@
         "low",
         "high",
         "max"
-      ]
+      ],
+      "request_profile": "deepseek_reasoning",
+      "wire_api": "chat_completions"
     },
     {
       "match": ".*deepseek-v4[.-]1-flash.*",
@@ -566,7 +579,9 @@
         "low",
         "high",
         "max"
-      ]
+      ],
+      "request_profile": "deepseek_reasoning",
+      "wire_api": "chat_completions"
     },
     {
       "match": ".*qwen3\\.8-(?:max|flash).*",
@@ -577,7 +592,9 @@
         "low",
         "medium",
         "xhigh"
-      ]
+      ],
+      "request_profile": "qwen_thinking",
+      "wire_api": "chat_completions"
     },
     {
       "match": ".*qwen3\\.5-plus.*",
@@ -587,7 +604,9 @@
       "reasoning_options": [
         "none",
         "enabled"
-      ]
+      ],
+      "request_profile": "qwen_thinking",
+      "wire_api": "chat_completions"
     },
     {
       "match": ".*qwen3\\.5-flash.*",
@@ -597,13 +616,17 @@
       "reasoning_options": [
         "none",
         "enabled"
-      ]
+      ],
+      "request_profile": "qwen_thinking",
+      "wire_api": "chat_completions"
     },
     {
       "match": ".*qwen3-max.*",
       "context_window": 262144,
       "max_output_tokens": 65536,
-      "supports_vision": false
+      "supports_vision": false,
+      "request_profile": "qwen_thinking",
+      "wire_api": "chat_completions"
     },
     {
       "match": ".*qwen-plus.*",
@@ -613,7 +636,9 @@
       "reasoning_options": [
         "none",
         "enabled"
-      ]
+      ],
+      "request_profile": "qwen_thinking",
+      "wire_api": "chat_completions"
     },
     {
       "match": ".*qwen-flash.*",
@@ -623,7 +648,9 @@
       "reasoning_options": [
         "none",
         "enabled"
-      ]
+      ],
+      "request_profile": "qwen_thinking",
+      "wire_api": "chat_completions"
     },
     {
       "match": ".*qwen3-vl-plus.*",
@@ -634,7 +661,9 @@
       "reasoning_options": [
         "none",
         "enabled"
-      ]
+      ],
+      "request_profile": "qwen_thinking",
+      "wire_api": "chat_completions"
     },
     {
       "match": ".*qwen3\\.7-max.*",
@@ -644,7 +673,9 @@
       "reasoning_options": [
         "none",
         "enabled"
-      ]
+      ],
+      "request_profile": "qwen_thinking",
+      "wire_api": "chat_completions"
     },
     {
       "match": ".*qwen3\\.7-plus.*",
@@ -654,7 +685,9 @@
       "reasoning_options": [
         "none",
         "enabled"
-      ]
+      ],
+      "request_profile": "qwen_thinking",
+      "wire_api": "chat_completions"
     },
     {
       "match": ".*qwen3\\.7-flash.*",
@@ -664,7 +697,9 @@
       "reasoning_options": [
         "none",
         "enabled"
-      ]
+      ],
+      "request_profile": "qwen_thinking",
+      "wire_api": "chat_completions"
     },
     {
       "match": ".*qwen3\\.6-plus.*",
@@ -674,7 +709,9 @@
       "reasoning_options": [
         "none",
         "enabled"
-      ]
+      ],
+      "request_profile": "qwen_thinking",
+      "wire_api": "chat_completions"
     },
     {
       "match": ".*qwen3\\.6-flash.*",
@@ -684,11 +721,15 @@
       "reasoning_options": [
         "none",
         "enabled"
-      ]
+      ],
+      "request_profile": "qwen_thinking",
+      "wire_api": "chat_completions"
     },
     {
       "match": ".*qwen3\\.7-max-2026-06-08.*",
-      "supports_vision": true
+      "supports_vision": true,
+      "request_profile": "qwen_thinking",
+      "wire_api": "chat_completions"
     },
     {
       "match": ".*qwen3\\.8-omni-flash.*",
@@ -704,7 +745,9 @@
         "high",
         "xhigh",
         "max"
-      ]
+      ],
+      "request_profile": "qwen_thinking",
+      "wire_api": "chat_completions"
     },
     {
       "match": ".*mimo-v2\\.6-(?:pro|flash).*",

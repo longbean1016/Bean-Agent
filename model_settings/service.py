@@ -25,6 +25,10 @@ from model_settings.models import (
     ModelProfile,
     ModelRoute,
 )
+from model_settings.request_profiles import (
+    apply_request_profile_definition,
+    normalize_request_profile,
+)
 from model_settings.provider_config import (
     BuiltinModelDefinition,
     ProviderConfig,
@@ -321,16 +325,19 @@ class ModelSettingsService:
             ))
             raise
         profiles = [
-            self._catalog.enrich(
-                ModelProfile(
-                    connection.id,
-                    item.id,
-                    item.name,
-                    protocol=connection.wire_api,
-                    source="discovered",
+            self._apply_model_rules_to_profile(
+                self._catalog.enrich(
+                    ModelProfile(
+                        connection.id,
+                        item.id,
+                        item.name,
+                        protocol=connection.wire_api,
+                        source="discovered",
+                    ),
+                    provider=connection.provider,
+                    default_adapter=connection.default_adapter,
                 ),
-                provider=connection.provider,
-                default_adapter=connection.default_adapter,
+                connection,
             )
             for item in discovered
         ]
@@ -414,6 +421,7 @@ class ModelSettingsService:
         enriched = self._catalog.enrich(
             profile, provider=connection.provider, default_adapter=connection.default_adapter
         )
+        enriched = self._apply_model_rules_to_profile(enriched, connection)
         overrides = _model_overrides(values)
         saved = self.store.save_model(enriched.with_overrides(overrides) if overrides else enriched)
         return saved.public_dict()
@@ -726,16 +734,27 @@ class ModelSettingsService:
     def refresh_cached_profiles(self) -> None:
         """启动及目录更新时补全已有资料；不联网，不要求重新发现模型。"""
 
-        if not self._catalog.has_data():
-            return
+        has_catalog = self._catalog.has_data()
         for connection in self.store.list_connections():
-            self._refresh_connection_profiles(connection)
+            if has_catalog:
+                self._refresh_connection_profiles(connection)
+                continue
+            # 没有公共目录时仍要应用版本化模型规则，否则旧连接只能等待
+            # 下一次联网或重新添加模型才能获得新 Profile。
+            for profile in self.store.list_models(connection.id):
+                updated = self._apply_model_rules_to_profile(profile, connection)
+                if profile.user_overrides:
+                    updated = updated.with_overrides(profile.user_overrides)
+                if replace(updated, revision=profile.revision) != profile:
+                    updated = self.store.save_model(updated)
+                self._normalize_model_reasoning_routes(updated)
 
     def _refresh_connection_profiles(self, connection: ModelConnection) -> None:
         for profile in self.store.list_models(connection.id):
             enriched = self._catalog.enrich(
                 profile, provider=connection.provider, default_adapter=connection.default_adapter,
             )
+            enriched = self._apply_model_rules_to_profile(enriched, connection)
             # 只有模型没有显式协议覆盖时才跟随连接默认值，避免刷新目录静默改写用户选择。
             if "protocol" not in profile.user_overrides:
                 enriched = replace(enriched, protocol=connection.wire_api)
@@ -770,6 +789,44 @@ class ModelSettingsService:
         )
         return allowed
 
+    def _apply_model_rules_to_profile(
+        self, profile: ModelProfile, connection: ModelConnection
+    ) -> ModelProfile:
+        if self._provider_config is None:
+            return profile
+        config = self._provider_config.load()
+        values = config.model_rule_values(
+            profile.model_id,
+            provider=connection.provider,
+            template_id=connection.template_id,
+            wire_api=profile.protocol or connection.wire_api,
+            base_url=connection.base_url,
+        )
+        if values:
+            if profile.capability_source == "probe":
+                # 真实探测结果优先于目录规则；配置更新只允许切换请求 Profile 或协议。
+                values = {
+                    key: value
+                    for key, value in values.items()
+                    if key in {"adapter", "protocol", "request_profile"}
+                }
+            profile = replace(
+                profile,
+                **values,
+                capability_source=(
+                    "probe" if profile.capability_source == "probe" else "catalog"
+                ),
+                capability_confidence=(
+                    profile.capability_confidence
+                    if profile.capability_source == "probe"
+                    else "high"
+                ),
+            )
+        selected_profile = config.request_profile(profile.request_profile)
+        if selected_profile is not None:
+            profile = apply_request_profile_definition(profile, selected_profile)
+        return profile
+
     def _builtin_profile(
         self,
         connection: ModelConnection,
@@ -788,6 +845,9 @@ class ModelSettingsService:
             supports_reasoning=definition.supports_reasoning,
             reasoning_options=definition.reasoning_options,
             adapter=definition.adapter or connection.default_adapter,
+            request_profile=definition.request_profile or normalize_request_profile(
+                None, definition.adapter or connection.default_adapter
+            ),
             metadata_source=f"provider-config:{template.template_id}",
             protocol=definition.wire_api or connection.wire_api,
             capabilities_json=dict(definition.capabilities_json),
@@ -799,7 +859,13 @@ class ModelSettingsService:
             provider=connection.provider,
             default_adapter=connection.default_adapter,
         )
-        rule_values = provider_config.model_rule_values(definition.model_id)
+        rule_values = provider_config.model_rule_values(
+            definition.model_id,
+            provider=connection.provider,
+            template_id=template.template_id,
+            wire_api=definition.wire_api or connection.wire_api,
+            base_url=connection.base_url,
+        )
         if rule_values:
             # 规则和目录都用于补全能力，但规则属于配置 revision，必须覆盖目录猜测；
             # 模板模型上的显式字段仍拥有最高优先级。
@@ -808,6 +874,11 @@ class ModelSettingsService:
                 **rule_values,
                 capability_source="catalog",
                 capability_confidence="high",
+            )
+        if "request_profile" not in rule_values:
+            enriched = replace(
+                enriched,
+                request_profile=normalize_request_profile(None, enriched.adapter),
             )
         explicit = {
             key: value
@@ -820,18 +891,23 @@ class ModelSettingsService:
                 "supports_reasoning": definition.supports_reasoning,
                 "reasoning_options": definition.reasoning_options,
                 "adapter": definition.adapter,
+                "request_profile": definition.request_profile,
                 "protocol": definition.wire_api,
             }.items()
             if value not in (None, ())
         }
         if definition.capabilities_json:
             explicit["capabilities_json"] = dict(definition.capabilities_json)
-        return replace(
+        final = replace(
             enriched,
             **explicit,
             source="builtin",
             enabled=definition.enabled,
         )
+        selected_profile = provider_config.request_profile(final.request_profile)
+        if selected_profile is not None:
+            final = apply_request_profile_definition(final, selected_profile)
+        return final
 
     def _connection(self, connection_id: str) -> ModelConnection:
         connection = self.store.get_connection(connection_id)

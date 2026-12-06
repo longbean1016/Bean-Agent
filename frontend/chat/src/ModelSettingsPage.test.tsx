@@ -61,7 +61,7 @@ const providerTemplates: ProviderTemplate[] = [
 ];
 
 const settings: ModelSettingsPayload = {
-  provider_config: { schema_version: 1, revision: 7, templates: providerTemplates },
+  provider_config: { schema_version: 1, revision: 7, request_profiles: [], templates: providerTemplates },
   routing_required: true,
   default_route: { connection_id: "company", model_id: "model-a" },
   catalog: {},

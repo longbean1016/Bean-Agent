@@ -79,6 +79,7 @@ class ModelProfile:
     supports_reasoning: bool | None = None
     reasoning_options: tuple[str, ...] = ()
     adapter: str = "generic_openai"
+    request_profile: str = "generic"
     metadata_source: str = "unknown"
     metadata_updated_at: str | None = None
     user_overrides: dict[str, Any] = field(default_factory=dict)
@@ -130,6 +131,7 @@ class ModelProfile:
             "supports_reasoning": self.supports_reasoning,
             "reasoning_options": list(self.reasoning_options),
             "adapter": self.adapter,
+            "request_profile": self.request_profile,
             "metadata_source": self.metadata_source,
             "metadata_updated_at": self.metadata_updated_at,
             "user_overrides": dict(self.user_overrides),

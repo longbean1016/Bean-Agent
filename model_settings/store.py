@@ -9,6 +9,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Iterable
 
+from model_settings.request_profiles import LEGACY_ADAPTER_TO_REQUEST_PROFILE
 from model_settings.models import (
     CapabilityProbe,
     DiscoveryRun,
@@ -21,6 +22,17 @@ from model_settings.models import (
 
 class ModelSettingsConflict(RuntimeError):
     pass
+
+
+_LEGACY_PROFILE_MIGRATION_SQL = (
+    "UPDATE connection_models SET request_profile = CASE adapter "
+    + " ".join(
+        f"WHEN '{adapter.replace(chr(39), chr(39) * 2)}' "
+        f"THEN '{profile.replace(chr(39), chr(39) * 2)}' "
+        for adapter, profile in LEGACY_ADAPTER_TO_REQUEST_PROFILE.items()
+    )
+    + " ELSE 'generic' END"
+)
 
 
 class ModelSettingsStore:
@@ -150,12 +162,12 @@ class ModelSettingsStore:
                 INSERT INTO connection_models (
                     connection_id, model_id, display_name, context_window,
                     max_output_tokens, supports_tools, supports_vision,
-                    supports_reasoning, reasoning_options, adapter,
+                    supports_reasoning, reasoning_options, adapter, request_profile,
                     metadata_source, metadata_updated_at, user_overrides,
                     available, revision, discovered_at, protocol,
                     capability_source, capability_confidence, capabilities_json,
                     source, enabled
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(connection_id, model_id) DO UPDATE SET
                     display_name=excluded.display_name,
                     context_window=excluded.context_window,
@@ -164,7 +176,7 @@ class ModelSettingsStore:
                     supports_vision=excluded.supports_vision,
                     supports_reasoning=excluded.supports_reasoning,
                     reasoning_options=excluded.reasoning_options,
-                    adapter=excluded.adapter,
+                    adapter=excluded.adapter, request_profile=excluded.request_profile,
                     metadata_source=excluded.metadata_source,
                     metadata_updated_at=excluded.metadata_updated_at,
                     user_overrides=excluded.user_overrides,
@@ -403,7 +415,8 @@ def _profile(row: sqlite3.Row) -> ModelProfile:
         supports_vision=_optional_bool(row["supports_vision"]),
         supports_reasoning=_optional_bool(row["supports_reasoning"]),
         reasoning_options=tuple(json.loads(row["reasoning_options"] or "[]")),
-        adapter=row["adapter"], metadata_source=row["metadata_source"],
+        adapter=row["adapter"], request_profile=row["request_profile"],
+        metadata_source=row["metadata_source"],
         metadata_updated_at=row["metadata_updated_at"],
         user_overrides=json.loads(row["user_overrides"] or "{}"),
         available=bool(row["available"]), revision=int(row["revision"]),
@@ -425,7 +438,8 @@ def _profile_values(profile: ModelProfile) -> tuple[Any, ...]:
         as_int(profile.supports_tools), as_int(profile.supports_vision),
         as_int(profile.supports_reasoning),
         json.dumps(list(profile.reasoning_options), ensure_ascii=False),
-        profile.adapter, profile.metadata_source, profile.metadata_updated_at,
+        profile.adapter, profile.request_profile,
+        profile.metadata_source, profile.metadata_updated_at,
         json.dumps(profile.user_overrides, ensure_ascii=False, sort_keys=True),
         int(profile.available), profile.revision, profile.discovered_at,
         profile.protocol, profile.capability_source, profile.capability_confidence,
@@ -481,10 +495,15 @@ def _migrate_schema(db: sqlite3.Connection) -> None:
         "capabilities_json": "TEXT NOT NULL DEFAULT '{}'",
         "source": "TEXT NOT NULL DEFAULT 'personal'",
         "enabled": "INTEGER NOT NULL DEFAULT 1",
+        "request_profile": "TEXT NOT NULL DEFAULT 'generic'",
     }
+    added_request_profile = "request_profile" not in columns
     for name, definition in additions.items():
         if name not in columns:
             db.execute(f"ALTER TABLE connection_models ADD COLUMN {name} {definition}")
+    if added_request_profile:
+        # 旧记录只保存 adapter；首次升级时一次性映射成等效请求 Profile。
+        db.execute(_LEGACY_PROFILE_MIGRATION_SQL)
 
 
 _SCHEMA = """
@@ -515,6 +534,7 @@ CREATE TABLE IF NOT EXISTS connection_models (
     supports_reasoning INTEGER,
     reasoning_options TEXT NOT NULL DEFAULT '[]',
     adapter TEXT NOT NULL DEFAULT 'generic_openai',
+    request_profile TEXT NOT NULL DEFAULT 'generic',
     metadata_source TEXT NOT NULL DEFAULT 'unknown',
     metadata_updated_at TEXT,
     user_overrides TEXT NOT NULL DEFAULT '{}',

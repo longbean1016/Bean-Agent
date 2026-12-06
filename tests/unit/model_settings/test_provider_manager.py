@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 
 from agent.config_models import LLMConfig
-from model_settings.adapters import AdapterRegistry
+from model_settings.request_profile_runtime import RequestProfileRegistry
 from model_settings.catalog import ModelCatalogService
 from model_settings.models import ModelConnection, ModelProfile, ModelRoute
 from model_settings.provider_manager import (
@@ -38,6 +38,7 @@ def setup(
     profile = store.save_model(ModelProfile(
         "one", "reasoner", "Reasoner", context_window=64000, max_output_tokens=8000,
         supports_reasoning=True, reasoning_options=("low", "high"), adapter="deepseek",
+        request_profile="deepseek_reasoning",
         metadata_source="models.dev:deepseek", protocol=protocol,
         capabilities_json=dict(capabilities_json or {}),
     ))
@@ -45,7 +46,7 @@ def setup(
     settings = ModelSettingsService(
         store, secrets, Discovery(), ModelCatalogService(tmp_path / "catalog.json")
     )
-    manager = ProviderManager(store, secrets, AdapterRegistry(), LLMConfig(
+    manager = ProviderManager(store, secrets, RequestProfileRegistry(), LLMConfig(
         api_key="legacy",
         extra_body={
             "temperature": 0.2,
@@ -276,6 +277,7 @@ async def test_model_test_uses_selected_route_and_returns_public_identity(tmp_pa
     assert result["connection_name"] == "连接"
     assert result["model_display_name"] == "Reasoner"
     assert result["adapter"] == "deepseek"
+    assert result["request_profile"] == "deepseek_reasoning"
     assert calls[0][1] is None
     assert calls[0][2]["max_tokens"] == 8
     await manager.close()

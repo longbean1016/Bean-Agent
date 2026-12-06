@@ -12,6 +12,11 @@ import httpx
 
 from agent.model_capabilities import normalize_provider_id
 from model_settings.models import REASONING_EFFORT_ORDER, REASONING_EFFORTS, ModelProfile, utc_now
+from model_settings.request_profiles import (
+    BUILTIN_REQUEST_PROFILE_MAP,
+    apply_request_profile_definition,
+    normalize_request_profile,
+)
 
 
 CATALOG_URL = "https://models.dev/catalog.json"
@@ -47,16 +52,23 @@ class ModelCatalogService:
         if match is None:
             # 供应商变化或目录删除时，不能沿用旧目录容量；手动覆盖由应用服务重放。
             profile = replace(profile, context_window=None, max_output_tokens=None, metadata_updated_at=None)
+            request_profile = _profile_id_for_adapter(profile, default_adapter)
             if profile.capability_source == "probe":
-                return replace(profile, adapter=default_adapter, metadata_source="unknown")
-            return replace(
+                return _with_request_profile_snapshot(replace(
+                    profile,
+                    adapter=default_adapter,
+                    request_profile=request_profile,
+                    metadata_source="unknown",
+                ))
+            return _with_request_profile_snapshot(replace(
                 profile,
                 adapter=default_adapter,
+                request_profile=request_profile,
                 metadata_source="unknown",
                 capability_source="unknown",
                 capability_confidence="low",
                 capabilities_json={},
-            )
+            ))
         catalog_provider, model = match
         limit = model.get("limit") if isinstance(model.get("limit"), dict) else {}
         modalities = model.get("modalities") if isinstance(model.get("modalities"), dict) else {}
@@ -80,7 +92,7 @@ class ModelCatalogService:
                 "native": list(reasoning_options),
             }
         } if supports_reasoning else {}
-        return replace(
+        return _with_request_profile_snapshot(replace(
             profile,
             display_name=str(model.get("name") or profile.display_name),
             context_window=_positive_int(limit.get("context")),
@@ -90,12 +102,13 @@ class ModelCatalogService:
             supports_reasoning=supports_reasoning,
             reasoning_options=reasoning_options,
             adapter=adapter,
+            request_profile=_profile_id_for_adapter(profile, adapter),
             metadata_source=f"models.dev:{catalog_provider}",
             metadata_updated_at=str(model.get("last_updated") or utc_now()),
             capability_source=("probe" if profile.capability_source == "probe" else "catalog"),
             capability_confidence=(profile.capability_confidence if profile.capability_source == "probe" else "low"),
             capabilities_json=(profile.capabilities_json if profile.capability_source == "probe" else catalog_capabilities),
-        )
+        ))
 
     def has_data(self) -> bool:
         """返回本地缓存是否已经包含可用于匹配的模型资料。"""
@@ -269,6 +282,23 @@ def _suggest_adapter(
     if provider == "openai" and reasoning:
         return "openai_reasoning"
     return fallback
+
+
+def _profile_id_for_adapter(profile: ModelProfile, adapter: str) -> str:
+    return (
+        profile.request_profile
+        if profile.request_profile != "generic"
+        else normalize_request_profile(None, adapter)
+    )
+
+
+def _with_request_profile_snapshot(profile: ModelProfile) -> ModelProfile:
+    definition = BUILTIN_REQUEST_PROFILE_MAP.get(profile.request_profile)
+    if definition is None:
+        return profile
+    if "request_profile_definition" in profile.capabilities_json:
+        return profile
+    return apply_request_profile_definition(profile, definition)
 
 
 def _positive_int(value: Any) -> int | None:

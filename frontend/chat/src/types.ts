@@ -211,6 +211,7 @@ export interface ModelRouteMetadata {
   connection_name?: string;
   model_display_name?: string;
   adapter?: ModelAdapterId;
+  request_profile?: string;
 }
 
 export interface ChatState {
@@ -417,6 +418,7 @@ export interface ProviderModelTemplate {
   display_name: string;
   aliases: string[];
   enabled: boolean;
+  request_profile?: string | null;
 }
 
 export interface ProviderTemplate {
@@ -430,9 +432,24 @@ export interface ProviderTemplate {
   models: ProviderModelTemplate[];
 }
 
+export interface ProviderRequestProfile {
+  profile_id: string;
+  strategy: string;
+  extra_body: Record<string, unknown>;
+  response_reasoning_paths: string[];
+  allowed_wire_apis: ModelWireApi[];
+  semantic_revision: number;
+  thinking_parameter?: string | null;
+  thinking_enabled_value?: unknown;
+  thinking_disabled_value?: unknown;
+  reasoning_effort_parameter?: string | null;
+  reasoning_effort_map: Record<string, unknown>;
+}
+
 export interface ProviderConfigPayload {
   schema_version: number;
   revision: number;
+  request_profiles: ProviderRequestProfile[];
   templates: ProviderTemplate[];
 }
 
@@ -447,6 +464,7 @@ export interface ModelProfile {
   supports_reasoning: boolean | null;
   reasoning_options: string[];
   adapter: ModelAdapterId;
+  request_profile?: string;
   metadata_source: string;
   metadata_updated_at: string | null;
   user_overrides: Record<string, unknown>;

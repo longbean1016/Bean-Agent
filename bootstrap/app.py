@@ -47,7 +47,7 @@ from bootstrap.native_folder_picker import (
 )
 from memory.embedder import Embedder
 from memory.engine import MemoryEngine
-from model_settings.adapters import AdapterRegistry
+from model_settings.request_profile_runtime import RequestProfileRegistry
 from model_settings.catalog import ModelCatalogService
 from model_settings.catalog import CatalogUpdateError
 from model_settings.discovery import (
@@ -529,7 +529,7 @@ def build_core_runtime(
     _import_legacy_model_settings(model_settings, config)
     model_settings.refresh_cached_profiles()
     model_settings.sync_provider_config()
-    provider_manager = ProviderManager(model_store, secrets, AdapterRegistry(), config.llm)
+    provider_manager = ProviderManager(model_store, secrets, RequestProfileRegistry(), config.llm)
 
     memory: MemoryEngine | None = None
     actual_embedder = embedder

@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -22,10 +23,19 @@ def provider_config(tmp_path: Path) -> ProviderConfigService:
     path.write_text(json.dumps({
         "schema_version": 1,
         "revision": 7,
+        "request_profiles": [{
+            "profile_id": "deepseek_reasoning",
+            "strategy": "deepseek",
+            "extra_body": {"thinking_mode": "deep"},
+            "response_reasoning_paths": ["reasoning_content"],
+            "allowed_wire_apis": ["chat_completions"],
+            "semantic_revision": 1,
+        }],
         "model_rules": [{
             "match": ".*deepseek-flash",
             "supports_reasoning": True,
             "reasoning_options": ["none", "low", "high", "max"],
+            "request_profile": "deepseek_reasoning",
         }],
         "templates": [{
             "template_id": "deepseek",
@@ -74,6 +84,7 @@ def test_template_connection_uses_versioned_builtin_members(tmp_path: Path) -> N
     assert models["deepseek-flash"]["enabled"] is True
     assert models["deepseek-flash"]["supports_reasoning"] is True
     assert models["deepseek-flash"]["reasoning_options"] == ["none", "low", "high", "max"]
+    assert models["deepseek-flash"]["request_profile"] == "deepseek_reasoning"
     assert models["legacy-model"]["enabled"] is False
 
 
@@ -429,3 +440,73 @@ def test_provider_config_sync_is_idempotent_with_catalog_metadata(tmp_path: Path
 
     after = {item.model_id: item.revision for item in settings.store.list_models(connection["id"])}
     assert after == before
+
+def test_manual_model_receives_provider_request_profile(tmp_path: Path) -> None:
+    settings, _provider = service(tmp_path)
+    connection = settings.create_connection({
+        "name": "DeepSeek Gateway",
+        "provider": "deepseek",
+        "base_url": "https://gateway.example.com/v1",
+        "api_key": "secret",
+    })
+
+    saved = settings.save_manual_model(
+        connection["id"], {"model_id": "deepseek-flash"}
+    )
+
+    assert saved["request_profile"] == "deepseek_reasoning"
+    assert saved["adapter"] == "deepseek"
+    assert saved["supports_reasoning"] is True
+
+@pytest.mark.asyncio
+async def test_discovered_model_receives_provider_request_profile(tmp_path: Path) -> None:
+    settings, _provider = service(tmp_path)
+    connection = settings.create_connection({
+        "name": "DeepSeek Gateway",
+        "provider": "deepseek",
+        "base_url": "https://gateway.example.com/v1",
+        "api_key": "secret",
+    })
+
+    class DeepSeekDiscovery:
+        async def list_models(self, connection, api_key):
+            return [DiscoveredModel("deepseek-flash", "DeepSeek Flash")]
+
+    settings._discovery = DeepSeekDiscovery()
+    await settings.discover_models(connection["id"])
+
+    model = settings.store.get_model(connection["id"], "deepseek-flash")
+    assert model is not None
+    assert model.request_profile == "deepseek_reasoning"
+    assert model.adapter == "deepseek"
+
+def test_provider_rules_preserve_probe_capabilities_during_refresh(tmp_path: Path) -> None:
+    settings, _provider = service(tmp_path)
+    connection = settings.create_connection({
+        "template_id": "deepseek",
+        "name": "DeepSeek",
+        "api_key": "secret",
+    })
+    model = settings.store.get_model(connection["id"], "deepseek-flash")
+    assert model is not None
+    settings.store.save_model(replace(
+        model,
+        supports_reasoning=False,
+        reasoning_options=(),
+        capability_source="probe",
+        capability_confidence="high",
+        capabilities_json={"probe": {"verified": True}},
+        user_overrides={"reasoning_options": []},
+    ))
+    settings._catalog._catalog = {
+        "deepseek": {"models": {"deepseek-flash": {"name": "Catalog Flash"}}}
+    }
+
+    settings.refresh_cached_profiles()
+
+    refreshed = settings.store.get_model(connection["id"], "deepseek-flash")
+    assert refreshed is not None
+    assert refreshed.capability_source == "probe"
+    assert refreshed.capability_confidence == "high"
+    assert refreshed.supports_reasoning is False
+    assert refreshed.capabilities_json["probe"] == {"verified": True}
