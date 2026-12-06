@@ -891,6 +891,14 @@ button, .icon-button, .send-button, .new-chat-button, .session-row, .session-men
 .connection-editor-actions .primary-action { border-color: var(--primary-border); background: var(--primary-tint); color: var(--primary-active); box-shadow: var(--shadow-sm); }
 .connection-editor-actions .primary-action:hover:not(:disabled) { background: var(--primary-wash); }
 .connection-editor-actions button:disabled { cursor: default; opacity: .55; }
+.connection-enable-switch { display: inline-flex; align-items: center; gap: 8px; color: var(--text-muted); cursor: pointer; font-size: 11px; user-select: none; }
+.connection-enable-switch input { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+.connection-enable-track { position: relative; width: 34px; height: 20px; flex: 0 0 34px; border-radius: 999px; background: var(--border-strong); transition: background .15s ease; }
+.connection-enable-track i { position: absolute; top: 3px; left: 3px; width: 14px; height: 14px; border-radius: 50%; background: var(--surface); box-shadow: var(--shadow-sm); transition: transform .15s ease; }
+.connection-enable-switch input:checked + .connection-enable-track { background: var(--text-strong); }
+.connection-enable-switch input:checked + .connection-enable-track i { transform: translateX(14px); }
+.connection-enable-switch input:focus-visible + .connection-enable-track { box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary) 18%, transparent); }
+.connection-enable-switch input:disabled + .connection-enable-track { opacity: .5; }
 .capability-routing-panel { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px 18px; margin: 16px 0 0; padding: 12px 14px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2); }
 .capability-routing-copy { display: flex; min-width: 0; flex-direction: column; gap: 3px; }
 .capability-routing-copy strong { color: var(--text-strong); font-size: 13px; }
@@ -931,13 +939,6 @@ button, .icon-button, .send-button, .new-chat-button, .session-row, .session-men
 .manual-model-row button, .model-override-editor > button { display: inline-flex; min-height: 34px; align-items: center; justify-content: center; gap: 6px; padding: 0 11px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--surface-2); cursor: pointer; font-size: 11px; }
 .model-list-heading { flex-wrap: wrap; margin-bottom: 10px; }.model-list-heading > div { display: flex; min-width: 180px; flex: 1; flex-direction: column; gap: 2px; }.model-list-heading strong { font-size: 14px; }.model-list-heading span { overflow: hidden; color: var(--text-muted); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }.manual-model-row { margin-bottom: 10px; }.manual-model-row input { flex: 1; }.model-profile-list { border-top: 1px solid var(--border); }.model-profile-row { display: grid; grid-template-columns: minmax(0, 1fr) 58px 120px 72px; align-items: center; gap: 8px; min-height: 54px; border-bottom: 1px solid var(--border); }.model-profile-main { display: flex; min-width: 0; flex-direction: column; gap: 2px; padding: 7px 4px; overflow: hidden; border: 0; background: transparent; text-align: left; cursor: pointer; }.model-profile-main strong, .model-profile-main small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }.model-profile-main strong { font-size: 12px; }.model-profile-main small { color: var(--text-muted); font-size: 10px; }.model-capacity, .model-source { overflow: hidden; color: var(--text-muted); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }.default-model { min-height: 28px; padding: 0 7px; border: 1px solid var(--border); border-radius: 5px; background: transparent; cursor: pointer; font-size: 10px; }.default-model.active { border-color: var(--primary-border); background: var(--primary-tint); color: var(--primary-active); }
 .model-list-empty, .new-connection-empty { color: var(--text-muted); font-size: 12px; }.model-list-empty { margin: 18px 4px; }.model-override-editor { display: grid; grid-template-columns: minmax(140px, 1fr) 140px 180px auto; align-items: end; gap: 10px; margin-top: 14px; padding: 12px 0; border-top: 1px solid var(--border); }.settings-message { position: sticky; bottom: 0; margin: 12px 0 0; padding: 8px 10px; border: 1px solid var(--primary-border); border-radius: 5px; background: var(--primary-tint); color: var(--primary-active); font-size: 11px; }.settings-message.error { border-color: var(--danger-border); background: var(--danger-soft); color: var(--danger-text); }
-.connection-form-grid .connection-enabled { align-self: end; flex-direction: row; align-items: center; min-height: 36px; }
-.connection-enabled input { position: relative; width: 34px; min-height: 20px; flex: 0 0 34px; padding: 0; appearance: none; border: 0; border-radius: 999px; background: var(--border-strong); box-shadow: none; cursor: pointer; }
-.connection-enabled input::after { position: absolute; top: 3px; left: 3px; width: 14px; height: 14px; border-radius: 50%; background: var(--surface); box-shadow: var(--shadow-sm); content: ""; transition: transform .15s ease; }
-.connection-enabled input:checked { background: var(--primary); }
-.connection-enabled input:checked::after { transform: translateX(14px); }
-.connection-enabled input:focus-visible { outline: none; box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary) 14%, transparent); }
-.connection-enabled input:disabled { cursor: default; opacity: .58; }
 .field-label { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .api-key-state { display: inline-flex; align-items: center; gap: 4px; color: var(--text-muted); font-size: 10px; }
 .api-key-state.configured { color: var(--primary-active); }
@@ -1372,7 +1373,6 @@ button, .icon-button, .send-button, .new-chat-button, .session-row, .session-men
 .connection-form-grid input { min-height: 42px; padding: 0 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); font-size: 13px; }
 .connection-form-grid input:focus { border-color: var(--text-strong); box-shadow: 0 0 0 3px var(--surface-3); }
 .connection-form-grid .model-adapter-trigger, .stored-api-key code, .api-key-visibility { min-height: 42px; border-radius: 10px; background: var(--surface); font-size: 12px; }
-.connection-enabled { min-height: 42px; justify-content: flex-end; }
 .builtin-model-preview { display: flex; align-items: center; justify-content: space-between; gap: 18px; margin-top: 16px; padding: 13px 14px; border: 1px solid var(--border-soft); border-radius: 12px; background: var(--surface-2); }
 .builtin-model-preview > div:first-child { display: flex; min-width: 0; flex-direction: column; gap: 3px; }
 .builtin-model-preview strong { color: var(--text-strong); font-size: 12px; }

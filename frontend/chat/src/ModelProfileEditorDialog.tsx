@@ -1,9 +1,8 @@
 import * as Dialog from "@radix-ui/react-dialog";
 import { useEffect, useId, useState } from "react";
 
-import { ModelAdapterSelect } from "./ModelAdapterSelect";
 import { REASONING_CHOICES, updateReasoningOptions } from "./reasoning";
-import { MODEL_WIRE_APIS, type ModelAdapterId, type ModelProfile, type ModelWireApi } from "./types";
+import { MODEL_WIRE_APIS, type ModelProfile, type ModelWireApi } from "./types";
 import { WireApiSelect } from "./WireApiSelect";
 
 export type ModelProfileUpdate = {
@@ -15,7 +14,6 @@ export type ModelProfileUpdate = {
   supports_vision: boolean | null;
   supports_reasoning: boolean | null;
   reasoning_options: string[];
-  adapter: ModelAdapterId;
   protocol?: ModelWireApi;
   inherit_protocol?: boolean;
   capabilities_json: Record<string, unknown>;
@@ -112,7 +110,6 @@ export function ModelProfileEditorDialog(props: {
   const [supportsVision, setSupportsVision] = useState(props.model.supports_vision);
   const [supportsReasoning, setSupportsReasoning] = useState(props.model.supports_reasoning);
   const [reasoningOptions, setReasoningOptions] = useState(props.model.reasoning_options);
-  const [adapter, setAdapter] = useState(props.model.adapter);
   const [overrideProtocol, setOverrideProtocol] = useState(
     Object.prototype.hasOwnProperty.call(props.model.user_overrides, "protocol"),
   );
@@ -134,7 +131,6 @@ export function ModelProfileEditorDialog(props: {
     setSupportsVision(props.model.supports_vision);
     setSupportsReasoning(props.model.supports_reasoning);
     setReasoningOptions(props.model.reasoning_options);
-    setAdapter(props.model.adapter);
     setOverrideProtocol(Object.prototype.hasOwnProperty.call(props.model.user_overrides, "protocol"));
     setWireApi(asWireApi(props.model.protocol));
     setCapabilitiesText(JSON.stringify(props.model.capabilities_json ?? {}, null, 2));
@@ -172,7 +168,6 @@ export function ModelProfileEditorDialog(props: {
         supports_vision: supportsVision,
         supports_reasoning: supportsReasoning,
         reasoning_options: supportsReasoning === false ? [] : reasoningOptions,
-        adapter,
         enabled,
         ...(overrideProtocol ? { protocol: wireApi } : { inherit_protocol: true }),
         capabilities_json: parsedCapabilities as Record<string, unknown>,
@@ -219,7 +214,6 @@ export function ModelProfileEditorDialog(props: {
             {supportsReasoning === true ? <div className="model-reasoning-options">{REASONING_CHOICES.map((choice) => <label key={choice}><input type="checkbox" checked={reasoningOptions.includes(choice)} onChange={(event) => toggleReasoningOption(choice, event.target.checked)} />{choice}</label>)}</div> : null}
           </fieldset>
           <h3 className="model-capability-section-title">协议</h3>
-          <div className="model-adapter-field"><span>模型适配器</span><ModelAdapterSelect value={adapter} ariaLabel="模型适配器" onChange={setAdapter} /></div>
           <div className="model-adapter-field"><span>连接 Wire API</span><label className="model-protocol-toggle"><input type="checkbox" checked={overrideProtocol} onChange={(event) => setOverrideProtocol(event.target.checked)} />覆盖连接 Wire API</label>{overrideProtocol ? <WireApiSelect value={wireApi} ariaLabel="模型 Wire API" onChange={setWireApi} /> : null}</div>
           <h3 className="model-capability-section-title">高级能力</h3>
           <label className="wide" htmlFor={capabilitiesId}><span>高级能力 JSON</span><textarea id={capabilitiesId} rows={7} value={capabilitiesText} onChange={(event) => setCapabilitiesText(event.target.value)} /></label>

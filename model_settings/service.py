@@ -11,6 +11,7 @@ from uuid import uuid4
 
 import httpx
 
+from model_settings.adapter_resolution import resolve_default_adapter
 from model_settings.catalog import CatalogUpdateError, ModelCatalogService
 from model_settings.discovery import OpenAIModelDiscovery
 from model_settings.models import (
@@ -166,6 +167,19 @@ class ModelSettingsService:
                     provider_config_revision=config.revision,
                 ))
 
+    def _resolve_connection_adapter(
+        self,
+        template_id: str,
+        provider: str,
+        base_url: str,
+        wire_api: str,
+    ) -> str:
+        if template_id and self._provider_config is not None:
+            template = self._provider_config.load().template(template_id)
+            if template is not None:
+                return template.default_adapter
+        return resolve_default_adapter(provider, base_url, wire_api)
+
     def get_connection_api_key(self, connection_id: str) -> str:
         connection = self._connection(connection_id)
         api_key = self._secrets.get(connection.secret_ref)
@@ -191,26 +205,28 @@ class ModelSettingsService:
             provider_revision = config.revision
         connection_id = uuid4().hex
         secret_ref = f"connection:{connection_id}"
+        provider = _optional_text(
+            values.get("provider") or (template.provider if template else ""), 80
+        )
+        base_url = normalize_base_url(
+            values.get("base_url") or (template.base_url if template else "")
+        )
+        wire_api = (
+            _wire_api(values["wire_api"])
+            if "wire_api" in values
+            else _wire_api(template.wire_api if template else "chat_completions")
+        )
         connection = ModelConnection(
             id=connection_id,
             name=_required_text(values.get("name"), "连接名称", 80),
-            provider=_optional_text(
-                values.get("provider") or (template.provider if template else ""), 80
-            ),
-            base_url=normalize_base_url(
-                values.get("base_url") or (template.base_url if template else "")
-            ),
+            provider=provider,
+            base_url=base_url,
             secret_ref=secret_ref,
             enabled=bool(values.get("enabled", True)),
-            default_adapter=_adapter(
-                values.get("default_adapter")
-                or (template.default_adapter if template else "generic_openai")
+            default_adapter=self._resolve_connection_adapter(
+                template_id, provider, base_url, wire_api
             ),
-            wire_api=(
-                _wire_api(values["wire_api"])
-                if "wire_api" in values
-                else _wire_api(template.wire_api if template else "chat_completions")
-            ),
+            wire_api=wire_api,
             template_id=template_id,
             provider_config_revision=provider_revision,
         )
@@ -235,16 +251,21 @@ class ModelSettingsService:
     def update_connection(self, connection_id: str, values: dict[str, Any]) -> dict[str, Any]:
         current = self._connection(connection_id)
         api_key = str(values.get("api_key") or "").strip()
+        provider = _optional_text(values.get("provider", current.provider), 80)
+        base_url = normalize_base_url(values.get("base_url", current.base_url))
+        wire_api = (
+            _wire_api(values["wire_api"]) if "wire_api" in values else current.wire_api
+        )
         updated = replace(
             current,
             name=_required_text(values.get("name", current.name), "连接名称", 80),
-            provider=_optional_text(values.get("provider", current.provider), 80),
-            base_url=normalize_base_url(values.get("base_url", current.base_url)),
+            provider=provider,
+            base_url=base_url,
             enabled=bool(values.get("enabled", current.enabled)),
-            default_adapter=_adapter(values.get("default_adapter", current.default_adapter)),
-            wire_api=(
-                _wire_api(values["wire_api"]) if "wire_api" in values else current.wire_api
+            default_adapter=self._resolve_connection_adapter(
+                current.template_id, provider, base_url, wire_api
             ),
+            wire_api=wire_api,
         )
         previous_key = self._secrets.get(current.secret_ref)
         if api_key:
