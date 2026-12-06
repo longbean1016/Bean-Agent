@@ -1413,6 +1413,8 @@ class LLMProvider:
         force_disable_thinking: bool = False,
         payload_snapshot_enabled: bool | None = None,
         wire_api: str = "chat_completions",
+        provider_label: str | None = None,
+        adapter_name: str | None = None,
     ) -> None:
         """使用注入的配置创建客户端，不在模块内读取 TOML 或环境变量。"""
 
@@ -1423,6 +1425,8 @@ class LLMProvider:
         )
         self._base_url = normalized_base_url or ""
         self._provider_name = config.provider
+        self._provider_label = str(provider_label or config.provider or "")
+        self._adapter_name = str(adapter_name or "")
         self._model = config.model
         self._max_tokens = config.max_tokens
         context_resolution = resolve_context_window(
@@ -1473,6 +1477,27 @@ class LLMProvider:
         """返回启动时冻结的服务商标识，供会话计量隔离模型路由。"""
 
         return self._provider_name
+
+    @property
+    def provider_label(self) -> str:
+        """返回用于观测的 Provider 标签，可回退到连接名或 URL 映射。"""
+
+        return self._provider_label
+
+    @property
+    def endpoint_host(self) -> str:
+        """返回实际请求端点的 hostname，不包含路径或凭据。"""
+
+        try:
+            return (urlsplit(self._base_url).hostname or "").lower()
+        except ValueError:
+            return ""
+
+    @property
+    def adapter_name(self) -> str:
+        """返回模型适配器名称，例如 deepseek、generic_openai。"""
+
+        return self._adapter_name
 
     @property
     def runtime_id(self) -> str:
