@@ -114,8 +114,8 @@ python -m eval.tool_quality.run_tool_usage_eval --dry-run --split development
 # 只跑一条 smoke
 python -m eval.tool_quality.run_tool_usage_eval --live --case-id tool-list-dir-notes --output eval\tool_quality\results\smoke.json
 
-# 跑 development baseline
-python -m eval.tool_quality.run_tool_usage_eval --live --split development --output eval\tool_quality\results\tool-baseline-v1.json
+# 跑 development baseline，并回写 Langfuse Scores
+python -m eval.tool_quality.run_tool_usage_eval --live --split development --upload-langfuse --variant baseline --output eval\tool_quality\results\tool-baseline-v1.json
 ```
 
 运行注意事项：
@@ -125,6 +125,8 @@ python -m eval.tool_quality.run_tool_usage_eval --live --split development --out
 - Runner 默认关闭长期记忆；当前数据集不包含需要记忆的案例。
 - 实际工具调用顺序、持久化参数和完整结果会先写入结果 JSON，再交给 Evaluator 判分。
 - Langfuse 观测可以通过现有环境变量启用，但评测结果不依赖 Langfuse 服务端数据。
+- 加 `--upload-langfuse` 后，Runner 会把 `tool_trajectory_pass` 等确定性 Scores 回写到对应 Trace；上传失败不会丢失本地 JSON。
+- offline/eval Trace 会带 `case_id`、`split`、`run_name`、`variant`、`dataset_hash` 和 `evaluator_version`，便于在 Langfuse 中筛选。
 - `blind_test` 只在最终验收时运行，不要用于迭代 prompt 或工具描述。
 
 ## Fixture 使用说明

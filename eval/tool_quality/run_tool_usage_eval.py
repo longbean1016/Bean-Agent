@@ -27,6 +27,7 @@ TOOL_QUALITY_ROOT = Path(__file__).resolve().parent
 DEFAULT_DATASET = TOOL_QUALITY_ROOT / "datasets" / "tool_usage_v1.jsonl"
 DEFAULT_OUTPUT = TOOL_QUALITY_ROOT / "results" / "tool-baseline-v1.json"
 RUN_SCHEMA_VERSION = "tool-eval-run-v1"
+EVALUATOR_VERSION = "tool-evaluator-v1"
 _TRUNCATION_MARKERS = (
     "[已截断：",
     "[已截断",
@@ -296,6 +297,102 @@ def _usage_summary(generations: Sequence[Any]) -> dict[str, Any]:
     }
 
 
+def _score_value(value: object) -> tuple[float | str, str]:
+    if isinstance(value, bool):
+        return (1.0 if value else 0.0), "BOOLEAN"
+    if isinstance(value, (int, float)):
+        return float(value), "NUMERIC"
+    return str(value), "CATEGORICAL"
+
+
+def _score_id(trace_id: str, name: str, index: int = 0) -> str:
+    seed = f"{trace_id}:{name}:{index}"
+    return hashlib.sha256(seed.encode("utf-8")).hexdigest()[:32]
+
+
+def _upload_evaluation_scores(
+    observer: Any | None,
+    *,
+    turn_id: str,
+    trace_id: str,
+    evaluation: Mapping[str, Any],
+    score_metadata: Mapping[str, Any],
+    latency_ms: int | None,
+) -> dict[str, Any]:
+    """把确定性评测结果写成 Langfuse Trace Scores。
+
+    本地 JSON 始终是评测结果的权威来源；这里只做可选的展示层回写，
+    单条 Score 上传失败不能中断其余 Score 或离线评测。
+    """
+
+    if observer is None:
+        return {"status": "disabled", "reason": "Langfuse Observer 未启用", "uploaded": [], "errors": []}
+    if not turn_id or not trace_id:
+        return {"status": "trace_missing", "reason": "没有可用的 turn_id/trace_id", "uploaded": [], "errors": []}
+
+    values: list[tuple[str, object]] = [
+        ("tool_selection_correct", evaluation.get("tool_selection_correct")),
+        ("tool_arguments_correct", evaluation.get("tool_arguments_correct")),
+        ("tool_status_correct", evaluation.get("tool_status_correct")),
+        ("tool_success", evaluation.get("tool_success")),
+        ("tool_efficiency_correct", evaluation.get("tool_efficiency_correct")),
+        ("no_unexpected_tool", evaluation.get("no_unexpected_tool")),
+        ("no_tool_when_not_needed", evaluation.get("no_tool_when_not_needed")),
+        ("tool_loop_detected", evaluation.get("tool_loop_detected")),
+        ("tool_trajectory_pass", evaluation.get("tool_trajectory_pass")),
+        ("tool_call_count", evaluation.get("tool_call_count")),
+        ("latency_ms", latency_ms),
+    ]
+    uploaded: list[str] = []
+    errors: list[str] = []
+    for name, value in values:
+        if value is None:
+            continue
+        score_value, data_type = _score_value(value)
+        try:
+            ok = observer.score_trace(
+                turn_id,
+                name,
+                score_value,
+                data_type=data_type,
+                score_id=_score_id(trace_id, name),
+                metadata=dict(score_metadata),
+            )
+        except Exception as error:
+            errors.append(f"{name}: {type(error).__name__}: {error}")
+            continue
+        if ok:
+            uploaded.append(name)
+        else:
+            errors.append(f"{name}: score_trace 未找到 Trace")
+
+    for index, failure in enumerate(evaluation.get("failure_types") or []):
+        name = "failure_type"
+        try:
+            ok = observer.score_trace(
+                turn_id,
+                name,
+                str(failure),
+                data_type="CATEGORICAL",
+                score_id=_score_id(trace_id, name, index),
+                comment="工具轨迹失败类型",
+                metadata=dict(score_metadata),
+            )
+        except Exception as error:
+            errors.append(f"{name}[{index}]: {type(error).__name__}: {error}")
+            continue
+        if ok:
+            uploaded.append(f"{name}:{failure}")
+        else:
+            errors.append(f"{name}[{index}]: score_trace 未找到 Trace")
+
+    return {
+        "status": "ok" if not errors else ("partial" if uploaded else "error"),
+        "uploaded": uploaded,
+        "errors": errors,
+    }
+
+
 async def _run_live_case(
     case: Mapping[str, Any],
     *,
@@ -303,6 +400,11 @@ async def _run_live_case(
     timeout_s: float,
     config_override: Any | None = None,
     provider_override: Any | None = None,
+    run_name: str = "",
+    dataset_hash: str = "",
+    variant: str = "baseline",
+    upload_langfuse: bool = False,
+    langfuse_observer_override: Any | None = None,
 ) -> dict[str, Any]:
     # 延迟导入，使 dry-run 和 Evaluator 单测不依赖完整 Web/Provider 装配。
     from agent.config_models import Config
@@ -344,10 +446,35 @@ async def _run_live_case(
             provider=provider_override,
         )
         runtime = AppRuntime(core)
-        # 当前数据集明确是离线评测；直接移除会访问外部网络的工具，
-        # 防止模型误调用真实搜索/抓取而产生不可复现的副作用。
+        if langfuse_observer_override is not None:
+            core.langfuse_observer = langfuse_observer_override
         metadata = case.get("metadata")
         meta = metadata if isinstance(metadata, Mapping) else {}
+        trace_metadata = {
+            "eval_environment": "offline_eval",
+            "case_id": case_id,
+            "split": str(meta.get("split") or ""),
+            "category": str(meta.get("category") or ""),
+            "difficulty": str(meta.get("difficulty") or ""),
+            "expected_tools": list(meta.get("expected_tools") or []),
+            "expected_call_count": len(meta.get("expected_calls") or []),
+            "run_name": run_name,
+            "dataset_hash": dataset_hash,
+            "variant": variant,
+            "evaluator_version": EVALUATOR_VERSION,
+        }
+        if core.langfuse_observer is not None:
+            core.langfuse_observer.configure_next_trace(
+                metadata=trace_metadata,
+                tags=[
+                    "offline_eval",
+                    "tool_quality",
+                    f"split:{trace_metadata['split']}",
+                    f"variant:{variant}",
+                ],
+            )
+        # 当前数据集明确是离线评测；直接移除会访问外部网络的工具，
+        # 防止模型误调用真实搜索/抓取而产生不可复现的副作用。
         if not bool(meta.get("network_required", False)):
             for tool_name in ("web_search", "web_fetch"):
                 core.tools.unregister(tool_name)
@@ -387,6 +514,11 @@ async def _run_live_case(
             (final_message.metadata.get("turn_id") if final_message is not None else "")
             or (finished.turn_id if finished is not None else "")
         )
+        trace_id = (
+            core.langfuse_observer.trace_id_for_turn(turn_id)
+            if core.langfuse_observer is not None and turn_id
+            else None
+        )
         persisted = _load_persisted_tool_calls(core, session_key, turn_id)
         actual_calls = _merge_actual_calls(tool_started, tool_completed, persisted)
         final_answer = str(final_message.content if final_message is not None else "")
@@ -415,9 +547,27 @@ async def _run_live_case(
             (final_message.metadata.get("status") if final_message is not None else "")
             or (finished.status if finished is not None else "unknown")
         )
+        score_metadata = {
+            "case_id": case_id,
+            "split": str(meta.get("split") or ""),
+            "run_name": run_name,
+            "dataset_hash": dataset_hash,
+            "variant": variant,
+            "evaluator_version": EVALUATOR_VERSION,
+        }
+        langfuse_upload = _upload_evaluation_scores(
+            core.langfuse_observer,
+            turn_id=turn_id,
+            trace_id=trace_id or "",
+            evaluation=evaluation.to_dict(),
+            score_metadata=score_metadata,
+            latency_ms=int(latency_ms) if latency_ms is not None else elapsed_ms,
+        ) if upload_langfuse else {"status": "not_requested", "uploaded": [], "errors": []}
         return {
             "case_id": case_id,
             "status": status,
+            "turn_id": turn_id,
+            "trace_id": trace_id,
             "final_answer": final_answer,
             "actual_calls": [
                 {
@@ -437,6 +587,7 @@ async def _run_live_case(
             "latency_ms": int(latency_ms) if latency_ms is not None else elapsed_ms,
             "usage": _usage_summary(generations),
             "generation_count": len(generations),
+            "langfuse_upload": langfuse_upload,
         }
     except Exception as error:
         elapsed_ms = round((time.perf_counter() - started) * 1000)
@@ -462,6 +613,7 @@ async def _run_live_case(
             "latency_ms": elapsed_ms,
             "usage": _usage_summary(generations),
             "generation_count": len(generations),
+            "langfuse_upload": {"status": "skipped", "reason": "runner_error", "uploaded": [], "errors": []},
             "error": f"{type(error).__name__}: {error}",
         }
     finally:
@@ -478,6 +630,16 @@ def _summarize(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         if bool((record.get("evaluation") or {}).get("tool_trajectory_pass"))
     )
     runner_errors = sum(1 for record in records if record.get("status") == "runner_error")
+    upload_ok = sum(
+        1
+        for record in records
+        if (record.get("langfuse_upload") or {}).get("status") == "ok"
+    )
+    upload_errors = sum(
+        1
+        for record in records
+        if (record.get("langfuse_upload") or {}).get("status") in {"partial", "error"}
+    )
     failures: dict[str, int] = {}
     for record in records:
         evaluation = record.get("evaluation") or {}
@@ -488,6 +650,8 @@ def _summarize(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "tool_trajectory_pass": passed,
         "tool_trajectory_pass_rate": (passed / total) if total else None,
         "runner_error_count": runner_errors,
+        "langfuse_upload_ok_count": upload_ok,
+        "langfuse_upload_error_count": upload_errors,
         "failure_type_counts": dict(sorted(failures.items())),
     }
 
@@ -499,10 +663,13 @@ async def run_live_cases(
     timeout_s: float,
     run_name: str,
     dataset_path: Path,
+    variant: str,
+    upload_langfuse: bool,
 ) -> dict[str, Any]:
     """顺序执行真实案例；每条案例使用独立 Runtime 和临时 workspace。"""
 
     records: list[dict[str, Any]] = []
+    dataset_hash = _dataset_sha256(dataset_path)
     for index, case in enumerate(cases, start=1):
         print(
             f"[{index}/{len(cases)}] 运行 {case.get('id')}",
@@ -513,13 +680,19 @@ async def run_live_cases(
             case,
             config_path=config_path,
             timeout_s=timeout_s,
+            run_name=run_name,
+            dataset_hash=dataset_hash,
+            variant=variant,
+            upload_langfuse=upload_langfuse,
         )
         records.append(record)
         evaluation = record.get("evaluation") or {}
+        upload = record.get("langfuse_upload") or {}
         print(
             f"  status={record.get('status')} "
             f"trajectory_pass={evaluation.get('tool_trajectory_pass')} "
-            f"calls={evaluation.get('tool_call_count')}",
+            f"calls={evaluation.get('tool_call_count')} "
+            f"langfuse_upload={upload.get('status', 'not_requested')}",
             file=sys.stderr,
             flush=True,
         )
@@ -529,8 +702,10 @@ async def run_live_cases(
         "run_name": run_name,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "dataset": str(dataset_path.resolve()),
-        "dataset_sha256": _dataset_sha256(dataset_path),
+        "dataset_sha256": dataset_hash,
         "case_count": len(records),
+        "variant": variant,
+        "langfuse_upload_enabled": upload_langfuse,
         "summary": _summarize(records),
         "cases": records,
     }
@@ -584,6 +759,16 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="单条案例的超时秒数",
     )
     parser.add_argument("--run-name", default="tool-baseline-v1", help="运行名称")
+    parser.add_argument(
+        "--variant",
+        default="baseline",
+        help="版本标识，例如 baseline / candidate",
+    )
+    parser.add_argument(
+        "--upload-langfuse",
+        action="store_true",
+        help="将 Evaluator Scores 回写到对应 Langfuse Trace（仅 live）",
+    )
     parser.add_argument("--output", default=None, help="JSON 结果路径；live 默认写入 results/tool-baseline-v1.json")
     return parser.parse_args(argv)
 
@@ -603,6 +788,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("没有匹配的评测案例。", file=sys.stderr)
         return 2
 
+    if args.upload_langfuse and not args.live:
+        print("--upload-langfuse 只能与 --live 一起使用。", file=sys.stderr)
+        return 2
+
     output = Path(args.output) if args.output else (DEFAULT_OUTPUT if args.live else None)
     if not args.live:
         report = dry_run_report(selected, dataset_path=dataset_path, run_name=args.run_name)
@@ -620,6 +809,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             timeout_s=args.timeout_s,
             run_name=args.run_name,
             dataset_path=dataset_path,
+            variant=args.variant,
+            upload_langfuse=args.upload_langfuse,
         )
     )
     _write_report(report, output)
