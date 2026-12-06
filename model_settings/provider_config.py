@@ -154,6 +154,12 @@ class ProviderConfig:
         }
 
 
+def parse_provider_config_payload(payload: Any) -> ProviderConfig:
+    """在写入活动配置前完成完整 schema 校验。"""
+
+    return _parse_config(payload)
+
+
 class ProviderConfigService:
     """加载并缓存最近一份有效配置。"""
 
@@ -514,6 +520,7 @@ __all__ = [
     "ProviderConfig",
     "ProviderConfigError",
     "ProviderConfigService",
+    "parse_provider_config_payload",
     "ProviderTemplate",
     "RequestProfileDefinition",
 ]

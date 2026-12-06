@@ -63,3 +63,8 @@ enabled = true # 是否启用网页聊天通道
 host = "127.0.0.1" # 默认仅监听本机
 port = 6322 # Web 服务监听端口
 channel_name = "web" # session_key 使用的通道前缀
+[model_provider_config]
+enabled = true # 是否启用供应商配置刷新运行时
+remote_url = "" # 可选静态远端 URL，返回版本化供应商 JSON
+refresh_interval_seconds = 21600 # 远端检查间隔，默认 6 小时
+local_check_interval_seconds = 30 # active 配置本地变化检查间隔

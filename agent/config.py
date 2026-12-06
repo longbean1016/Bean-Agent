@@ -19,6 +19,7 @@ from agent.config_models import (
     EmbeddingConfig,
     LLMConfig,
     MemoryConfig,
+    ModelProviderConfig,
     OptimizerConfig,
     RetrievalConfig,
     WebChatConfig,
@@ -93,6 +94,7 @@ def load_config(path: str | Path = "config.toml") -> Config:
             max_queued_turns=int(agent_raw.get("max_queued_turns", 20)),
         ),
         channels=_load_channels_config(data),
+        model_provider_config=_load_model_provider_config(data),
     )
 
 
@@ -241,6 +243,18 @@ def _load_memory_config(data: dict[str, Any]) -> MemoryConfig:
             preference_candidate_threshold=float(dedup_raw.get("preference_candidate_threshold", 0.65)),
             procedure_candidate_threshold=float(dedup_raw.get("procedure_candidate_threshold", 0.82)),
             candidate_top_k=int(dedup_raw.get("candidate_top_k", 5)),
+        ),
+    )
+
+
+def _load_model_provider_config(data: dict[str, Any]) -> ModelProviderConfig:
+    raw = _as_dict(data.get("model_provider_config"))
+    return ModelProviderConfig(
+        enabled=bool(raw.get("enabled", True)),
+        remote_url=str(raw.get("remote_url", "") or "").strip(),
+        refresh_interval_seconds=int(raw.get("refresh_interval_seconds", 21600)),
+        local_check_interval_seconds=int(
+            raw.get("local_check_interval_seconds", 30)
         ),
     )
 

@@ -246,7 +246,9 @@ def test_settings_payload_exposes_versioned_provider_templates(tmp_path: Path) -
         response = test_client.get("/api/settings")
 
     assert response.status_code == 200
-    provider_config = response.json()["provider_config"]
+    payload = response.json()
+    provider_config = payload["provider_config"]
+    assert payload["provider_config_sync"]["revision"] == provider_config["revision"]
     assert provider_config["revision"] >= 1
     assert any(
         profile["profile_id"] == "deepseek_reasoning"
@@ -270,3 +272,15 @@ def test_create_connection_from_provider_template_seeds_models(tmp_path: Path) -
     assert connection["template_id"] == "deepseek"
     assert {model["model_id"] for model in models} == {"deepseek-flash", "deepseek-v4-pro"}
     assert all(model["source"] == "builtin" for model in models)
+
+def test_provider_config_status_and_manual_check_api(tmp_path: Path) -> None:
+    test_client, _runtime = client(tmp_path)
+    with test_client:
+        status = test_client.get("/api/settings/provider-config/status")
+        checked = test_client.post("/api/settings/provider-config/check")
+
+    assert status.status_code == 200
+    assert status.json()["status"]["revision"] >= 1
+    assert checked.status_code == 200
+    assert checked.json()["status"]["revision"] >= 1
+    assert checked.json()["provider_config"]["revision"] >= 1

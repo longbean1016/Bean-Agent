@@ -1070,3 +1070,28 @@ it("供应商导航反映当前视觉能力路由", async () => {
   fireEvent.click(await screen.findByRole("button", { name: /视觉模型/ }));
   expect(screen.getByRole("button", { name: /私有视觉网关当前视觉路由 · 1 个模型/ })).toBeVisible();
 });
+
+
+it("显示供应商配置刷新错误而不破坏设置页", async () => {
+  render(<ModelSettingsPage
+    settings={{
+      ...settings,
+      provider_config_sync: {
+        revision: 7,
+        source: "remote",
+        active_path: "",
+        remote_url: "https://example.com/providers.json",
+        checked_at: null,
+        error: "远端配置校验失败",
+        etag: null,
+        last_modified: null,
+      },
+    }}
+    onBack={vi.fn()}
+    onRefresh={vi.fn(async () => settings)}
+    onDefaultRoute={vi.fn()}
+  />);
+
+  expect(await screen.findByRole("alert")).toHaveTextContent("远端配置校验失败");
+  expect(screen.getByRole("heading", { name: "模型设置" })).toBeVisible();
+});

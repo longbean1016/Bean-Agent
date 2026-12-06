@@ -38,7 +38,7 @@ import { Streamdown } from "streamdown";
 import { StickToBottom, useStickToBottomContext } from "use-stick-to-bottom";
 import type { StickToBottomContext } from "use-stick-to-bottom";
 
-import { ApiRequestError, deleteSession, deleteWorkspace, fetchMessagePage, fetchMessagesAroundPage, fetchModelSettings, fetchNotifications, fetchOlderMessages, fetchSessionModelRoute, fetchSessions, fetchTurns, fetchWorkspaces, mediaUrl, openWorkspaceDirectory, registerWorkspace, renameSession, saveSessionModelRoute, setSessionPinned, updateWorkspace, uploadAttachment } from "./api";
+import { ApiRequestError, deleteSession, deleteWorkspace, fetchMessagePage, fetchMessagesAroundPage, fetchModelSettings, fetchNotifications, fetchOlderMessages, fetchProviderConfigStatus, fetchSessionModelRoute, fetchSessions, fetchTurns, fetchWorkspaces, mediaUrl, openWorkspaceDirectory, registerWorkspace, renameSession, saveSessionModelRoute, setSessionPinned, updateWorkspace, uploadAttachment } from "./api";
 import { isSelectableModel } from "./modelAvailability";
 import { idleTurnState, initialChatState, notificationRowsToMessages, reduceChatFrame, rowsToMessages } from "./chatReducer";
 import { composeTimeline, reconcileMessages } from "./timeline";
@@ -353,6 +353,37 @@ export function App() {
   useEffect(() => {
     void refreshModelSettings().catch((error) => dispatch(errorFrame(error)));
   }, [refreshModelSettings]);
+
+  useEffect(() => {
+    let cancelled = false;
+    let inFlight = false;
+    const check = async () => {
+      if (inFlight) return;
+      inFlight = true;
+      try {
+        const status = await fetchProviderConfigStatus();
+        if (
+          !cancelled
+          && status
+          && (
+            status.revision !== (modelSettings.provider_config_sync?.revision ?? 0)
+            || (status.error ?? null) !== (modelSettings.provider_config_sync?.error ?? null)
+          )
+        ) {
+          await refreshModelSettings();
+        }
+      } catch {
+        // 后台检查失败不打断对话，下一次轮询会继续重试。
+      } finally {
+        inFlight = false;
+      }
+    };
+    const timer = window.setInterval(() => { void check(); }, 30_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [modelSettings.provider_config_sync?.revision, refreshModelSettings]);
 
   useEffect(() => {
     if (!chat.sessionId || !modelSettings.routing_required) return;
