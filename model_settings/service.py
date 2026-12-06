@@ -24,6 +24,11 @@ from model_settings.models import (
     ModelProfile,
     ModelRoute,
 )
+from model_settings.provider_config import (
+    BuiltinModelDefinition,
+    ProviderConfigService,
+    ProviderTemplate,
+)
 from model_settings.secrets import SecretStore, SecretStoreError
 from model_settings.store import ModelSettingsConflict, ModelSettingsStore
 
@@ -55,6 +60,7 @@ class ModelSettingsService:
         *,
         embedding_dimensions: int = 1024,
         capability_client: httpx.AsyncClient | None = None,
+        provider_config: ProviderConfigService | None = None,
     ) -> None:
         self.store = store
         self._secrets = secrets
@@ -62,6 +68,7 @@ class ModelSettingsService:
         self._catalog = catalog
         self._embedding_dimensions = _dimensions(embedding_dimensions)
         self._capability_client = capability_client
+        self._provider_config = provider_config
 
     def list_connections(self) -> list[dict[str, Any]]:
         result = []
@@ -80,6 +87,73 @@ class ModelSettingsService:
             })
         return result
 
+    def provider_template_catalog(self) -> dict[str, Any]:
+        if self._provider_config is None:
+            return {"schema_version": 1, "revision": 0, "templates": []}
+        return self._provider_config.load().public_dict()
+
+    def sync_provider_config(self) -> None:
+        """把当前模板 revision 合并到已有模板连接，保留用户模型和覆盖。"""
+
+        if self._provider_config is None:
+            return
+        config = self._provider_config.load()
+        for connection in self.store.list_connections():
+            if not connection.template_id:
+                continue
+            template = config.template(connection.template_id)
+            if template is None:
+                continue
+            existing = {model.model_id: model for model in self.store.list_models(connection.id)}
+            active_ids = {model.model_id for model in template.builtin_models}
+            for definition in template.builtin_models:
+                current = existing.get(definition.model_id)
+                profile = self._builtin_profile(connection, template, definition)
+                if current is not None and current.user_overrides:
+                    profile = profile.with_overrides(current.user_overrides)
+                if current is not None and current.capability_source == "probe":
+                    profile = replace(
+                        profile,
+                        supports_tools=current.supports_tools,
+                        supports_vision=current.supports_vision,
+                        supports_reasoning=current.supports_reasoning,
+                        reasoning_options=current.reasoning_options,
+                        capability_source=current.capability_source,
+                        capability_confidence=current.capability_confidence,
+                        capabilities_json=current.capabilities_json,
+                    )
+                if current is None or replace(profile, revision=current.revision) != current:
+                    self.store.save_model(profile)
+            for definition in template.builtin_models:
+                target = self.store.get_model(connection.id, definition.model_id)
+                if target is None:
+                    continue
+                allowed = (
+                    set(target.reasoning_options)
+                    if target.supports_reasoning is True
+                    else set()
+                )
+                for alias in definition.aliases:
+                    current = existing.get(alias)
+                    if current is None or current.source != "builtin":
+                        continue
+                    self.store.migrate_model_routes(
+                        connection.id,
+                        alias,
+                        definition.model_id,
+                        allowed,
+                    )
+            for current in existing.values():
+                if current.source == "builtin" and current.model_id not in active_ids:
+                    retired = replace(current, enabled=False, available=False)
+                    if retired != current:
+                        self.store.save_model(retired)
+            if connection.provider_config_revision != config.revision:
+                self.store.save_connection(replace(
+                    connection,
+                    provider_config_revision=config.revision,
+                ))
+
     def get_connection_api_key(self, connection_id: str) -> str:
         connection = self._connection(connection_id)
         api_key = self._secrets.get(connection.secret_ref)
@@ -89,36 +163,65 @@ class ModelSettingsService:
 
     def create_connection(self, values: dict[str, Any]) -> dict[str, Any]:
         api_key = _required_text(values.get("api_key"), "API Key", 4096)
+        template_id = _optional_text(values.get("template_id"), 100)
+        template: ProviderTemplate | None = None
+        provider_revision = 0
+        if template_id:
+            if self._provider_config is None:
+                raise ModelSettingsValidationError("供应商模板配置尚未加载")
+            config = self._provider_config.load()
+            template = config.template(template_id)
+            if template is None:
+                raise ModelSettingsValidationError("供应商模板不存在")
+            provider_revision = config.revision
         builtin_model_ids = _builtin_model_ids(values.get("builtin_model_ids"))
         connection_id = uuid4().hex
         secret_ref = f"connection:{connection_id}"
         connection = ModelConnection(
             id=connection_id,
             name=_required_text(values.get("name"), "连接名称", 80),
-            provider=_optional_text(values.get("provider"), 80),
-            base_url=normalize_base_url(values.get("base_url")),
+            provider=_optional_text(
+                values.get("provider") or (template.provider if template else ""), 80
+            ),
+            base_url=normalize_base_url(
+                values.get("base_url") or (template.base_url if template else "")
+            ),
             secret_ref=secret_ref,
             enabled=bool(values.get("enabled", True)),
-            default_adapter=_adapter(values.get("default_adapter")),
-            wire_api=_wire_api(values["wire_api"]) if "wire_api" in values else "chat_completions",
+            default_adapter=_adapter(
+                values.get("default_adapter")
+                or (template.default_adapter if template else "generic_openai")
+            ),
+            wire_api=(
+                _wire_api(values["wire_api"])
+                if "wire_api" in values
+                else _wire_api(template.wire_api if template else "chat_completions")
+            ),
+            template_id=template_id,
+            provider_config_revision=provider_revision,
         )
         self._secrets.set(secret_ref, api_key)
         saved: ModelConnection | None = None
         try:
             saved = self.store.save_connection(connection)
-            for model_id in builtin_model_ids:
-                profile = ModelProfile(
-                    saved.id,
-                    model_id,
-                    model_id,
-                    protocol=saved.wire_api,
-                )
-                enriched = self._catalog.enrich(
-                    profile,
-                    provider=saved.provider,
-                    default_adapter=saved.default_adapter,
-                )
-                self.store.save_model(enriched)
+            if template is not None:
+                for definition in template.builtin_models:
+                    self.store.save_model(self._builtin_profile(saved, template, definition))
+            else:
+                for model_id in builtin_model_ids:
+                    profile = ModelProfile(
+                        saved.id,
+                        model_id,
+                        model_id,
+                        protocol=saved.wire_api,
+                        source="builtin",
+                    )
+                    enriched = self._catalog.enrich(
+                        profile,
+                        provider=saved.provider,
+                        default_adapter=saved.default_adapter,
+                    )
+                    self.store.save_model(enriched)
         except Exception:
             # 连接元数据与密钥必须先于内置模型落库；任一步失败都要整体回滚，
             # 否则界面会留下一个无法解释的半成品连接。
@@ -582,7 +685,7 @@ class ModelSettingsService:
         profile = self.store.get_model(route.connection_id, route.model_id)
         if not connection.enabled:
             raise ModelSettingsValidationError("连接已停用，请先启用并保存连接")
-        if profile is None or not profile.available:
+        if profile is None or not profile.available or not profile.enabled:
             raise ModelSettingsValidationError("所选模型当前不可用，请重新获取或选择模型")
         if route.reasoning_effort:
             if not profile.supports_reasoning:
@@ -636,6 +739,58 @@ class ModelSettingsService:
                 allowed,
                 replacements=replacements,
             )
+
+    def _builtin_profile(
+        self,
+        connection: ModelConnection,
+        template: ProviderTemplate,
+        definition: BuiltinModelDefinition,
+    ) -> ModelProfile:
+        profile = ModelProfile(
+            connection.id,
+            definition.model_id,
+            definition.display_name,
+            context_window=definition.context_window,
+            max_output_tokens=definition.max_output_tokens,
+            supports_tools=definition.supports_tools,
+            supports_vision=definition.supports_vision,
+            supports_reasoning=definition.supports_reasoning,
+            reasoning_options=definition.reasoning_options,
+            adapter=definition.adapter or connection.default_adapter,
+            metadata_source=f"provider-config:{template.template_id}",
+            protocol=definition.wire_api or connection.wire_api,
+            capabilities_json=dict(definition.capabilities_json),
+            source="builtin",
+            enabled=definition.enabled,
+        )
+        enriched = self._catalog.enrich(
+            profile,
+            provider=connection.provider,
+            default_adapter=connection.default_adapter,
+        )
+        explicit = {
+            key: value
+            for key, value in {
+                "display_name": definition.display_name,
+                "context_window": definition.context_window,
+                "max_output_tokens": definition.max_output_tokens,
+                "supports_tools": definition.supports_tools,
+                "supports_vision": definition.supports_vision,
+                "supports_reasoning": definition.supports_reasoning,
+                "reasoning_options": definition.reasoning_options,
+                "adapter": definition.adapter,
+                "protocol": definition.wire_api,
+            }.items()
+            if value not in (None, ())
+        }
+        if definition.capabilities_json:
+            explicit["capabilities_json"] = dict(definition.capabilities_json)
+        return replace(
+            enriched,
+            **explicit,
+            source="builtin",
+            enabled=definition.enabled,
+        )
 
     def _connection(self, connection_id: str) -> ModelConnection:
         connection = self.store.get_connection(connection_id)

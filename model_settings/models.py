@@ -39,6 +39,8 @@ class ModelConnection:
     enabled: bool = True
     default_adapter: str = "generic_openai"
     wire_api: str = "chat_completions"
+    template_id: str = ""
+    provider_config_revision: int = 0
     revision: int = 1
     created_at: str = field(default_factory=utc_now)
     updated_at: str = field(default_factory=utc_now)
@@ -56,6 +58,8 @@ class ModelConnection:
             "enabled": self.enabled,
             "default_adapter": self.default_adapter,
             "wire_api": self.wire_api,
+            "template_id": self.template_id,
+            "provider_config_revision": self.provider_config_revision,
             "revision": self.revision,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
@@ -84,6 +88,8 @@ class ModelProfile:
     capability_source: str = "unknown"
     capability_confidence: str = "low"
     capabilities_json: dict[str, Any] = field(default_factory=dict)
+    source: str = "personal"
+    enabled: bool = True
 
     @property
     def route_key(self) -> str:
@@ -133,6 +139,8 @@ class ModelProfile:
             "capability_source": self.capability_source,
             "capability_confidence": self.capability_confidence,
             "capabilities_json": dict(self.capabilities_json),
+            "source": self.source,
+            "enabled": self.enabled,
         }
 
 

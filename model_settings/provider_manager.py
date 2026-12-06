@@ -362,7 +362,13 @@ class ProviderManager:
     def _validated(self, route: ModelRoute) -> tuple[ModelConnection, ModelProfile]:
         connection = self._store.get_connection(route.connection_id)
         profile = self._store.get_model(route.connection_id, route.model_id)
-        if connection is None or profile is None or not connection.enabled or not profile.available:
+        if (
+            connection is None
+            or profile is None
+            or not connection.enabled
+            or not profile.available
+            or not profile.enabled
+        ):
             raise ModelSettingsValidationError("所选连接或模型当前不可用")
         if route.reasoning_effort and (
             not profile.supports_reasoning

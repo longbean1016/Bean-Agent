@@ -75,19 +75,22 @@ class ModelSettingsStore:
                 """
                 INSERT INTO model_connections (
                     id, name, provider, base_url, secret_ref, enabled,
-                    default_adapter, wire_api, revision, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    default_adapter, wire_api, template_id,
+                    provider_config_revision, revision, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     name=excluded.name, provider=excluded.provider,
                     base_url=excluded.base_url, secret_ref=excluded.secret_ref,
                     enabled=excluded.enabled, default_adapter=excluded.default_adapter,
-                    wire_api=excluded.wire_api,
+                    wire_api=excluded.wire_api, template_id=excluded.template_id,
+                    provider_config_revision=excluded.provider_config_revision,
                     revision=excluded.revision, updated_at=excluded.updated_at
                 """,
                 (
                     saved.id, saved.name, saved.provider, saved.base_url,
                     saved.secret_ref, int(saved.enabled), saved.default_adapter,
-                    saved.wire_api, saved.revision, saved.created_at, saved.updated_at,
+                    saved.wire_api, saved.template_id, saved.provider_config_revision,
+                    saved.revision, saved.created_at, saved.updated_at,
                 ),
             )
             self._db.commit()
@@ -150,8 +153,9 @@ class ModelSettingsStore:
                     supports_reasoning, reasoning_options, adapter,
                     metadata_source, metadata_updated_at, user_overrides,
                     available, revision, discovered_at, protocol,
-                    capability_source, capability_confidence, capabilities_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    capability_source, capability_confidence, capabilities_json,
+                    source, enabled
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(connection_id, model_id) DO UPDATE SET
                     display_name=excluded.display_name,
                     context_window=excluded.context_window,
@@ -169,7 +173,8 @@ class ModelSettingsStore:
                     protocol=excluded.protocol,
                     capability_source=excluded.capability_source,
                     capability_confidence=excluded.capability_confidence,
-                    capabilities_json=excluded.capabilities_json
+                    capabilities_json=excluded.capabilities_json,
+                    source=excluded.source, enabled=excluded.enabled
                 """,
                 _profile_values(saved),
             )
@@ -308,6 +313,42 @@ class ModelSettingsStore:
                 )
                 self._db.commit()
 
+    def migrate_model_routes(
+        self,
+        connection_id: str,
+        old_model_id: str,
+        new_model_id: str,
+        allowed_efforts: set[str],
+    ) -> None:
+        """显式别名迁移路由；非法思考档位清空而不是自动升高。"""
+
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT scope, reasoning_effort FROM model_routes "
+                "WHERE connection_id = ? AND model_id = ?",
+                (connection_id, old_model_id),
+            ).fetchall()
+            if not rows:
+                return
+            updates = [
+                (
+                    connection_id,
+                    new_model_id,
+                    row["reasoning_effort"]
+                    if row["reasoning_effort"] in allowed_efforts
+                    else None,
+                    utc_now(),
+                    row["scope"],
+                )
+                for row in rows
+            ]
+            self._db.executemany(
+                "UPDATE model_routes SET connection_id = ?, model_id = ?, "
+                "reasoning_effort = ?, updated_at = ? WHERE scope = ?",
+                updates,
+            )
+            self._db.commit()
+
     def get_catalog_state(self) -> dict[str, str | None]:
         with self._lock:
             rows = self._db.execute(
@@ -331,6 +372,8 @@ def _connection(row: sqlite3.Row) -> ModelConnection:
         base_url=row["base_url"], secret_ref=row["secret_ref"],
         enabled=bool(row["enabled"]), default_adapter=row["default_adapter"],
         wire_api=row["wire_api"],
+        template_id=row["template_id"],
+        provider_config_revision=int(row["provider_config_revision"]),
         revision=int(row["revision"]), created_at=row["created_at"],
         updated_at=row["updated_at"],
     )
@@ -358,6 +401,8 @@ def _profile(row: sqlite3.Row) -> ModelProfile:
         capability_source=row["capability_source"],
         capability_confidence=row["capability_confidence"],
         capabilities_json=json.loads(row["capabilities_json"] or "{}"),
+        source=row["source"],
+        enabled=bool(row["enabled"]),
     )
 
 
@@ -374,6 +419,7 @@ def _profile_values(profile: ModelProfile) -> tuple[Any, ...]:
         int(profile.available), profile.revision, profile.discovered_at,
         profile.protocol, profile.capability_source, profile.capability_confidence,
         json.dumps(profile.capabilities_json, ensure_ascii=False, sort_keys=True),
+        profile.source, int(profile.enabled),
     )
 
 
@@ -405,6 +451,15 @@ def _migrate_schema(db: sqlite3.Connection) -> None:
             "ALTER TABLE model_connections "
             "ADD COLUMN wire_api TEXT NOT NULL DEFAULT 'chat_completions'"
         )
+    if "template_id" not in connection_columns:
+        db.execute(
+            "ALTER TABLE model_connections ADD COLUMN template_id TEXT NOT NULL DEFAULT ''"
+        )
+    if "provider_config_revision" not in connection_columns:
+        db.execute(
+            "ALTER TABLE model_connections "
+            "ADD COLUMN provider_config_revision INTEGER NOT NULL DEFAULT 0"
+        )
     columns = {
         row[1] for row in db.execute("PRAGMA table_info(connection_models)").fetchall()
     }
@@ -413,6 +468,8 @@ def _migrate_schema(db: sqlite3.Connection) -> None:
         "capability_source": "TEXT NOT NULL DEFAULT 'unknown'",
         "capability_confidence": "TEXT NOT NULL DEFAULT 'low'",
         "capabilities_json": "TEXT NOT NULL DEFAULT '{}'",
+        "source": "TEXT NOT NULL DEFAULT 'personal'",
+        "enabled": "INTEGER NOT NULL DEFAULT 1",
     }
     for name, definition in additions.items():
         if name not in columns:
@@ -429,6 +486,8 @@ CREATE TABLE IF NOT EXISTS model_connections (
     enabled INTEGER NOT NULL DEFAULT 1,
     default_adapter TEXT NOT NULL DEFAULT 'generic_openai',
     wire_api TEXT NOT NULL DEFAULT 'chat_completions',
+    template_id TEXT NOT NULL DEFAULT '',
+    provider_config_revision INTEGER NOT NULL DEFAULT 0,
     revision INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -455,6 +514,8 @@ CREATE TABLE IF NOT EXISTS connection_models (
     capability_source TEXT NOT NULL DEFAULT 'unknown',
     capability_confidence TEXT NOT NULL DEFAULT 'low',
     capabilities_json TEXT NOT NULL DEFAULT '{}',
+    source TEXT NOT NULL DEFAULT 'personal',
+    enabled INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (connection_id, model_id),
     FOREIGN KEY (connection_id) REFERENCES model_connections(id) ON DELETE CASCADE
 );
