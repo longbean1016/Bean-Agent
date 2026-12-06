@@ -89,6 +89,7 @@ class ModelSettingsService:
 
     def create_connection(self, values: dict[str, Any]) -> dict[str, Any]:
         api_key = _required_text(values.get("api_key"), "API Key", 4096)
+        builtin_model_ids = _builtin_model_ids(values.get("builtin_model_ids"))
         connection_id = uuid4().hex
         secret_ref = f"connection:{connection_id}"
         connection = ModelConnection(
@@ -102,9 +103,25 @@ class ModelSettingsService:
             wire_api=_wire_api(values["wire_api"]) if "wire_api" in values else "chat_completions",
         )
         self._secrets.set(secret_ref, api_key)
+        saved: ModelConnection | None = None
         try:
             saved = self.store.save_connection(connection)
+            for model_id in builtin_model_ids:
+                profile = ModelProfile(
+                    saved.id,
+                    model_id,
+                    model_id,
+                    protocol=saved.wire_api,
+                )
+                enriched = self._catalog.enrich(
+                    profile,
+                    provider=saved.provider,
+                    default_adapter=saved.default_adapter,
+                )
+                self.store.save_model(enriched)
         except Exception:
+            if saved is not None:
+                self.store.delete_connection(saved.id)
             self._secrets.delete(secret_ref)
             raise
         return saved.public_dict(
@@ -803,6 +820,29 @@ def _required_text(value: Any, label: str, maximum: int) -> str:
     if len(text) > maximum:
         raise ModelSettingsValidationError(f"{label}过长")
     return text
+
+
+def _builtin_model_ids(value: Any) -> tuple[str, ...]:
+    """校验连接创建时的内置模型列表，保持顺序并去重。"""
+
+    if value is None:
+        return ()
+    if not isinstance(value, list):
+        raise ModelSettingsValidationError("内置模型列表无效")
+    if len(value) > 100:
+        raise ModelSettingsValidationError("内置模型列表不能超过 100 个")
+    result: list[str] = []
+    seen: set[str] = set()
+    for item in value:
+        if not isinstance(item, str):
+            raise ModelSettingsValidationError("内置模型列表无效")
+        model_id = item.strip()
+        if not model_id or len(model_id) > 300:
+            raise ModelSettingsValidationError("内置模型列表无效")
+        if model_id not in seen:
+            result.append(model_id)
+            seen.add(model_id)
+    return tuple(result)
 
 
 def _api_key_preview(value: str | None) -> str | None:
