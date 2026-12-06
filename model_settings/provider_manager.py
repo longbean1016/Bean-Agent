@@ -222,9 +222,13 @@ class ProviderManager:
         started = perf_counter()
         profile = self._store.get_model(frozen.connection_id, frozen.model_id)
         probe_max_tokens = 2048 if kind == "reasoning" else 8
+        provider_max_tokens = getattr(lease.provider, "max_tokens", None)
+        if isinstance(provider_max_tokens, int) and provider_max_tokens > 0:
+            probe_max_tokens = min(probe_max_tokens, provider_max_tokens)
         disable_thinking = kind != "reasoning" or not bool(frozen.reasoning_effort)
         if kind == "reasoning" and profile and profile.max_output_tokens:
-            # 探测预算不能超过模型声明上限；无法容纳最小 thinking budget 时安全关闭思考探测。
+            # 探测预算同时受 Provider 容量与模型声明上限约束；
+            # 无法容纳最小 thinking budget 时必须安全关闭思考探测。
             probe_max_tokens = min(probe_max_tokens, profile.max_output_tokens)
             if probe_max_tokens <= 1024:
                 disable_thinking = True
