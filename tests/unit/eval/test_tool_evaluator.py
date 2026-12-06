@@ -362,9 +362,12 @@ def test_upload_evaluation_scores_writes_bool_numeric_and_failures() -> None:
     assert result["status"] == "ok"
     by_name = {call["name"]: call for call in observer.calls}
     assert by_name["tool_selection_correct"]["data_type"] == "BOOLEAN"
+    assert "expected_calls" in by_name["tool_selection_correct"]["comment"]
     assert by_name["tool_call_count"]["data_type"] == "NUMERIC"
+    assert by_name["tool_call_count"]["comment"] == "实际发生的工具调用次数"
     assert by_name["failure_type"]["value"] == "wrong_arguments"
     assert by_name["failure_type"]["data_type"] == "CATEGORICAL"
+    assert by_name["failure_type"]["comment"] == "确定性工具轨迹失败类型"
     assert "tool_trajectory_pass" in result["uploaded"]
     assert result["errors"] == []
 
