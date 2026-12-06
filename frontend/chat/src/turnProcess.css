@@ -13,6 +13,8 @@
 .process-row > svg:last-child { margin-left: auto; }
 .process-success { color: var(--primary); }
 .process-details { max-height: min(360px, 45vh); overflow: auto; padding: 8px 12px; margin: 0 0 10px 27px; border-left: 1px solid var(--border); font-size: 13px; overflow-wrap: anywhere; }
+.process-details.follow-output { max-height: none; overflow: visible; padding: 0; }
+.process-details-scroll { max-height: min(360px, 45vh); overflow: auto; padding: 8px 12px; }
 .process-details .beanagent-markdown { color: var(--text-muted); }
 .process-intermediate { padding: 5px 6px 8px 30px; color: var(--text-strong); font-size: 15px; line-height: 1.72; }
 .process-intermediate .beanagent-markdown { color: inherit; }
