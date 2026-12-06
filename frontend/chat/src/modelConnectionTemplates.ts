@@ -57,7 +57,7 @@ export const MODEL_CONNECTION_TEMPLATE_GROUPS: ReadonlyArray<{
       },
       {
         id: "anthropic",
-        name: "Anthropic",
+        name: "Anthropic Messages",
         provider: "anthropic",
         baseUrl: "https://api.anthropic.com",
         defaultAdapter: "generic_openai",

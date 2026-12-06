@@ -1305,3 +1305,9 @@ button, .icon-button, .send-button, .new-chat-button, .session-row, .session-men
 .model-profile-list { border-bottom: 1px solid var(--border); border-radius: 0 0 11px 11px; }
 .model-list-empty { border: 1px solid var(--border); border-radius: 0 0 11px 11px; background: var(--surface); }
 .model-profile-row:last-child { border-bottom: 0; }
+
+.connection-template-icon { font-size: 11px; font-weight: 750; letter-spacing: .03em; }
+.connection-template-icon[data-provider="openai"] { background: #111; color: #fff; }
+.connection-template-icon[data-provider="anthropic"] { background: #f1e7d5; color: #7a4b18; }
+.connection-template-icon[data-provider="deepseek"] { background: #e6efff; color: #315fcb; }
+.connection-template-icon[data-provider="qwen"] { background: #efe8ff; color: #6f4bd8; }

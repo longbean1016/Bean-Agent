@@ -400,23 +400,25 @@ export function ModelSettingsPage(props: {
               <div className="provider-navigation-scroll">
                 {builtinConnections.length ? <section className="provider-navigation-group">
                   <h3>内置供应商</h3>
-                  {builtinConnections.map((connection) => (
-                    <button type="button" key={connection.id} className={`connection-item ${selectedId === connection.id ? "active" : ""}`} onClick={() => selectConnection(connection)}>
+                  {builtinConnections.map((connection) => {
+                    const modelCount = connection.models.filter((model) => model.available).length;
+                    return <button type="button" key={connection.id} className={`connection-item ${selectedId === connection.id ? "active" : ""}`} onClick={() => selectConnection(connection)}>
                       <span className="provider-avatar"><Bot size={17} aria-hidden="true" /></span>
-                      <span><strong>{connection.name}</strong><small>{connection.models.filter((model) => model.available).length} 个模型 · {connection.enabled ? "可用" : "已停用"}</small></span>
-                      <span className={`connection-dot ${connection.enabled ? "online" : ""}`} />
-                    </button>
-                  ))}
+                      <span><strong>{connection.name}</strong><small>{modelCount ? `${modelCount} 个模型 · ${connection.enabled ? "可用" : "已停用"}` : "无可用模型"}</small></span>
+                      <span className={`connection-dot ${connection.enabled && modelCount > 0 ? "online" : ""}`} />
+                    </button>;
+                  })}
                 </section> : null}
                 {customConnections.length ? <section className="provider-navigation-group">
                   <h3>自定义供应商</h3>
-                  {customConnections.map((connection) => (
-                    <button type="button" key={connection.id} className={`connection-item ${selectedId === connection.id ? "active" : ""}`} onClick={() => selectConnection(connection)}>
+                  {customConnections.map((connection) => {
+                    const modelCount = connection.models.filter((model) => model.available).length;
+                    return <button type="button" key={connection.id} className={`connection-item ${selectedId === connection.id ? "active" : ""}`} onClick={() => selectConnection(connection)}>
                       <span className="provider-avatar custom"><Bot size={17} aria-hidden="true" /></span>
-                      <span><strong>{connection.name}</strong><small>{connection.models.filter((model) => model.available).length} 个模型 · {connection.enabled ? "可用" : "已停用"}</small></span>
-                      <span className={`connection-dot ${connection.enabled ? "online" : ""}`} />
-                    </button>
-                  ))}
+                      <span><strong>{connection.name}</strong><small>{modelCount ? `${modelCount} 个模型 · ${connection.enabled ? "可用" : "已停用"}` : "无可用模型"}</small></span>
+                      <span className={`connection-dot ${connection.enabled && modelCount > 0 ? "online" : ""}`} />
+                    </button>;
+                  })}
                 </section> : null}
               </div>
               <button type="button" className="catalog-update" disabled={Boolean(busy)} onClick={() => run("catalog", async () => {
