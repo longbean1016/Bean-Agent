@@ -763,7 +763,7 @@ it("从内置模板新增连接并预填接入配置", async () => {
   expect(screen.getByPlaceholderText("https://api.example.com/v1")).toHaveValue("https://api.deepseek.com/v1");
   expect(screen.getByRole("button", { name: "默认适配器：DeepSeek" })).toBeVisible();
   expect(screen.getByRole("button", { name: "默认 Wire API：Chat Completions" })).toBeVisible();
-  expect(screen.getByText("将预置 4 个常用模型")).toBeVisible();
+  expect(screen.getByText("将预置 2 个常用模型")).toBeVisible();
 
   fireEvent.change(screen.getByPlaceholderText("输入 API Key"), { target: { value: "secret" } });
   fireEvent.click(screen.getByRole("button", { name: "保存连接" }));
@@ -772,12 +772,7 @@ it("从内置模板新增连接并预填接入配置", async () => {
     base_url: "https://api.deepseek.com/v1",
     default_adapter: "deepseek",
     wire_api: "chat_completions",
-    builtin_model_ids: [
-      "deepseek-v4.1-flash",
-      "deepseek-v4-flash",
-      "deepseek-v4-pro",
-      "deepseek-v4-flash-vision-exp",
-    ],
+    builtin_model_ids: ["deepseek-flash", "deepseek-v4-pro"],
   }));
 });
 
@@ -832,7 +827,7 @@ it("修改模板供应商后清除内置模型预览", async () => {
 
   fireEvent.click(await screen.findByRole("button", { name: "新增连接" }));
   fireEvent.click(screen.getByRole("button", { name: /DeepSeek 官方/ }));
-  expect(screen.getByText("将预置 4 个常用模型")).toBeVisible();
+  expect(screen.getByText("将预置 2 个常用模型")).toBeVisible();
   fireEvent.change(screen.getByPlaceholderText("如 deepseek、qwen、openai，可留空"), {
     target: { value: "private" },
   });

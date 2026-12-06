@@ -28,12 +28,7 @@ export const MODEL_CONNECTION_TEMPLATE_GROUPS: ReadonlyArray<{
         defaultAdapter: "deepseek",
         wireApi: "chat_completions",
         description: "DeepSeek 官方 Chat Completions 接入",
-        builtinModels: [
-          "deepseek-v4.1-flash",
-          "deepseek-v4-flash",
-          "deepseek-v4-pro",
-          "deepseek-v4-flash-vision-exp",
-        ],
+        builtinModels: ["deepseek-flash", "deepseek-v4-pro"],
       },
       {
         id: "qwen",
