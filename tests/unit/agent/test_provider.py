@@ -79,6 +79,10 @@ class _Stream:
             raise StopAsyncIteration from exc
 
 
+async def _collect_delta(target: list[dict[str, str]], delta: dict[str, str]) -> None:
+    target.append(delta)
+
+
 def _provider(client: _Client, **config_overrides: Any) -> LLMProvider:
     config = LLMConfig(api_key="test-key", **config_overrides)
     provider = LLMProvider(config)
@@ -1208,6 +1212,52 @@ async def test_disabled_thinking_tool_call_does_not_fill_reasoning() -> None:
     )
 
     assert result.provider_fields == {}
+
+
+@pytest.mark.asyncio
+async def test_non_stream_reasoning_details_summary_is_visible() -> None:
+    response = _ns(
+        choices=[_ns(message=_ns(
+            content="391",
+            reasoning_details=[
+                {"type": "reasoning.summary", "summary": "先计算 17*23。"},
+                {"type": "reasoning.encrypted", "data": "opaque"},
+            ],
+            tool_calls=[],
+        ))],
+        usage=None,
+    )
+    provider = _provider(_Client(response), provider="deepseek", model="reasoner")
+
+    result = await provider.complete([{"role": "user", "content": "17*23"}])
+
+    assert result.thinking == "先计算 17*23。"
+    assert result.provider_fields == {"reasoning_content": "先计算 17*23。"}
+
+
+@pytest.mark.asyncio
+async def test_stream_accepts_reasoning_alias_delta() -> None:
+    stream = _Stream(
+        _ns(
+            choices=[_ns(delta=_ns(reasoning="先分析", content=None, tool_calls=[]))],
+            usage=None,
+        ),
+        _ns(
+            choices=[_ns(delta=_ns(reasoning=None, content="完成", tool_calls=[]))],
+            usage=None,
+        ),
+    )
+    provider = _provider(_Client(stream), provider="deepseek", model="reasoner")
+    deltas: list[dict[str, str]] = []
+
+    result = await provider.chat(
+        [{"role": "user", "content": "问题"}],
+        on_content_delta=lambda delta: _collect_delta(deltas, delta),
+    )
+
+    assert deltas == [{"thinking_delta": "先分析"}, {"content_delta": "完成"}]
+    assert result.thinking == "先分析"
+    assert result.content == "完成"
 
 
 @pytest.mark.asyncio

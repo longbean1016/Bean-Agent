@@ -232,7 +232,10 @@ class ProviderStrategy:
             if match:
                 thinking = match.group(1).strip()
                 content = _THINK_RE.sub("", content).strip() or None
-        return content, thinking, {}
+        if thinking is None:
+            thinking = _reasoning_details_text(_get_field(message, "reasoning_details"))
+        fields = {"reasoning_content": thinking} if thinking else {}
+        return content, thinking, fields
 
     def extract_response(
         self,
@@ -353,6 +356,9 @@ class DeepSeekStrategy(ProviderStrategy):
         # 将通用等级 xhigh 映射为 DeepSeek 接受的 max；thinking 被
         # 明确关闭时不能继续发送 reasoning_effort，否则请求语义互相冲突。
         if reasoning_effort and not _deepseek_thinking_disabled(extra_body):
+            # DeepSeek 新模型只有同时收到 thinking=enabled 与 reasoning_effort
+            # 才会稳定返回 reasoning 内容；仅传 effort 会被部分网关忽略。
+            extra_body.setdefault("thinking", {"type": "enabled"})
             request["reasoning_effort"] = self.normalize_effort(
                 request.get("model", ""), str(reasoning_effort)
             )
@@ -375,6 +381,12 @@ class DeepSeekStrategy(ProviderStrategy):
         """提取 DeepSeek reasoning，并保留工具续轮需要的原始字段。"""
 
         reasoning = _get_field(message, "reasoning_content")
+        if reasoning is None:
+            reasoning = _get_field(message, "reasoning")
+        if reasoning is None:
+            reasoning = _get_field(message, "thinking_content")
+        if reasoning is None:
+            reasoning = _reasoning_details_text(_get_field(message, "reasoning_details"))
         if reasoning is None:
             return content, None, {}
         text = str(reasoning)
@@ -747,6 +759,14 @@ class ChatCompletionsWireAdapter:
                 continue
 
             thinking_piece = _optional_text(_get_field(delta, "reasoning_content"))
+            if not thinking_piece:
+                # 部分 OpenAI-compatible 网关把推理增量命名为 reasoning；
+                # 该字段与 reasoning_content 语义相同，必须进入同一条展示链路。
+                thinking_piece = _optional_text(_get_field(delta, "reasoning"))
+            if not thinking_piece:
+                thinking_piece = _optional_text(_get_field(delta, "thinking_content"))
+            if not thinking_piece:
+                thinking_piece = _reasoning_details_text(_get_field(delta, "reasoning_details"))
             if thinking_piece:
                 thinking_parts.append(thinking_piece)
                 if not tool_call_seen:
@@ -2476,6 +2496,24 @@ def _get_field(value: Any, name: str) -> Any:
     if isinstance(value, dict):
         return value.get(name)
     return getattr(value, name, None)
+
+
+def _reasoning_details_text(value: Any) -> str | None:
+    """提取 reasoning_details 中可展示的摘要，忽略加密 reasoning。"""
+
+    if not isinstance(value, list):
+        return None
+    parts: list[str] = []
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+        item_type = str(item.get("type") or "").casefold()
+        if item_type != "reasoning.summary":
+            continue
+        text = str(item.get("summary") or item.get("text") or "").strip()
+        if text:
+            parts.append(text)
+    return "\n".join(parts) or None
 
 
 def _optional_text(value: Any) -> str | None:

@@ -282,24 +282,29 @@ class ModelSettingsStore:
         connection_id: str,
         model_id: str,
         allowed_efforts: set[str],
+        *,
+        replacements: dict[str, str] | None = None,
     ) -> None:
-        """模型能力变更后清理所有指向该模型的非法思考档位。"""
+        """模型能力变更后迁移或清理指向该模型的思考档位。"""
 
+        replacements = replacements or {}
         with self._lock:
             rows = self._db.execute(
                 "SELECT scope, reasoning_effort FROM model_routes "
                 "WHERE connection_id = ? AND model_id = ? AND reasoning_effort IS NOT NULL",
                 (connection_id, model_id),
             ).fetchall()
-            invalid = [
-                (utc_now(), row["scope"])
-                for row in rows
-                if row["reasoning_effort"] not in allowed_efforts
-            ]
-            if invalid:
+            updates = []
+            for row in rows:
+                current = str(row["reasoning_effort"])
+                candidate = replacements.get(current, current)
+                normalized = candidate if candidate in allowed_efforts else None
+                if normalized != current:
+                    updates.append((normalized, utc_now(), row["scope"]))
+            if updates:
                 self._db.executemany(
-                    "UPDATE model_routes SET reasoning_effort = NULL, updated_at = ? WHERE scope = ?",
-                    invalid,
+                    "UPDATE model_routes SET reasoning_effort = ?, updated_at = ? WHERE scope = ?",
+                    updates,
                 )
                 self._db.commit()
 

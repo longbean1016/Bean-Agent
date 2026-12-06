@@ -124,6 +124,25 @@ def test_catalog_maps_toggle_only_reasoning_to_off_and_on(tmp_path: Path) -> Non
     assert result.reasoning_options == ("none", "enabled")
 
 
+def test_catalog_uses_known_deepseek_effort_levels_for_v41_flash(tmp_path: Path) -> None:
+    path = tmp_path / "catalog.json"
+    path.write_text(json.dumps({
+        "providers": {"deepseek": {"models": {"deepseek-v4.1-flash": {
+            "reasoning": True,
+            "tool_call": True,
+        }}}},
+    }), encoding="utf-8")
+
+    result = ModelCatalogService(path).enrich(
+        ModelProfile("c", "deepseek-v4.1-flash", "DeepSeek V4.1 Flash"),
+        provider="deepseek",
+        default_adapter="deepseek",
+    )
+
+    assert result.reasoning_options == ("none", "low", "high", "max")
+    assert result.capabilities_json["reasoning"]["mode"] == "effort"
+
+
 def test_catalog_defaults_missing_toggle_options_to_off_and_on(tmp_path: Path) -> None:
     path = tmp_path / "catalog.json"
     path.write_text(json.dumps({
