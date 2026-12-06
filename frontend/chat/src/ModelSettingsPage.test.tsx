@@ -161,13 +161,36 @@ it("Embedding 与视觉入口默认跟随主模型，独立模式隐藏手动适
 
   fireEvent.click(screen.getByRole("radio", { name: "独立连接" }));
   expect(screen.getByText("独立模式复用连接列表中的连接；需要不同 URL 或密钥时，请先在左侧新增连接。")).toBeVisible();
-  fireEvent.click(screen.getByRole("button", { name: "当前" }));
+  fireEvent.click(screen.getByRole("button", { name: "设为当前" }));
   await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(
     "/api/settings/capabilities/embedding",
     expect.objectContaining({ method: "PUT" }),
   ));
   fireEvent.click(screen.getByRole("button", { name: "测试所选模型" }));
   await waitFor(() => expect(screen.getByText(/Embedding 调用成功.*1024/)).toBeVisible());
+});
+
+it("独立能力尚未选择路由时不展示主模型为当前模型", () => {
+  const independentSettings: ModelSettingsPayload = {
+    ...settings,
+    capability_routes: {
+      embedding: {
+        capability: "embedding",
+        mode: "independent",
+        follows_primary: false,
+        route: null,
+        override_route: null,
+      },
+    },
+  };
+  render(<ModelSettingsPage
+    settings={independentSettings}
+    onBack={vi.fn()}
+    onRefresh={vi.fn(async () => independentSettings)}
+    onDefaultRoute={vi.fn()}
+  />);
+
+  expect(screen.getByRole("button", { name: /Embedding 模型当前：未选择模型独立/ })).toBeVisible();
 });
 
 it("独立模式保存主连接草稿时新增连接，不更新主连接", async () => {
@@ -402,6 +425,7 @@ it("模型列表保留不可用模型并阻止设为默认", () => {
   expect(retiredRow).not.toBeNull();
   expect(within(retiredRow as HTMLElement).getByText("不可用")).toBeVisible();
   expect(within(retiredRow as HTMLElement).getByRole("button", { name: "设为默认" })).toBeDisabled();
+  expect(screen.getByText("2/2")).toBeVisible();
 });
 
 it("允许手动覆盖推理能力并保存统一选项", async () => {
