@@ -67,6 +67,7 @@ from model_settings.service import (
     ModelSettingsValidationError,
 )
 from model_settings.store import ModelSettingsConflict, ModelSettingsStore
+from observability.langfuse_observer import create_langfuse_observer_from_env
 from proactive.agent_tools import ProactiveToolFactory
 from proactive.chat_loop import ProactiveChatLoop
 from proactive.models import SessionProactiveSettings
@@ -267,6 +268,8 @@ class AppRuntime:
             if self.agent_task is not None and not self.agent_task.done():
                 self.agent_task.cancel()
                 await asyncio.gather(self.agent_task, return_exceptions=True)
+            if self.core.langfuse_observer is not None:
+                await _cleanup_step("langfuse_observer.close", self.core.langfuse_observer.close)
             await _cleanup_step("project_mcp_registries.shutdown", self.core.project_mcp_registries.shutdown)
             await _cleanup_step("mcp_registry.shutdown", self.core.mcp_registry.shutdown)
             if self.core.user_mcp_registry is not None and self.core.user_mcp_registry is not self.core.mcp_registry:
@@ -325,6 +328,7 @@ class CoreRuntime:
     model_settings: ModelSettingsService
     provider_manager: ProviderManager
     legacy_model_available: bool
+    langfuse_observer: Any | None = None
     vision_provider: Any | None = None
     user_mcp_registry: McpServerRegistry | None = None
 
@@ -461,6 +465,12 @@ def build_core_runtime(
     main_provider = provider or LLMProvider(config.llm)
     sessions = SessionManager(root)
     events = EventBus()
+    langfuse_observer = None
+    try:
+        langfuse_observer = create_langfuse_observer_from_env(events)
+    except Exception:
+        # 观测是辅助能力，初始化失败不能阻止 BeanAgent 启动。
+        logger.exception("Langfuse 观测初始化失败，已跳过")
     messages = MessageBus()
     proactive_store = ProactiveStore(root / "proactive.db")
     sandbox_policy = SandboxPolicyResolver(
@@ -707,6 +717,7 @@ def build_core_runtime(
         model_settings=model_settings,
         provider_manager=provider_manager,
         legacy_model_available=legacy_model_available,
+        langfuse_observer=langfuse_observer,
         vision_provider=vision_provider,
     )
 

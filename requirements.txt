@@ -31,3 +31,6 @@ pywin32>=312; sys_platform == "win32"
 
 # 模型能力快照，用于在未显式配置时解析上下文窗口
 litellm>=1.95.0,<2
+
+# Langfuse 可选观测 SDK
+langfuse>=5.2,<6

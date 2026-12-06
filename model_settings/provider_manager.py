@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+from urllib.parse import urlsplit
 from dataclasses import dataclass, replace
 from time import perf_counter
 from typing import Any
@@ -22,6 +23,33 @@ from model_settings.models import CapabilityProbe, ModelConnection, ModelProfile
 from model_settings.secrets import SecretStore
 from model_settings.service import ModelSettingsService, ModelSettingsValidationError
 from model_settings.store import ModelSettingsStore
+
+
+_PROVIDER_LABEL_SUFFIXES: tuple[tuple[str, str], ...] = (
+    (".open-design.ai", "opendesign"),
+    ("api.deepseek.com", "deepseek"),
+    ("api.openai.com", "openai"),
+    ("api.anthropic.com", "anthropic"),
+    ("dashscope.aliyuncs.com", "dashscope"),
+    ("open.bigmodel.cn", "zhipu"),
+    ("api.moonshot.cn", "moonshot"),
+)
+
+
+def provider_label_from_url(base_url: str) -> str:
+    """从连接 URL 推导稳定的观测 Provider 标签，不参与请求路由。"""
+
+    try:
+        hostname = (urlsplit(str(base_url or "")).hostname or "").lower()
+    except ValueError:
+        hostname = ""
+    if not hostname:
+        return ""
+    for suffix, label in _PROVIDER_LABEL_SUFFIXES:
+        if hostname == suffix.lstrip(".") or hostname.endswith(suffix):
+            return label
+    return hostname
+
 
 
 @dataclass(frozen=True, slots=True)
@@ -346,6 +374,11 @@ class ProviderManager:
             max_tokens = min(max_tokens, capacity.context_window - 1)
         if max_tokens <= 0:
             raise ModelSettingsValidationError("模型上下文窗口不足以保留输出预算")
+        provider_label = (
+            str(connection.provider or "").strip()
+            or provider_label_from_url(connection.base_url)
+            or connection.name
+        )
         config = replace(
             self._legacy_config,
             provider=connection.provider,
@@ -363,6 +396,8 @@ class ProviderManager:
             strategy=self._adapters.create(profile.adapter),
             runtime_id=runtime_id,
             wire_api=protocol,
+            provider_label=provider_label,
+            adapter_name=profile.adapter,
         )
 
 
