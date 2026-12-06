@@ -2,54 +2,73 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import replace
 from typing import Any
 
-from model_settings.models import ADAPTER_IDS, ModelProfile
-from wire_api import WIRE_APIS
+from agent.provider_profile import RequestProfileDefinition
+from model_settings.models import ModelProfile
 
 
-@dataclass(frozen=True, slots=True)
-class RequestProfileDefinition:
-    profile_id: str
-    strategy: str = "generic_openai"
-    extra_body: dict[str, Any] = field(default_factory=dict)
-    response_reasoning_paths: tuple[str, ...] = ()
-    allowed_wire_apis: tuple[str, ...] = tuple(sorted(WIRE_APIS))
-    semantic_revision: int = 1
-    thinking_parameter: str | None = None
-    thinking_enabled_value: Any = None
-    thinking_disabled_value: Any = None
-    reasoning_effort_parameter: str | None = None
-    reasoning_effort_map: dict[str, Any] = field(default_factory=dict)
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "profile_id": self.profile_id,
-            "strategy": self.strategy,
-            "extra_body": dict(self.extra_body),
-            "response_reasoning_paths": list(self.response_reasoning_paths),
-            "allowed_wire_apis": list(self.allowed_wire_apis),
-            "semantic_revision": self.semantic_revision,
-            "thinking_parameter": self.thinking_parameter,
-            "thinking_enabled_value": self.thinking_enabled_value,
-            "thinking_disabled_value": self.thinking_disabled_value,
-            "reasoning_effort_parameter": self.reasoning_effort_parameter,
-            "reasoning_effort_map": dict(self.reasoning_effort_map),
-        }
-
-
-# 内置 Profile 只承接历史适配器语义；新差异优先通过配置定义扩展。
+# 内置 Profile 是运行时唯一的行为事实源，不再引用厂商策略类。
 BUILTIN_REQUEST_PROFILES: tuple[RequestProfileDefinition, ...] = (
-    RequestProfileDefinition("generic", "generic_openai"),
-    RequestProfileDefinition("deepseek_reasoning", "deepseek"),
-    RequestProfileDefinition("qwen_thinking", "qwen_dashscope"),
-    RequestProfileDefinition("openai_reasoning", "openai_reasoning"),
+    RequestProfileDefinition("generic"),
+    RequestProfileDefinition(
+        "deepseek_reasoning",
+        semantic_revision=2,
+        response_reasoning_paths=(
+            "reasoning_content",
+            "reasoning",
+            "thinking_content",
+            "reasoning_details",
+        ),
+        thinking_parameter="thinking.type",
+        thinking_enabled_value="enabled",
+        thinking_disabled_value="disabled",
+        reasoning_effort_parameter="reasoning_effort",
+        reasoning_effort_location="request",
+        normalize_effort_map={"medium": "high", "xhigh": "max"},
+        drop_extra_body_keys=("enable_thinking", "thinking", "reasoning_effort"),
+        fill_tool_call_content=False,
+        strip_image_blocks=True,
+        keep_reasoning_content=True,
+        ensure_tool_reasoning_content=True,
+        stream_include_usage=True,
+        thinking_requested_when_effort_present=True,
+    ),
+    RequestProfileDefinition(
+        "qwen_thinking",
+        semantic_revision=2,
+        response_reasoning_paths=("reasoning_content",),
+        thinking_parameter="enable_thinking",
+        thinking_enabled_value=True,
+        thinking_disabled_value=False,
+        reasoning_effort_parameter="reasoning_effort",
+        reasoning_effort_location="request",
+        drop_extra_body_keys=("enable_thinking", "thinking", "reasoning_effort"),
+    ),
+    RequestProfileDefinition(
+        "openai_reasoning",
+        semantic_revision=2,
+        response_reasoning_paths=("reasoning_content", "reasoning", "thinking_content"),
+        reasoning_effort_parameter="reasoning_effort",
+        reasoning_effort_location="request",
+        drop_extra_body_keys=("enable_thinking", "thinking", "reasoning_effort"),
+        token_limit_parameter="max_completion_tokens",
+        send_reasoning_effort_none=True,
+    ),
 )
 BUILTIN_REQUEST_PROFILE_MAP = {profile.profile_id: profile for profile in BUILTIN_REQUEST_PROFILES}
 LEGACY_ADAPTER_TO_REQUEST_PROFILE = {
-    profile.strategy: profile.profile_id for profile in BUILTIN_REQUEST_PROFILES
+    "generic_openai": "generic",
+    "deepseek": "deepseek_reasoning",
+    "qwen_dashscope": "qwen_thinking",
+    "openai_reasoning": "openai_reasoning",
 }
+REQUEST_PROFILE_TO_LEGACY_ADAPTER = {
+    profile: adapter for adapter, profile in LEGACY_ADAPTER_TO_REQUEST_PROFILE.items()
+}
+
+
 def normalize_request_profile(value: Any, fallback_adapter: str = "generic_openai") -> str:
     text = str(value or "").strip()
     if text in BUILTIN_REQUEST_PROFILE_MAP:
@@ -69,7 +88,9 @@ def apply_request_profile_definition(
     return replace(
         profile,
         request_profile=definition.profile_id,
-        adapter=definition.strategy,
+        adapter=REQUEST_PROFILE_TO_LEGACY_ADAPTER.get(
+            definition.profile_id, profile.adapter
+        ),
         capabilities_json=capabilities,
     )
 
@@ -78,6 +99,7 @@ __all__ = [
     "BUILTIN_REQUEST_PROFILES",
     "BUILTIN_REQUEST_PROFILE_MAP",
     "LEGACY_ADAPTER_TO_REQUEST_PROFILE",
+    "REQUEST_PROFILE_TO_LEGACY_ADAPTER",
     "RequestProfileDefinition",
     "apply_request_profile_definition",
     "normalize_request_profile",

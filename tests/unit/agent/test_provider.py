@@ -14,6 +14,8 @@ import httpx
 import pytest
 
 from agent.config_models import LLMConfig, VisionConfig
+from model_settings.models import ModelProfile
+from model_settings.request_profile_runtime import RequestProfileRegistry
 import agent.provider as provider_module
 from agent.provider import (
     ContentSafetyError,
@@ -86,6 +88,24 @@ async def _collect_delta(target: list[dict[str, str]], delta: dict[str, str]) ->
 def _provider(client: _Client, **config_overrides: Any) -> LLMProvider:
     config = LLMConfig(api_key="test-key", **config_overrides)
     provider = LLMProvider(config)
+    provider._client = client
+    return provider
+
+
+def _profile_provider(
+    client: _Client, profile_id: str, **config_overrides: Any
+) -> LLMProvider:
+    config = LLMConfig(api_key="test-key", **config_overrides)
+    profile = ModelProfile(
+        "profile-connection",
+        config.model,
+        config.model,
+        request_profile=profile_id,
+    )
+    provider = LLMProvider(
+        config,
+        strategy=RequestProfileRegistry().create(profile),
+    )
     provider._client = client
     return provider
 
@@ -406,14 +426,15 @@ async def test_generic_strategy_extracts_think_tags() -> None:
 
 
 @pytest.mark.asyncio
-async def test_dashscope_strategy_keeps_enabled_thinking_config() -> None:
+async def test_qwen_profile_keeps_enabled_thinking_config() -> None:
     response = _ns(
         choices=[_ns(message=_ns(content="完成", tool_calls=[]))],
         usage=None,
     )
     client = _Client(response)
-    provider = _provider(
+    provider = _profile_provider(
         client,
+        "qwen_thinking",
         provider="qwen",
         model="qwen-plus",
         base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
@@ -429,14 +450,15 @@ async def test_dashscope_strategy_keeps_enabled_thinking_config() -> None:
 
 
 @pytest.mark.asyncio
-async def test_dashscope_strategy_disables_thinking_for_one_call() -> None:
+async def test_qwen_profile_disables_thinking_for_one_call() -> None:
     response = _ns(
         choices=[_ns(message=_ns(content="完成", tool_calls=[]))],
         usage=None,
     )
     client = _Client(response)
-    provider = _provider(
+    provider = _profile_provider(
         client,
+        "qwen_thinking",
         provider="qwen",
         model="qwen-plus",
         base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
@@ -459,54 +481,10 @@ async def test_dashscope_strategy_disables_thinking_for_one_call() -> None:
     }
 
 
-@pytest.mark.asyncio
-async def test_mimo_base_url_uses_dashscope_thinking_behavior() -> None:
-    response = _ns(
-        choices=[_ns(message=_ns(content="完成", tool_calls=[]))],
-        usage=None,
-    )
-    client = _Client(response)
-    provider = _provider(
-        client,
-        provider="",
-        model="mimo-v2.5",
-        base_url="https://token-plan-cn.xiaomimimo.com/v1",
-        extra_body={"enable_thinking": True},
-    )
-
-    await provider.complete(
-        [{"role": "user", "content": "问题"}],
-        disable_thinking=True,
-    )
-
-    assert client.completions.calls[-1]["extra_body"] == {
-        "enable_thinking": False
-    }
 
 
-@pytest.mark.asyncio
-async def test_chat_selects_strategy_from_each_call_model() -> None:
-    response = _ns(
-        choices=[_ns(message=_ns(content="完成", reasoning_content=None, tool_calls=[]))],
-        usage=None,
-    )
-    client = _Client(response)
-    provider = _provider(
-        client,
-        provider="",
-        model="generic-model",
-        base_url="https://gateway.example/v1",
-        extra_body={"enable_thinking": True},
-    )
 
-    await provider.complete(
-        [{"role": "assistant", "content": "旧回复"}],
-        model="deepseek-v4-flash",
-    )
 
-    request = client.completions.calls[-1]
-    assert request["extra_body"] == {"thinking": {"type": "enabled"}}
-    assert request["messages"][0]["reasoning_content"] == ""
 
 
 @pytest.mark.asyncio
@@ -873,7 +851,7 @@ async def test_chat_streams_deltas_and_assembles_fragmented_tool_calls() -> None
         ),
     )
     client = _Client(stream)
-    provider = _provider(client)
+    provider = _profile_provider(client, "deepseek_reasoning")
     deltas: list[dict[str, str]] = []
     usages: list[tuple[int, int]] = []
 
@@ -1008,14 +986,15 @@ async def test_close_is_idempotent() -> None:
 
 
 @pytest.mark.asyncio
-async def test_deepseek_strategy_maps_thinking_config_and_effort() -> None:
+async def test_deepseek_profile_maps_thinking_config_and_effort() -> None:
     response = _ns(
         choices=[_ns(message=_ns(content="完成", reasoning_content=None, tool_calls=[]))],
         usage=None,
     )
     client = _Client(response)
-    provider = _provider(
+    provider = _profile_provider(
         client,
+        "deepseek_reasoning",
         extra_body={"enable_thinking": True, "reasoning_effort": "xhigh"},
     )
 
@@ -1027,14 +1006,15 @@ async def test_deepseek_strategy_maps_thinking_config_and_effort() -> None:
 
 
 @pytest.mark.asyncio
-async def test_deepseek_strategy_disables_thinking_for_one_call() -> None:
+async def test_deepseek_profile_disables_thinking_for_one_call() -> None:
     response = _ns(
         choices=[_ns(message=_ns(content="完成", reasoning_content=None, tool_calls=[]))],
         usage=None,
     )
     client = _Client(response)
-    provider = _provider(
+    provider = _profile_provider(
         client,
+        "deepseek_reasoning",
         extra_body={
             "enable_thinking": True,
             "thinking": {"type": "enabled"},
@@ -1053,13 +1033,13 @@ async def test_deepseek_strategy_disables_thinking_for_one_call() -> None:
 
 
 @pytest.mark.asyncio
-async def test_deepseek_strategy_patches_dirty_assistant_history() -> None:
+async def test_deepseek_profile_patches_dirty_assistant_history() -> None:
     response = _ns(
         choices=[_ns(message=_ns(content="完成", reasoning_content=None, tool_calls=[]))],
         usage=None,
     )
     client = _Client(response)
-    provider = _provider(client, extra_body={"enable_thinking": True})
+    provider = _profile_provider(client, "deepseek_reasoning", extra_body={"enable_thinking": True})
     messages = [
         {"role": "user", "content": "第一次"},
         {"role": "assistant", "content": "旧回复"},
@@ -1076,13 +1056,13 @@ async def test_deepseek_strategy_patches_dirty_assistant_history() -> None:
 
 
 @pytest.mark.asyncio
-async def test_deepseek_strategy_strips_image_blocks_but_keeps_text() -> None:
+async def test_deepseek_profile_strips_image_blocks_but_keeps_text() -> None:
     response = _ns(
         choices=[_ns(message=_ns(content="完成", reasoning_content=None, tool_calls=[]))],
         usage=None,
     )
     client = _Client(response)
-    provider = _provider(client)
+    provider = _profile_provider(client, "deepseek_reasoning")
 
     await provider.complete(
         [
@@ -1125,7 +1105,7 @@ async def test_deepseek_tool_call_preserves_reasoning_in_provider_fields() -> No
         ],
         usage=None,
     )
-    provider = _provider(_Client(response))
+    provider = _profile_provider(_Client(response), "deepseek_reasoning")
 
     result = await provider.complete(
         [{"role": "user", "content": "查询"}],
@@ -1155,7 +1135,7 @@ async def test_deepseek_tool_call_fills_empty_reasoning_when_not_disabled() -> N
         ],
         usage=None,
     )
-    provider = _provider(_Client(response))
+    provider = _profile_provider(_Client(response), "deepseek_reasoning")
 
     result = await provider.complete(
         [{"role": "user", "content": "查询"}],
@@ -1174,8 +1154,10 @@ async def test_native_deepseek_thinking_config_patches_history() -> None:
         usage=None,
     )
     client = _Client(response)
-    provider = _provider(
-        client, extra_body={"thinking": {"type": "enabled"}}
+    provider = _profile_provider(
+        client,
+        "deepseek_reasoning",
+        extra_body={"thinking": {"type": "enabled"}},
     )
 
     await provider.complete([{"role": "assistant", "content": "旧回复"}])
@@ -1202,8 +1184,10 @@ async def test_disabled_thinking_tool_call_does_not_fill_reasoning() -> None:
         ],
         usage=None,
     )
-    provider = _provider(
-        _Client(response), extra_body={"thinking": {"type": "disabled"}}
+    provider = _profile_provider(
+        _Client(response),
+        "deepseek_reasoning",
+        extra_body={"thinking": {"type": "disabled"}},
     )
 
     result = await provider.complete(
@@ -1227,7 +1211,7 @@ async def test_non_stream_reasoning_details_summary_is_visible() -> None:
         ))],
         usage=None,
     )
-    provider = _provider(_Client(response), provider="deepseek", model="reasoner")
+    provider = _profile_provider(_Client(response), "deepseek_reasoning", model="reasoner")
 
     result = await provider.complete([{"role": "user", "content": "17*23"}])
 
@@ -1247,7 +1231,7 @@ async def test_stream_accepts_reasoning_alias_delta() -> None:
             usage=None,
         ),
     )
-    provider = _provider(_Client(stream), provider="deepseek", model="reasoner")
+    provider = _profile_provider(_Client(stream), "deepseek_reasoning", model="reasoner")
     deltas: list[dict[str, str]] = []
 
     result = await provider.chat(

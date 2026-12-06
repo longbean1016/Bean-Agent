@@ -14,6 +14,7 @@ from model_settings.models import ADAPTER_IDS, REASONING_EFFORTS, WIRE_APIS
 from model_settings.request_profiles import (
     BUILTIN_REQUEST_PROFILE_MAP,
     RequestProfileDefinition,
+    normalize_request_profile,
 )
 
 
@@ -241,19 +242,28 @@ def _parse_request_profile(value: Any) -> RequestProfileDefinition:
     if not isinstance(value, dict):
         raise ProviderConfigError("request_profiles 项必须是对象")
     profile_id = _required_text(value.get("profile_id"), "request_profiles.profile_id", 100)
-    strategy = _optional_text(value.get("strategy") or "generic_openai", "request_profiles.strategy", 80)
-    if strategy not in ADAPTER_IDS:
-        raise ProviderConfigError("request_profiles.strategy 无效")
+    raw = dict(value)
+    raw["profile_id"] = profile_id
+
+    # strategy 是旧配置字段，只校验格式并忽略，不再进入运行时选择。
+    if "strategy" in value:
+        strategy = _optional_text(value.get("strategy"), "request_profiles.strategy", 80)
+        if strategy not in ADAPTER_IDS:
+            raise ProviderConfigError("request_profiles.strategy 无效")
+
     extra_body = value.get("extra_body", {})
     if not isinstance(extra_body, dict):
         raise ProviderConfigError("request_profiles.extra_body 必须是对象")
+    raw["extra_body"] = dict(extra_body)
+
     raw_paths = value.get("response_reasoning_paths", [])
     if not isinstance(raw_paths, list):
         raise ProviderConfigError("request_profiles.response_reasoning_paths 必须是数组")
-    paths = tuple(
+    raw["response_reasoning_paths"] = [
         _required_text(item, "request_profiles.response_reasoning_paths", 200)
         for item in raw_paths
-    )
+    ]
+
     raw_apis = value.get("allowed_wire_apis", sorted(WIRE_APIS))
     if (
         not isinstance(raw_apis, list)
@@ -261,34 +271,73 @@ def _parse_request_profile(value: Any) -> RequestProfileDefinition:
         or any(str(item) not in WIRE_APIS for item in raw_apis)
     ):
         raise ProviderConfigError("request_profiles.allowed_wire_apis 无效")
-    semantic_revision = _positive_int(
+    raw["allowed_wire_apis"] = list(dict.fromkeys(str(item) for item in raw_apis))
+
+    raw["semantic_revision"] = _positive_int(
         value.get("semantic_revision", 1), "request_profiles.semantic_revision"
     )
-    thinking_parameter = value.get("thinking_parameter")
-    if thinking_parameter is not None:
-        thinking_parameter = _required_text(
-            thinking_parameter, "request_profiles.thinking_parameter", 200
-        )
-    effort_parameter = value.get("reasoning_effort_parameter")
-    if effort_parameter is not None:
-        effort_parameter = _required_text(
-            effort_parameter, "request_profiles.reasoning_effort_parameter", 200
-        )
-    effort_map = value.get("reasoning_effort_map", {})
-    if not isinstance(effort_map, dict):
-        raise ProviderConfigError("request_profiles.reasoning_effort_map 必须是对象")
-    return RequestProfileDefinition(
-        profile_id=profile_id,
-        strategy=strategy,
-        extra_body=dict(extra_body),
-        response_reasoning_paths=paths,
-        allowed_wire_apis=tuple(dict.fromkeys(str(item) for item in raw_apis)),
-        semantic_revision=semantic_revision,
-        thinking_parameter=thinking_parameter,
-        thinking_enabled_value=value.get("thinking_enabled_value"),
-        thinking_disabled_value=value.get("thinking_disabled_value"),
-        reasoning_effort_parameter=effort_parameter,
-        reasoning_effort_map=dict(effort_map),
+    for field_name, max_length in (
+        ("thinking_parameter", 200),
+        ("reasoning_effort_parameter", 200),
+        ("tool_reasoning_field", 200),
+        ("token_limit_parameter", 200),
+    ):
+        if value.get(field_name) is not None:
+            raw[field_name] = _required_text(
+                value[field_name], f"request_profiles.{field_name}", max_length
+            )
+
+    effort_location = str(value.get("reasoning_effort_location") or "extra_body")
+    if effort_location not in {"extra_body", "request"}:
+        raise ProviderConfigError("request_profiles.reasoning_effort_location 无效")
+    raw["reasoning_effort_location"] = effort_location
+
+    for field_name in (
+        "reasoning_effort_map",
+        "normalize_effort_map",
+    ):
+        field_value = value.get(field_name, {})
+        if not isinstance(field_value, dict):
+            raise ProviderConfigError(f"request_profiles.{field_name} 必须是对象")
+        raw[field_name] = dict(field_value)
+
+    for field_name in (
+        "drop_extra_body_keys",
+    ):
+        field_value = value.get(field_name, [])
+        if not isinstance(field_value, list):
+            raise ProviderConfigError(f"request_profiles.{field_name} 必须是数组")
+        raw[field_name] = [str(item) for item in field_value]
+
+    for field_name in (
+        "fill_tool_call_content",
+        "strip_image_blocks",
+        "keep_reasoning_content",
+        "ensure_tool_reasoning_content",
+        "stream_include_usage",
+        "send_reasoning_effort_none",
+        "thinking_requested_when_effort_present",
+    ):
+        if field_name in value and not isinstance(value[field_name], bool):
+            raise ProviderConfigError(f"request_profiles.{field_name} 必须是布尔值")
+
+    legacy_profile_id = normalize_request_profile(
+        raw.get("profile_id") or raw.get("strategy")
+    )
+    base = BUILTIN_REQUEST_PROFILE_MAP.get(
+        legacy_profile_id,
+        BUILTIN_REQUEST_PROFILE_MAP["generic"],
+    )
+    merged = base.to_dict()
+    is_legacy_snapshot = bool(str(value.get("strategy") or "").strip())
+    for key, field_value in raw.items():
+        if key not in value and key not in {"profile_id", "semantic_revision"}:
+            continue
+        if is_legacy_snapshot and field_value is None:
+            continue
+        merged[key] = field_value
+    return RequestProfileDefinition.from_dict(
+        merged, fallback_profile_id=legacy_profile_id
     )
 
 

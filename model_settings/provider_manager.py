@@ -169,7 +169,7 @@ class ProviderManager:
             connection_revision=connection.revision,
             model_id=profile.model_id,
             model_revision=profile.revision,
-            adapter=strategy.definition.strategy,
+            adapter=profile.adapter,
             request_profile=profile.request_profile,
             reasoning_effort=route.reasoning_effort,
             effective_reasoning_effort=effective_effort,

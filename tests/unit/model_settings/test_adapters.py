@@ -4,11 +4,15 @@ import pytest
 
 from agent.config_models import LLMConfig
 from agent.provider import LLMProvider
-from model_settings.adapters import AdapterRegistry
 from model_settings.models import ModelProfile
 from model_settings.request_profile_runtime import RequestProfileRegistry
 
 
+
+def _profile_strategy(profile_id: str):
+    return RequestProfileRegistry().create(ModelProfile(
+        "one", "reasoner", "Reasoner", request_profile=profile_id
+    ))
 
 
 class ReasoningCompletions:
@@ -39,7 +43,7 @@ class Completions:
 async def test_openai_reasoning_adapter_maps_effort_and_output_limit() -> None:
     provider = LLMProvider(
         LLMConfig(model="o-model", api_key="key", max_tokens=900, extra_body={"reasoning_effort": "high"}),
-        strategy=AdapterRegistry().create("openai_reasoning"),
+        strategy=_profile_strategy("openai_reasoning"),
     )
     completions = Completions()
     provider._client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
@@ -54,25 +58,25 @@ async def test_openai_reasoning_adapter_maps_effort_and_output_limit() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("adapter", "effort", "expected_extra_body", "expected_effort"),
+    ("profile_id", "effort", "expected_extra_body", "expected_effort"),
     [
-        ("deepseek", "none", {"thinking": {"type": "disabled"}}, None),
-        ("deepseek", "enabled", {"thinking": {"type": "enabled"}}, None),
-        ("deepseek", "high", {"thinking": {"type": "enabled"}}, "high"),
-        ("qwen_dashscope", "none", {"enable_thinking": False}, None),
-        ("qwen_dashscope", "enabled", {"enable_thinking": True}, None),
-        ("qwen_dashscope", "high", {"enable_thinking": True}, "high"),
+        ("deepseek_reasoning", "none", {"thinking": {"type": "disabled"}}, None),
+        ("deepseek_reasoning", "enabled", {"thinking": {"type": "enabled"}}, None),
+        ("deepseek_reasoning", "high", {"thinking": {"type": "enabled"}}, "high"),
+        ("qwen_thinking", "none", {"enable_thinking": False}, None),
+        ("qwen_thinking", "enabled", {"enable_thinking": True}, None),
+        ("qwen_thinking", "high", {"enable_thinking": True}, "high"),
     ],
 )
 async def test_adapter_maps_unified_reasoning_effort(
-    adapter: str,
+    profile_id: str,
     effort: str,
     expected_extra_body: dict[str, object] | None,
     expected_effort: str | None,
 ) -> None:
     provider = LLMProvider(
         LLMConfig(model="reasoner", api_key="key", extra_body={"reasoning_effort": effort}),
-        strategy=AdapterRegistry().create(adapter),
+        strategy=_profile_strategy(profile_id),
     )
     completions = Completions()
     provider._client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
@@ -93,7 +97,7 @@ async def test_adapter_maps_unified_reasoning_effort(
 async def test_openai_toggle_uses_provider_default_reasoning_effort() -> None:
     provider = LLMProvider(
         LLMConfig(model="o-model", api_key="key", extra_body={"reasoning_effort": "enabled"}),
-        strategy=AdapterRegistry().create("openai_reasoning"),
+        strategy=_profile_strategy("openai_reasoning"),
     )
     completions = Completions()
     provider._client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
@@ -104,14 +108,8 @@ async def test_openai_toggle_uses_provider_default_reasoning_effort() -> None:
     assert "extra_body" not in completions.request
 
 
-def test_registry_exposes_only_supported_explicit_adapters() -> None:
-    assert AdapterRegistry().ids() == (
-        "generic_openai", "deepseek", "qwen_dashscope", "openai_reasoning"
-    )
-
-
 def test_dashscope_non_stream_response_preserves_reasoning_content() -> None:
-    strategy = AdapterRegistry().create("qwen_dashscope")
+    strategy = _profile_strategy("qwen_thinking")
     content, thinking, fields = strategy.extract_response(
         SimpleNamespace(content="answer", reasoning_content="internal steps"),
         "answer",
@@ -121,8 +119,8 @@ def test_dashscope_non_stream_response_preserves_reasoning_content() -> None:
     assert fields == {"reasoning_content": "internal steps"}
 
 
-def test_adapter_normalizes_unified_effort_before_protocol_mapping() -> None:
-    deepseek = AdapterRegistry().create("deepseek")
+def test_profile_normalizes_unified_effort_before_protocol_mapping() -> None:
+    deepseek = _profile_strategy("deepseek_reasoning")
     assert deepseek.normalize_effort("deepseek-v4-flash", "medium") == "high"
     assert deepseek.normalize_effort("deepseek-v4-flash", "xhigh") == "max"
 
@@ -277,3 +275,45 @@ def test_request_profile_extracts_non_chat_reasoning_path(protocol: str) -> None
     assert strategy.extract_protocol_reasoning(
         protocol, {"response": {"reasoning": [{"summary": "profile thinking"}]}}
     ) == "profile thinking"
+
+def test_request_profile_declares_message_normalization_and_tool_reasoning() -> None:
+    profile = ModelProfile(
+        "one",
+        "custom-reasoner",
+        "Custom Reasoner",
+        request_profile="custom_reasoning",
+        capabilities_json={
+            "request_profile_definition": {
+                "profile_id": "custom_reasoning",
+                "allowed_wire_apis": ["chat_completions"],
+                "fill_tool_call_content": False,
+                "strip_image_blocks": True,
+                "keep_reasoning_content": True,
+                "ensure_tool_reasoning_content": True,
+            }
+        },
+    )
+    strategy = RequestProfileRegistry().create(profile)
+
+    normalized = strategy.normalize_messages([
+        {
+            "role": "assistant",
+            "content": None,
+            "reasoning_content": "保留",
+            "tool_calls": [{"function": {"name": "search", "arguments": "{}"}}],
+        },
+        {
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+                {"type": "text", "text": "继续"},
+            ],
+        },
+    ])
+
+    assert normalized[0]["content"] == ""
+    assert normalized[0]["reasoning_content"] == "保留"
+    assert normalized[1]["content"] == "继续\n[已移除 1 个 image_url 图片块：DeepSeek 当前接口只接受文本消息。]"
+    assert strategy.provider_fields_for_tool_call({}, {}) == {
+        "reasoning_content": ""
+    }
