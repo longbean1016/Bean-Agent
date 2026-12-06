@@ -10,7 +10,10 @@ htmlcov/
 .pytest_artifacts/
 test-results/
 playwright-report/
-/eval/
+# 工具评测纳入版本管理；历史/私密评测目录默认忽略
+/eval/private/
+/eval/memory_quality/
+/eval/**/results/
 
 # Python 虚拟环境
 .venv/
@@ -61,3 +64,9 @@ workspace/
 # 日志
 *.log
 logs/
+
+
+# 工具评测 fixture 固定纳入版本管理
+!/eval/tool_quality/fixtures/workspace/
+!/eval/tool_quality/fixtures/workspace/**
+!/eval/tool_quality/fixtures/**/*.log
