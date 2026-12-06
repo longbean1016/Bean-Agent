@@ -190,6 +190,29 @@ export function ModelSettingsPage(props: {
     ?? availableModels[0];
   const testEffort = testModel ? reasoningOptionsForModel(testModel).at(-1) ?? null : null;
 
+  const renderConnectionItem = (connection: ModelConnection, custom = false) => {
+    const modelCount = connection.models.filter((model) => model.available).length;
+    const isDefaultConnection = props.settings.default_route?.connection_id === connection.id;
+    const routedModel = isDefaultConnection
+      ? connection.models.find((model) => model.model_id === props.settings.default_route?.model_id)
+      : null;
+    let status = `${modelCount} 个模型 · 可用`;
+    if (!connection.enabled) {
+      status = modelCount ? `${modelCount} 个模型 · 已停用` : "已停用 · 无可用模型";
+    } else if (!modelCount) {
+      status = "无可用模型";
+    } else if (isDefaultConnection && !routedModel?.available) {
+      status = "当前路由失效";
+    } else if (isDefaultConnection) {
+      status = `当前路由 · ${modelCount} 个模型`;
+    }
+    return <button type="button" key={connection.id} className={`connection-item ${selectedId === connection.id ? "active" : ""}`} onClick={() => selectConnection(connection)}>
+      <span className={`provider-avatar${custom ? " custom" : ""}`}><Bot size={17} aria-hidden="true" /></span>
+      <span><strong>{connection.name}</strong><small>{status}</small></span>
+      <span className={`connection-dot ${connection.enabled && modelCount > 0 && (!isDefaultConnection || Boolean(routedModel?.available)) ? "online" : ""}`} />
+    </button>;
+  };
+
   const currentModelLabel = (capability: ModelCapability): string => {
     const state = capability === "primary" ? null : capabilityState(capability);
     const route = capability === "primary"
@@ -400,25 +423,11 @@ export function ModelSettingsPage(props: {
               <div className="provider-navigation-scroll">
                 {builtinConnections.length ? <section className="provider-navigation-group">
                   <h3>内置供应商</h3>
-                  {builtinConnections.map((connection) => {
-                    const modelCount = connection.models.filter((model) => model.available).length;
-                    return <button type="button" key={connection.id} className={`connection-item ${selectedId === connection.id ? "active" : ""}`} onClick={() => selectConnection(connection)}>
-                      <span className="provider-avatar"><Bot size={17} aria-hidden="true" /></span>
-                      <span><strong>{connection.name}</strong><small>{modelCount ? `${modelCount} 个模型 · ${connection.enabled ? "可用" : "已停用"}` : "无可用模型"}</small></span>
-                      <span className={`connection-dot ${connection.enabled && modelCount > 0 ? "online" : ""}`} />
-                    </button>;
-                  })}
+                  {builtinConnections.map((connection) => renderConnectionItem(connection))}
                 </section> : null}
                 {customConnections.length ? <section className="provider-navigation-group">
                   <h3>自定义供应商</h3>
-                  {customConnections.map((connection) => {
-                    const modelCount = connection.models.filter((model) => model.available).length;
-                    return <button type="button" key={connection.id} className={`connection-item ${selectedId === connection.id ? "active" : ""}`} onClick={() => selectConnection(connection)}>
-                      <span className="provider-avatar custom"><Bot size={17} aria-hidden="true" /></span>
-                      <span><strong>{connection.name}</strong><small>{modelCount ? `${modelCount} 个模型 · ${connection.enabled ? "可用" : "已停用"}` : "无可用模型"}</small></span>
-                      <span className={`connection-dot ${connection.enabled && modelCount > 0 ? "online" : ""}`} />
-                    </button>;
-                  })}
+                  {customConnections.map((connection) => renderConnectionItem(connection, true))}
                 </section> : null}
               </div>
               <button type="button" className="catalog-update" disabled={Boolean(busy)} onClick={() => run("catalog", async () => {

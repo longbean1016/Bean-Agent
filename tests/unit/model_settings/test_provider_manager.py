@@ -1,3 +1,4 @@
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -379,4 +380,28 @@ async def test_anthropic_messages_protocol_is_frozen_from_model_profile(tmp_path
 
     assert lease.provider.wire_api == "anthropic_messages"
     await manager.release(lease)
+    await manager.close()
+
+@pytest.mark.asyncio
+async def test_reasoning_probe_respects_model_output_limit(tmp_path: Path) -> None:
+    store, settings, manager, connection, profile = setup(tmp_path)
+    store.save_model(replace(profile, max_output_tokens=1000))
+    frozen = manager.freeze(
+        settings, session_key="web:s", requested=ModelRoute("one", "reasoner", "high")
+    )
+    calls = []
+
+    class Provider:
+        async def chat(self, messages, tools=None, **kwargs):
+            calls.append(kwargs)
+            return type("Response", (), {"thinking": None})()
+
+        async def close(self):
+            return None
+
+    manager._providers[frozen.provider_key] = Provider()
+    await manager.test_model(settings, ModelRoute("one", "reasoner", "high"))
+
+    assert calls[0]["max_tokens"] == 1000
+    assert calls[0]["disable_thinking"] is True
     await manager.close()
