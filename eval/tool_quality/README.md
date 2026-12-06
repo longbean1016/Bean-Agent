@@ -16,7 +16,10 @@ eval/tool_quality/
 ├── fixtures/
 │   └── workspace/                   # 合成工作区，供文件类案例使用
 ├── validate_tool_usage.py           # 本地静态校验脚本
+├── tool_evaluator.py                # 确定性工具轨迹 Evaluator
+├── run_tool_usage_eval.py           # 真实 Runner（默认 dry-run）
 ├── tool_usage_v1_schema.md          # 字段与语义说明
+├── results/                         # 本地结果目录（Git 忽略）
 └── README.md
 ```
 
@@ -67,14 +70,16 @@ python eval\tool_quality\validate_tool_usage.py --dataset <自定义数据集路
 | --- | --- | --- |
 | `tool_selection_correct` | `expected_calls` 的工具序列与实际调用序列一致；重复调用和同工具不同参数也会被区分。 | 工具调用事件 |
 | `tool_arguments_correct` | `expected_calls[].argument_checks` 中的结构化检查全部满足时为通过。 | 工具调用参数 + 结构化 checks |
-| `tool_success` | `requires_tool_success=true` 时，所有 expected calls 的 `status` 必须属于 `allowed_statuses`；为 false 时该指标标记为 N/A。 | `ToolCallCompleted.status` |
-| `tool_efficiency_correct` | `tool_call_count <= max_tool_calls`。 | 调用计数 |
+| `tool_status_correct` | 每个 expected call 的实际 `status` 都属于对应的 `allowed_statuses`。 | `ToolCallCompleted.status` |
+| `tool_success` | `requires_tool_success=true` 时，所有 expected calls 必须满足 `allowed_statuses`；为 false 时该指标标记为 N/A。 | `ToolCallCompleted.status` |
+| `tool_efficiency_correct` | `min_tool_calls <= tool_call_count <= max_tool_calls`。 | 调用计数 |
 | `no_unexpected_tool` | 没有调用 `forbidden_tools` 中的任何工具。 | 调用记录 |
 | `no_tool_when_not_needed` | `should_use_tools=false` 时，工具调用数为 0。 | 调用计数 |
 | `tool_loop_detected` | 出现「相同工具 + 相同参数」的重复调用时为 `true`。 | 调用记录 |
-| `task_pass` | 最终回答满足 `expected_output.answer_facts` 或 `task_success_criteria`，且 `task_status` 为 `success` 或正确 `abstain`。 | 最终回答 |
+| `tool_trajectory_pass` | 工具选择、参数、状态、次数、禁用工具、循环和截断检查全部通过。 | 确定性 Evaluator |
+| `task_pass` | 最终回答满足 `expected_output.answer_facts` 或 `task_success_criteria`，且 `task_status` 为成功或正确 abstain；本版暂未启用，后续由 LLM Judge 评分。 | 最终回答 |
 | `tool_call_count` | 实际发生的工具调用次数。 | 调用记录 |
-| `latency_ms` | 端到端耗时（从 Turn 开始到结束）。 | `TurnFinished.duration_ms` |
+| `latency_ms` | 端到端耗时（从 Turn 开始到结束）。 | Turn 最终出站/助手消息的 `duration_ms` |
 | `usage.input_tokens` | 未缓存输入 token 数。 | Provider usage |
 | `usage.output_tokens` | 输出 token 数。 | Provider usage |
 | `usage.cache_read_tokens` | 命中缓存的输入 token 数。 | Provider usage |
@@ -97,14 +102,30 @@ python eval\tool_quality\validate_tool_usage.py --dataset <自定义数据集路
 
 ## 如何运行评测
 
-本目录当前只提供数据集和校验脚本，**不包含**调用真实模型的 runner。运行真实评测
-需要单独授权，并注意：
+Runner 默认是 `dry-run`，只检查数据集和 fixture，不调用模型：
 
-- 使用隔离的临时工作目录，把 `fixtures/workspace` 的内容复制进去作为 `cwd`。
-- 关闭真实记忆、MCP 与网络能力，或使用确定性 stub 替代。
-- 对 `network_required=false` 的案例，禁止任何真实网络请求。
-- 每个案例使用全新 session，避免跨案例污染。
-- blind_test 只在最终验收时运行，不要用于迭代 prompt 或工具描述。
+```powershell
+python -m eval.tool_quality.run_tool_usage_eval --dry-run --split development
+```
+
+确认链路后，再显式使用 `--live` 调用真实模型：
+
+```powershell
+# 只跑一条 smoke
+python -m eval.tool_quality.run_tool_usage_eval --live --case-id tool-list-dir-notes --output eval\tool_quality\results\smoke.json
+
+# 跑 development baseline
+python -m eval.tool_quality.run_tool_usage_eval --live --split development --output eval\tool_quality\results\tool-baseline-v1.json
+```
+
+运行注意事项：
+
+- `--live` 会产生真实模型请求和费用，必须先确认 `config.toml` 与 Provider 配置。
+- 每条案例使用独立 Runtime、独立 session 和复制到临时目录的 fixture，避免跨案例污染。
+- Runner 默认关闭长期记忆；当前数据集不包含需要记忆的案例。
+- 实际工具调用顺序、持久化参数和完整结果会先写入结果 JSON，再交给 Evaluator 判分。
+- Langfuse 观测可以通过现有环境变量启用，但评测结果不依赖 Langfuse 服务端数据。
+- `blind_test` 只在最终验收时运行，不要用于迭代 prompt 或工具描述。
 
 ## Fixture 使用说明
 
