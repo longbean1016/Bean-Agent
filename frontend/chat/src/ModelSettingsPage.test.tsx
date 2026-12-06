@@ -152,14 +152,19 @@ it("明确显示密钥状态并反馈模型列表和所选模型测试结果", a
   expect(screen.queryByText("sk-company-complete-key")).not.toBeInTheDocument();
   expect(screen.getByText("上下文 128K")).toBeVisible();
 
-  fireEvent.click(screen.getByRole("button", { name: "测试模型列表" }));
-  expect(await screen.findByText(/模型列表可用，共返回 3 个模型/)).toBeVisible();
+  expect(screen.getByRole("button", { name: "获取模型" })).toBeVisible();
+  expect(screen.queryByRole("button", { name: "测试模型列表" })).not.toBeInTheDocument();
 
   fireEvent.click(screen.getByRole("button", { name: "测试所选模型" }));
   await waitFor(() => expect(screen.getByText(/公司 API \/ Model A.*调用成功/)).toBeVisible());
 });
 
-it("默认适配器使用主题化选择器并保持受控值同步", () => {
+it("适配器由系统解析且连接启用开关位于标题区", async () => {
+  let savedBody: Record<string, unknown> | undefined;
+  vi.stubGlobal("fetch", vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+    savedBody = JSON.parse(String(init?.body));
+    return { ok: true, json: async () => ({ ...settings.connections[0] }) } as Response;
+  }));
   render(<ModelSettingsPage
     settings={settings}
     onBack={vi.fn()}
@@ -167,18 +172,29 @@ it("默认适配器使用主题化选择器并保持受控值同步", () => {
     onDefaultRoute={vi.fn()}
   />);
 
-  const trigger = screen.getByRole("button", { name: "默认适配器：通用 OpenAI" });
-  expect(trigger).toHaveAttribute("aria-expanded", "false");
-  expect(screen.queryByRole("combobox", { name: "默认适配器" })).not.toBeInTheDocument();
+  expect(screen.queryByText("默认适配器")).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: /默认适配器：/ })).not.toBeInTheDocument();
+  const enabled = screen.getByRole("switch", { name: "启用连接" });
+  expect(enabled).toBeChecked();
+  expect(enabled.closest(".connection-editor-header")).not.toBeNull();
+  fireEvent.click(enabled);
+  fireEvent.click(screen.getByRole("button", { name: "保存连接" }));
 
-  fireEvent.click(trigger);
-  expect(trigger).toHaveAttribute("aria-expanded", "true");
-  expect(screen.getByRole("listbox", { name: "默认适配器选项" })).toBeVisible();
-  expect(screen.getByRole("option", { name: "通用 OpenAI" })).toHaveAttribute("aria-selected", "true");
+  await waitFor(() => expect(savedBody).toMatchObject({ enabled: false }));
+  expect(savedBody).not.toHaveProperty("default_adapter");
+});
 
-  fireEvent.click(screen.getByRole("option", { name: "DeepSeek" }));
-  expect(screen.getByRole("button", { name: "默认适配器：DeepSeek" })).toHaveAttribute("aria-expanded", "false");
-  expect(screen.queryByRole("listbox", { name: "默认适配器选项" })).not.toBeInTheDocument();
+it("模型能力编辑器不再暴露适配器选择", async () => {
+  render(<ModelSettingsPage
+    settings={settings}
+    onBack={vi.fn()}
+    onRefresh={vi.fn(async () => settings)}
+    onDefaultRoute={vi.fn()}
+  />);
+
+  fireEvent.click(await screen.findByRole("button", { name: /Model Amodel-a/ }));
+  expect(screen.queryByText("模型适配器")).not.toBeInTheDocument();
+  expect(screen.getByText("连接 Wire API")).toBeVisible();
 });
 
 it("Embedding 与视觉入口默认跟随主模型，独立模式隐藏手动适配器并支持能力测试", async () => {
@@ -214,7 +230,7 @@ it("Embedding 与视觉入口默认跟随主模型，独立模式隐藏手动适
   fireEvent.click(screen.getByRole("button", { name: /Embedding 模型/ }));
   expect(screen.getByRole("radio", { name: "跟随主模型" })).toBeChecked();
   expect(screen.queryByText("默认适配器")).not.toBeInTheDocument();
-  expect(screen.getByText("使用 /embeddings 验证向量维度，无需手动配置适配器")).toBeVisible();
+  expect(screen.getByText("使用 /embeddings 验证向量维度，适配器由系统自动选择")).toBeVisible();
 
   fireEvent.click(screen.getByRole("radio", { name: "独立连接" }));
   expect(screen.getByText("独立模式复用连接列表中的连接；需要不同 URL 或密钥时，请先在左侧新增连接。")).toBeVisible();
@@ -840,7 +856,6 @@ it("从内置模板新增连接并预填接入配置", async () => {
 
   expect(screen.getByPlaceholderText("例如：DeepSeek 官方")).toHaveValue("DeepSeek");
   expect(screen.getByPlaceholderText("https://api.example.com/v1")).toHaveValue("https://api.deepseek.com/v1");
-  expect(screen.getByRole("button", { name: "默认适配器：DeepSeek" })).toBeVisible();
   expect(screen.getByRole("button", { name: "默认 Wire API：Chat Completions" })).toBeVisible();
   expect(screen.getByText("将预置 2 个内置模型")).toBeVisible();
 
@@ -849,10 +864,10 @@ it("从内置模板新增连接并预填接入配置", async () => {
   await waitFor(() => expect(savedBody).toMatchObject({
     name: "DeepSeek",
     base_url: "https://api.deepseek.com/v1",
-    default_adapter: "deepseek",
     wire_api: "chat_completions",
     template_id: "deepseek",
   }));
+  expect(savedBody).not.toHaveProperty("default_adapter");
   expect(savedBody).not.toHaveProperty("builtin_model_ids");
 });
 

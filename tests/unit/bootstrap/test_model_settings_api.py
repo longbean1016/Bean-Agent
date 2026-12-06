@@ -137,13 +137,13 @@ def test_settings_api_manages_connection_manual_model_and_default_route(tmp_path
         assert conflict.status_code == 409
 
 
-def test_settings_api_validates_url_and_adapter(tmp_path: Path) -> None:
+def test_settings_api_validates_url_and_wire_api_without_user_adapter_input(tmp_path: Path) -> None:
     test_client, _runtime = client(tmp_path)
     with test_client:
         invalid_url = test_client.post("/api/settings/connections", json={
             "name": "bad", "base_url": "file:///tmp/model", "api_key": "secret",
         })
-        invalid_adapter = test_client.post("/api/settings/connections", json={
+        ignored_adapter = test_client.post("/api/settings/connections", json={
             "name": "bad", "base_url": "https://example.com/v1", "api_key": "secret",
             "default_adapter": "arbitrary",
         })
@@ -156,7 +156,8 @@ def test_settings_api_validates_url_and_adapter(tmp_path: Path) -> None:
             "wire_api": "",
         })
     assert invalid_url.status_code == 400
-    assert invalid_adapter.status_code == 400
+    assert ignored_adapter.status_code == 201
+    assert ignored_adapter.json()["default_adapter"] == "generic_openai"
     assert invalid_wire_api.status_code == 400
     assert blank_wire_api.status_code == 400
 

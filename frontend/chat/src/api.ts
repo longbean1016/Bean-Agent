@@ -645,9 +645,6 @@ export async function deleteModelConnection(id: string): Promise<void> {
   if (!response.ok) throw new Error("无法删除连接");
 }
 
-export async function testModelConnection(id: string): Promise<{ ok: boolean; connection_id: string; connection_name: string; model_count: number }> {
-  return settingsRequest(`/api/settings/connections/${encodeURIComponent(id)}/test`, { method: "POST" });
-}
 
 export async function refreshConnectionModels(id: string): Promise<{ items: ModelProfile[]; catalog_warning?: string | null }> {
   return settingsRequest(`/api/settings/connections/${encodeURIComponent(id)}/models/refresh`, { method: "POST" });

@@ -1,5 +1,5 @@
 import * as Dialog from "@radix-ui/react-dialog";
-import { ArrowLeft, Bot, BrainCircuit, Check, CircleCheck, Eye, EyeOff, Image, KeyRound, ListChecks, Play, Plus, RefreshCw, Search, Settings, Trash2, TriangleAlert } from "lucide-react";
+import { ArrowLeft, Bot, BrainCircuit, Check, CircleCheck, Eye, EyeOff, Image, KeyRound, Play, Plus, RefreshCw, Search, Settings, Trash2, TriangleAlert } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import {
@@ -11,23 +11,21 @@ import {
   saveCapabilityRoute,
   saveDefaultModelRoute,
   testCapability,
-  testModelConnection,
   testConnectionModel,
   updateModelConnection,
   updateModelProfile,
 } from "./api";
 import { ConnectionTemplatePickerDialog } from "./ConnectionTemplatePickerDialog";
-import { ModelAdapterSelect } from "./ModelAdapterSelect";
 import { isSelectableModel } from "./modelAvailability";
 import { ModelProfileEditorDialog } from "./ModelProfileEditorDialog";
 import { WireApiSelect, wireApiLabel } from "./WireApiSelect";
-import type { CapabilityRouteMode, ModelAdapterId, ModelCapability, ModelConnection, ModelProfile, ModelRoute, ModelSettingsPayload, ModelWireApi, ProviderTemplate } from "./types";
+import type { CapabilityRouteMode, ModelCapability, ModelConnection, ModelProfile, ModelRoute, ModelSettingsPayload, ModelWireApi, ProviderTemplate } from "./types";
 import { normalizeReasoningEffortForModel, reasoningOptionsForModel, reasoningStatusForModel } from "./reasoning";
 import { providerMark } from "./providerPresentation";
 
 type ConnectionDraft = {
   name: string; provider: string; base_url: string; api_key: string;
-  enabled: boolean; default_adapter: ModelAdapterId; wire_api: ModelWireApi;
+  enabled: boolean; wire_api: ModelWireApi;
   template_id: string;
 };
 
@@ -38,8 +36,7 @@ type SettingsToast = {
 
 const EMPTY_DRAFT: ConnectionDraft = {
   name: "", provider: "", base_url: "", api_key: "", enabled: true,
-  default_adapter: "generic_openai", wire_api: "chat_completions",
-  template_id: "",
+  wire_api: "chat_completions", template_id: "",
 };
 
 type ConfigurableCapability = Exclude<ModelCapability, "primary">;
@@ -269,7 +266,6 @@ export function ModelSettingsPage(props: {
       base_url: connection.base_url,
       api_key: "",
       enabled: connection.enabled,
-      default_adapter: connection.default_adapter,
       wire_api: connection.wire_api ?? "chat_completions",
       template_id: connection.template_id ?? "",
     } : EMPTY_DRAFT);
@@ -483,12 +479,24 @@ export function ModelSettingsPage(props: {
                   <div>
                     <span className="connection-editor-title">
                       <strong>{selected?.name || "新增连接"}</strong>
-                      {selected ? <small className={selected.enabled ? "enabled" : "disabled"}><i />{selected.enabled ? "连接已启用" : "连接已停用"}</small> : null}
+                      {selected ? <small className={draft.enabled ? "enabled" : "disabled"}><i />{draft.enabled ? "连接已启用" : "连接已停用"}</small> : null}
                     </span>
                     <p>{selected ? `${selected.provider || "自定义供应商"} · ${wireApiLabel(selected.wire_api ?? "chat_completions")} · ${availableModels.length} 个可用模型` : "选择模板或配置自定义接入"}</p>
                   </div>
                 </div>
                 <div className="connection-editor-actions">
+                  <label className="connection-enable-switch" title={draft.enabled ? "停用连接" : "启用连接"}>
+                    <input
+                      type="checkbox"
+                      role="switch"
+                      aria-label="启用连接"
+                      disabled={!connectionEditable || Boolean(busy)}
+                      checked={draft.enabled}
+                      onChange={(event) => setDraft({ ...draft, enabled: event.target.checked })}
+                    />
+                    <span className="connection-enable-track" aria-hidden="true"><i /></span>
+                    <span>{draft.enabled ? "已启用" : "已停用"}</span>
+                  </label>
                   {selected && connectionEditable ? <button type="button" className="danger-text" disabled={Boolean(busy)} onClick={() => setDeleteConfirmationOpen(true)}><Trash2 size={15} />删除</button> : null}
                   <button type="button" className="primary-action" disabled={Boolean(busy) || !connectionEditable} title={!connectionEditable ? "跟随主模型时请切换到独立连接" : ""} onClick={() => void saveConnection()}><Check size={15} />{busy === "save" ? "保存中" : "保存连接"}</button>
                 </div>
@@ -527,8 +535,7 @@ export function ModelSettingsPage(props: {
                   </span> : null}
                   <input disabled={!connectionEditable} type="password" autoComplete="new-password" value={draft.api_key} onChange={(e) => setDraft({ ...draft, api_key: e.target.value })} placeholder={selected?.has_api_key ? "输入新值可替换当前密钥" : "输入 API Key"} />
                 </label>
-                {activeCapability === "primary" ? <div className="model-adapter-field"><span>默认适配器</span><ModelAdapterSelect value={draft.default_adapter} disabled={!connectionEditable} ariaLabel="默认适配器" onChange={(defaultAdapter) => setDraft({ ...draft, default_adapter: defaultAdapter })} /></div> : <div className="capability-auto-adapter"><span>调用方式</span><strong>直接调用对应接口</strong><small>{activeCapability === "embedding" ? "使用 /embeddings 验证向量维度" : "使用图片输入验证视觉响应"}，无需手动配置适配器</small></div>}
-                <label className="connection-enabled"><input disabled={!connectionEditable} type="checkbox" checked={draft.enabled} onChange={(e) => setDraft({ ...draft, enabled: e.target.checked })} /><span>启用连接</span></label>
+                {activeCapability !== "primary" ? <div className="capability-auto-adapter wide"><span>调用方式</span><strong>直接调用对应接口</strong><small>{activeCapability === "embedding" ? "使用 /embeddings 验证向量维度" : "使用图片输入验证视觉响应"}，适配器由系统自动选择</small></div> : null}
               </div>
               {pendingTemplate ? <div className="builtin-model-preview">
                 <div><strong>将预置 {pendingTemplate.models.length} 个内置模型</strong><span>配置 revision {props.settings.provider_config?.revision ?? 0}；后续模板更新会自动同步。</span></div>
@@ -544,10 +551,6 @@ export function ModelSettingsPage(props: {
                     const result = await refreshConnectionModels(selected.id); await props.onRefresh();
                     setNotice(`连接“${selected.name}”已获取 ${result.items.filter((item) => item.available).length} 个模型${result.catalog_warning ? "，公共资料库暂不可用" : ""}`);
                   })}><RefreshCw size={15} />{busy === "refresh" ? "获取中" : "获取模型"}</button>
-                  <button disabled={Boolean(busy)} onClick={() => run("test-list", async () => {
-                    const result = await testModelConnection(selected.id);
-                    setNotice(`连接“${result.connection_name}”的模型列表可用，共返回 ${result.model_count} 个模型`);
-                  })}><ListChecks size={15} />{busy === "test-list" ? "测试中" : "测试模型列表"}</button>
                   {activeCapability === "primary" ? <button disabled={Boolean(busy) || !testModel} onClick={() => run("test-model", async () => {
                     if (!testModel) return;
                     const result = await testConnectionModel(selected.id, testModel.model_id, testEffort);
@@ -630,7 +633,6 @@ export function ModelSettingsPage(props: {
             base_url: template.base_url,
             api_key: "",
             enabled: true,
-            default_adapter: template.default_adapter,
             wire_api: template.wire_api,
             template_id: template.template_id,
           } : EMPTY_DRAFT);
