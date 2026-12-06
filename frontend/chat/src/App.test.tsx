@@ -131,35 +131,33 @@ it("按连接选择同名模型并把路由加入发送帧", async () => {
 
   await screen.findByRole("button", { name: "上下文容量 32K" });
   fireEvent.click(screen.getByRole("button", { name: "模型与推理：同名模型" }));
-  expect(screen.queryByRole("menuitem", { name: /选择推理等级/ })).not.toBeInTheDocument();
-  fireEvent.click(screen.getByRole("menuitem", { name: "选择模型，当前 同名模型" }));
+  expect(screen.getByPlaceholderText("搜索模型")).toBeVisible();
+  expect(screen.queryByRole("button", { name: /选择推理等级/ })).not.toBeInTheDocument();
   fireEvent.change(screen.getByPlaceholderText("搜索模型"), { target: { value: "连接二" } });
   expect(screen.queryByRole("button", { name: "连接一 / 同名模型 · 32K" })).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "连接二 / 同名模型 · 128K" }));
   expect(await screen.findByRole("button", { name: "上下文容量 128K" })).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "模型与推理：同名模型 模型默认" }));
-  fireEvent.click(screen.getByRole("menuitem", { name: "选择推理等级，当前 模型默认" }));
+  fireEvent.click(screen.getByRole("button", { name: "选择推理等级，当前 模型默认" }));
   expect(screen.getByRole("button", { name: "模型默认" })).toBeVisible();
   expect(screen.getByRole("button", { name: "最高" })).toBeVisible();
   expect(screen.queryByRole("button", { name: "默认" })).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "高" }));
   expect(screen.getByRole("button", { name: "模型与推理：同名模型 高" })).toBeVisible();
 fireEvent.click(screen.getByRole("button", { name: "模型与推理：同名模型 高" }));
-  fireEvent.click(screen.getByRole("menuitem", { name: "选择推理等级，当前 高" }));
+  fireEvent.click(screen.getByRole("button", { name: "选择推理等级，当前 高" }));
   fireEvent.click(screen.getByRole("button", { name: "模型默认" }));
   expect(screen.getByRole("button", { name: "模型与推理：同名模型 模型默认" })).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "模型与推理：同名模型 模型默认" }));
-  fireEvent.click(screen.getByRole("menuitem", { name: "选择推理等级，当前 模型默认" }));
+  fireEvent.click(screen.getByRole("button", { name: "选择推理等级，当前 模型默认" }));
   fireEvent.click(screen.getByRole("button", { name: "高" }));
   fireEvent.click(screen.getByRole("button", { name: "模型与推理：同名模型 高" }));
-  fireEvent.click(screen.getByRole("menuitem", { name: "选择模型，当前 同名模型" }));
   fireEvent.click(screen.getByRole("button", { name: "连接二 / 限制模型 · 64K" }));
   expect(screen.getByRole("button", { name: "模型与推理：限制模型 模型默认" })).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "模型与推理：限制模型 模型默认" }));
-  fireEvent.click(screen.getByRole("menuitem", { name: "选择模型，当前 限制模型" }));
   fireEvent.click(screen.getByRole("button", { name: "连接二 / 同名模型 · 128K" }));
   fireEvent.click(screen.getByRole("button", { name: "模型与推理：同名模型 模型默认" }));
-  fireEvent.click(screen.getByRole("menuitem", { name: "选择推理等级，当前 模型默认" }));
+  fireEvent.click(screen.getByRole("button", { name: "选择推理等级，当前 模型默认" }));
   fireEvent.click(screen.getByRole("button", { name: "高" }));
   fireEvent.change(screen.getByPlaceholderText("输入消息，或附加文本与图片"), { target: { value: "route test" } });
   fireEvent.click(screen.getByRole("button", { name: "发送" }));
@@ -169,6 +167,60 @@ fireEvent.click(screen.getByRole("button", { name: "模型与推理：同名模�
     expect(frame?.model_route).toEqual({ connection_id: "second", model_id: "same", reasoning_effort: "high" });
   });
   expect(screen.getByRole("button", { name: "设置" })).toBeVisible();
+});
+
+it("开关型思考模型会直接提供开启入口", async () => {
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url === "/api/settings") return { ok: true, json: async () => ({
+      routing_required: true,
+      default_route: { connection_id: "toggle-connection", model_id: "toggle-model" },
+      catalog: {},
+      connections: [{
+        id: "toggle-connection",
+        name: "DeepSeek",
+        provider: "deepseek",
+        base_url: "https://api.deepseek.com/v1",
+        has_api_key: true,
+        enabled: true,
+        default_adapter: "deepseek",
+        revision: 1,
+        created_at: "",
+        updated_at: "",
+        models: [{
+          connection_id: "toggle-connection",
+          model_id: "toggle-model",
+          display_name: "DeepSeek V4.1 Flash",
+          context_window: 1_000_000,
+          max_output_tokens: 384_000,
+          supports_tools: true,
+          supports_vision: true,
+          supports_reasoning: true,
+          reasoning_options: ["none", "enabled"],
+          adapter: "deepseek",
+          metadata_source: "models.dev:deepseek",
+          metadata_updated_at: null,
+          user_overrides: {},
+          available: true,
+          revision: 1,
+          discovered_at: "",
+          capabilities_json: { reasoning: { mode: "toggle", native: ["none", "enabled"] } },
+        }],
+      }],
+    }) } as Response;
+    return { ok: true, json: async () => ({ items: [], total: 0 }) } as Response;
+  }));
+  render(<App />);
+
+  await screen.findByRole("button", { name: "上下文容量 1M" });
+  fireEvent.click(screen.getByRole("button", { name: "模型与推理：DeepSeek V4.1 Flash 模型默认" }));
+  expect(screen.getByPlaceholderText("搜索模型")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "选择推理等级，当前 模型默认" }));
+  expect(screen.getByText(/该模型只提供思考开关/)).toBeVisible();
+  expect(screen.getByRole("button", { name: "关闭" })).toBeVisible();
+  expect(screen.getByRole("button", { name: "开启" })).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "开启" }));
+  expect(screen.getByRole("button", { name: "模型与推理：DeepSeek V4.1 Flash 开启" })).toBeVisible();
 });
 
 it("从设置页设为默认时同步切换当前会话模型", async () => {

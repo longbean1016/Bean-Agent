@@ -26,6 +26,7 @@ import {
   Search,
   SendHorizontal,
   Settings,
+  SlidersHorizontal,
   Sun,
   Wrench,
   X,
@@ -2446,7 +2447,7 @@ function ModelRouteControl(props: {
   onChange: (route: ModelRoute) => void | Promise<void>;
 }) {
   const [open, setOpen] = useState(false);
-  const [view, setView] = useState<"overview" | "models" | "reasoning">("overview");
+  const [view, setView] = useState<"models" | "reasoning">("models");
   const [query, setQuery] = useState("");
   const rootRef = useRef<HTMLDivElement>(null);
   const enabled = useMemo(
@@ -2483,7 +2484,7 @@ function ModelRouteControl(props: {
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
-        if (view !== "overview") setView("overview");
+        if (view === "reasoning") setView("models");
         else setOpen(false);
       }
     };
@@ -2498,25 +2499,20 @@ function ModelRouteControl(props: {
   useEffect(() => {
     if (!props.disabled) return;
     setOpen(false);
-    setView("overview");
+    setView("models");
   }, [props.disabled]);
 
   if (!available.length) return null;
   const modelLabel = currentProfile?.display_name ?? props.route?.model_id ?? "选择模型";
   const close = () => {
     setOpen(false);
-    setView("overview");
+    setView("models");
     setQuery("");
   };
   const commitRoute = (route: ModelRoute) => {
     // 路由持久化失败由上层展示；这里吞掉拒绝，避免 UI 事件产生未处理 Promise。
     void Promise.resolve(props.onChange(route)).catch(() => undefined);
   };
-  const openView = (next: "models" | "reasoning") => {
-    setQuery("");
-    setView(next);
-  };
-
   return <div className={`model-route-control${open ? " open" : ""}`} ref={rootRef}>
     <button
       type="button"
@@ -2525,9 +2521,13 @@ function ModelRouteControl(props: {
       aria-expanded={open}
       disabled={props.disabled}
       onClick={() => {
-        setOpen((current) => !current);
-        setView("overview");
-        setQuery("");
+        setOpen((current) => {
+          if (!current) {
+            setView("models");
+            setQuery("");
+          }
+          return !current;
+        });
       }}
     >
       <strong>{modelLabel}</strong>
@@ -2535,17 +2535,21 @@ function ModelRouteControl(props: {
       <ChevronDown size={17} aria-hidden="true" />
     </button>
     {open ? <div className="model-route-popover" role="menu" aria-label="模型与推理设置">
-      {view === "overview" ? <div className="model-route-overview">
-        <button type="button" role="menuitem" aria-label={`选择模型，当前 ${modelLabel}`} onClick={() => openView("models")}>
-          <strong>模型</strong><span>{modelLabel}</span><ChevronRight size={18} aria-hidden="true" />
-        </button>
-        {efforts.length ? <button type="button" role="menuitem" aria-label={`选择推理等级，当前 ${selectedEffortLabel}`} onClick={() => openView("reasoning")}>
-          <strong>推理等级</strong><span>{selectedEffortLabel}</span><ChevronRight size={18} aria-hidden="true" />
-        </button> : null}
-      </div> : null}
       {view === "models" ? <div className="model-route-subview">
-        <header><button type="button" className="icon-button" aria-label="返回模型与推理设置" onClick={() => setView("overview")}><ChevronLeft size={18} /></button><strong>选择模型</strong></header>
-        <label className="model-route-search"><Search size={15} aria-hidden="true" /><span className="sr-only">搜索模型</span><input autoFocus type="search" placeholder="搜索模型" value={query} onChange={(event) => setQuery(event.target.value)} /></label>
+        <header className="model-route-panel-header">
+          <div><strong>选择模型</strong><small>{available.reduce((count, group) => count + group.models.length, 0)} 个可用模型</small></div>
+          <button type="button" className="icon-button" aria-label="关闭模型选择" onClick={close}><X size={18} /></button>
+        </header>
+        {efforts.length ? <button
+          type="button"
+          className="model-route-reasoning-shortcut"
+          aria-label={`选择推理等级，当前 ${selectedEffortLabel}`}
+          onClick={() => setView("reasoning")}
+        >
+          <span><SlidersHorizontal size={16} aria-hidden="true" /><strong>思考强度</strong></span>
+          <span>{selectedEffortLabel}<ChevronRight size={17} aria-hidden="true" /></span>
+        </button> : null}
+        <label className="model-route-search"><Search size={17} aria-hidden="true" /><span className="sr-only">搜索模型</span><input autoFocus type="search" placeholder="搜索模型" value={query} onChange={(event) => setQuery(event.target.value)} /></label>
         <div className="model-route-options">
           {filtered.map(({ connection, models }) => <section key={connection.id}>
             <h3>{connection.name}</h3>
@@ -2572,7 +2576,11 @@ function ModelRouteControl(props: {
         </div>
       </div> : null}
       {view === "reasoning" ? <div className="model-route-subview">
-        <header><button type="button" className="icon-button" aria-label="返回模型与推理设置" onClick={() => setView("overview")}><ChevronLeft size={18} /></button><strong>选择推理等级</strong></header>
+        <header className="model-route-panel-header">
+          <div className="model-route-back-title"><button type="button" className="icon-button" aria-label="返回模型列表" onClick={() => setView("models")}><ChevronLeft size={18} /></button><div><strong>思考强度</strong><small>{modelLabel}</small></div></div>
+          <button type="button" className="icon-button" aria-label="关闭模型选择" onClick={close}><X size={18} /></button>
+        </header>
+        {efforts.includes("enabled") && !efforts.some((effort) => !["none", "enabled"].includes(effort)) ? <p className="model-route-reasoning-hint">该模型只提供思考开关。选择“开启”会显式发送 thinking 参数。</p> : null}
         <div className="model-route-options reasoning-options">
           {([null, ...efforts] as Array<string | null>).map((effort) => {
             const selected = effort === null ? !selectedEffort : selectedEffort === effort;
