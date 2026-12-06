@@ -247,8 +247,19 @@ class ProviderManager:
             and context_window > 0
             and callable(estimate_context)
         ):
-            input_tokens = max(0, int(estimate_context(probe_messages, probe_tools) or 0))
-            probe_max_tokens = min(probe_max_tokens, max(1, context_window - input_tokens))
+            system_prompt = str(getattr(lease.provider, "system_prompt", "") or "")
+            estimate_messages = (
+                [{"role": "system", "content": system_prompt}, *probe_messages]
+                if system_prompt else probe_messages
+            )
+            input_tokens = max(
+                0,
+                int(estimate_context(estimate_messages, probe_tools) or 0),
+            )
+            remaining_tokens = context_window - input_tokens
+            if remaining_tokens <= 0:
+                raise ModelSettingsValidationError("模型上下文窗口不足以执行测试")
+            probe_max_tokens = min(probe_max_tokens, remaining_tokens)
         disable_thinking = kind != "reasoning" or not bool(frozen.reasoning_effort)
         if kind == "reasoning" and profile and profile.max_output_tokens:
             probe_max_tokens = min(probe_max_tokens, profile.max_output_tokens)

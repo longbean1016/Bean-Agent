@@ -2107,6 +2107,12 @@ class LLMProvider:
         return self._context_window
 
     @property
+    def system_prompt(self) -> str:
+        """返回每次请求都会注入的 Provider 级系统提示。"""
+
+        return self._system_prompt
+
+    @property
     def context_window_source(self) -> str:
         """返回上下文容量来源，供 gate 诊断和前端提示使用。"""
 
