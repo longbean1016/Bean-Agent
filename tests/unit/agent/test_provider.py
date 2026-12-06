@@ -1550,7 +1550,8 @@ async def test_anthropic_messages_retries_retryable_http_error() -> None:
     await client.aclose()
 
 @pytest.mark.asyncio
-async def test_anthropic_messages_stream_retries_before_first_event() -> None:
+@pytest.mark.parametrize("status_code", [429, 529])
+async def test_anthropic_messages_stream_retries_before_first_event(status_code: int) -> None:
     calls = 0
     sse = "".join([
         "event: message_start\n",
@@ -1567,7 +1568,7 @@ async def test_anthropic_messages_stream_retries_before_first_event() -> None:
         nonlocal calls
         calls += 1
         if calls == 1:
-            return httpx.Response(529, json={"error": {"message": "overloaded"}})
+            return httpx.Response(status_code, json={"error": {"message": "overloaded"}})
         return httpx.Response(200, content=sse.encode("utf-8"), headers={"content-type": "text/event-stream"})
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
@@ -1623,3 +1624,53 @@ async def test_anthropic_messages_stream_idle_timeout_is_normalized() -> None:
         )
 
     await client.aclose()
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_stream_error_event_is_not_retried() -> None:
+    calls = 0
+    sse = "".join([
+        "event: error\n",
+        "data: {\"type\":\"error\",\"error\":{\"message\":\"bad stream\"}}\n\n",
+    ])
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(200, content=sse.encode("utf-8"), headers={"content-type": "text/event-stream"})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = LLMProvider(
+        LLMConfig(api_key="secret", base_url="https://anthropic.example/v1", model="claude-test"),
+        wire_api="anthropic_messages",
+        max_retries=2,
+    )
+    provider._http_client = client
+
+    async def on_delta(_delta: dict[str, str]) -> None:
+        return None
+
+    with pytest.raises(WireProtocolError, match="bad stream"):
+        await provider.chat(
+            [{"role": "user", "content": "问题"}],
+            on_content_delta=on_delta,
+        )
+
+    assert calls == 1
+    await client.aclose()
+
+def test_anthropic_provider_does_not_create_openai_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = 0
+
+    def create_client(**_kwargs: Any) -> _Client:
+        nonlocal calls
+        calls += 1
+        return _Client()
+
+    monkeypatch.setattr("agent.provider.AsyncOpenAI", create_client)
+    provider = LLMProvider(
+        LLMConfig(api_key="secret", base_url="https://anthropic.example/v1", model="claude-test"),
+        wire_api="anthropic_messages",
+    )
+
+    assert calls == 0
+    assert provider._client is None

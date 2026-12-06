@@ -1953,7 +1953,7 @@ def supported_wire_apis() -> tuple[str, ...]:
 
 
 class LLMProvider:
-    """封装 OpenAI Chat Completions 兼容接口。
+    """封装多种 Wire API，并向 Agent 核心暴露统一调用边界。
 
     Provider 是 SDK 与业务之间的适配层：上游只使用 BeanAgent 自己的
     ``LLMResponse`` 和 ``ToolCall``，不直接依赖 OpenAI SDK 的对象类型。
@@ -1976,9 +1976,15 @@ class LLMProvider:
         """使用注入的配置创建客户端，不在模块内读取 TOML 或环境变量。"""
 
         normalized_base_url = _normalize_openai_base_url(config.base_url)
-        self._client = AsyncOpenAI(
-            api_key=config.api_key,
-            base_url=normalized_base_url,
+        self._wire_api = str(wire_api or "").strip()
+        # Anthropic 使用独立 HTTP transport，不应为它创建未使用的 OpenAI 客户端。
+        self._client: Any = (
+            None
+            if self._wire_api == AnthropicMessagesWireAdapter.protocol
+            else AsyncOpenAI(
+                api_key=config.api_key,
+                base_url=normalized_base_url,
+            )
         )
         self._base_url = normalized_base_url or ""
         self._provider_name = config.provider
@@ -2000,7 +2006,6 @@ class LLMProvider:
         self._api_key = config.api_key
         self._http_client: httpx.AsyncClient | None = None
         self._runtime_id_override = str(runtime_id or "")
-        self._wire_api = str(wire_api or "").strip()
         adapter_type = _WIRE_ADAPTERS.get(self._wire_api)
         self._wire_adapter: WireAPIAdapter | None = (
             adapter_type() if adapter_type is not None else None
@@ -2221,9 +2226,19 @@ class LLMProvider:
 
         if self._closed:
             return
-        await self._client.close()
+        errors: list[Exception] = []
+        if self._client is not None:
+            try:
+                await self._client.close()
+            except Exception as error:
+                errors.append(error)
         if self._http_client is not None:
-            await self._http_client.aclose()
+            try:
+                await self._http_client.aclose()
+            except Exception as error:
+                errors.append(error)
+        if errors:
+            raise errors[0]
         self._closed = True
 
 def _merge_leading_system_messages(
