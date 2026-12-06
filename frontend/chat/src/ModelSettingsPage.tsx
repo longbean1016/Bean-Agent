@@ -1,5 +1,5 @@
 import * as Dialog from "@radix-ui/react-dialog";
-import { ArrowLeft, Bot, BrainCircuit, Check, CircleCheck, Database, Eye, EyeOff, Image, KeyRound, ListChecks, Play, Plus, RefreshCw, Search, Settings, Trash2, TriangleAlert } from "lucide-react";
+import { ArrowLeft, Bot, BrainCircuit, Check, CircleCheck, Eye, EyeOff, Image, KeyRound, ListChecks, Play, Plus, RefreshCw, Search, Settings, Trash2, TriangleAlert } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import {
@@ -13,23 +13,22 @@ import {
   testCapability,
   testModelConnection,
   testConnectionModel,
-  updateModelCatalog,
   updateModelConnection,
   updateModelProfile,
 } from "./api";
 import { ConnectionTemplatePickerDialog } from "./ConnectionTemplatePickerDialog";
 import { ModelAdapterSelect } from "./ModelAdapterSelect";
+import { isSelectableModel } from "./modelAvailability";
 import { ModelProfileEditorDialog } from "./ModelProfileEditorDialog";
-import { WireApiSelect } from "./WireApiSelect";
-import { MODEL_CONNECTION_TEMPLATE_GROUPS, type ModelConnectionTemplate } from "./modelConnectionTemplates";
-import type { CapabilityRouteMode, ModelAdapterId, ModelCapability, ModelConnection, ModelProfile, ModelRoute, ModelSettingsPayload, ModelWireApi } from "./types";
+import { WireApiSelect, wireApiLabel } from "./WireApiSelect";
+import type { CapabilityRouteMode, ModelAdapterId, ModelCapability, ModelConnection, ModelProfile, ModelRoute, ModelSettingsPayload, ModelWireApi, ProviderTemplate } from "./types";
 import { normalizeReasoningEffortForModel, reasoningOptionsForModel, reasoningStatusForModel } from "./reasoning";
 import { providerMark } from "./providerPresentation";
 
 type ConnectionDraft = {
   name: string; provider: string; base_url: string; api_key: string;
   enabled: boolean; default_adapter: ModelAdapterId; wire_api: ModelWireApi;
-  builtin_model_ids: string[];
+  template_id: string;
 };
 
 type SettingsToast = {
@@ -40,7 +39,7 @@ type SettingsToast = {
 const EMPTY_DRAFT: ConnectionDraft = {
   name: "", provider: "", base_url: "", api_key: "", enabled: true,
   default_adapter: "generic_openai", wire_api: "chat_completions",
-  builtin_model_ids: [],
+  template_id: "",
 };
 
 type ConfigurableCapability = Exclude<ModelCapability, "primary">;
@@ -159,33 +158,44 @@ export function ModelSettingsPage(props: {
     return () => window.clearTimeout(timer);
   }, [notice, error]);
 
-  const builtinProviderIds = useMemo(
-    () => new Set(MODEL_CONNECTION_TEMPLATE_GROUPS.flatMap((group) => (
-      group.id === "common" ? group.templates.map((template) => template.provider) : []
-    ))),
-    [],
+  const providerTemplates = props.settings.provider_config?.templates ?? [];
+  const pendingTemplate = providerTemplates.find(
+    (template) => template.template_id === draft.template_id,
+  ) ?? null;
+  const builtinTemplateIds = useMemo(
+    () => new Set(providerTemplates.map((template) => template.template_id)),
+    [providerTemplates],
   );
   const builtinConnections = useMemo(
-    () => props.settings.connections.filter((connection) => builtinProviderIds.has(connection.provider)),
-    [builtinProviderIds, props.settings.connections],
+    () => props.settings.connections.filter((connection) => Boolean(
+      connection.template_id && builtinTemplateIds.has(connection.template_id),
+    )),
+    [builtinTemplateIds, props.settings.connections],
   );
   const customConnections = useMemo(
-    () => props.settings.connections.filter((connection) => !builtinProviderIds.has(connection.provider)),
-    [builtinProviderIds, props.settings.connections],
+    () => props.settings.connections.filter((connection) => !connection.template_id
+      || !builtinTemplateIds.has(connection.template_id)),
+    [builtinTemplateIds, props.settings.connections],
   );
   const selectableModels = useMemo(() => selected?.models ?? [], [selected]);
   const availableModels = useMemo(
-    () => selectableModels.filter((model) => model.available),
+    () => selectableModels.filter(isSelectableModel),
+    [selectableModels],
+  );
+  const visibleModels = useMemo(
+    () => selectableModels.filter((model) => (
+      model.source !== "builtin" || model.available
+    )),
     [selectableModels],
   );
   const filteredModels = useMemo(() => {
     const query = modelQuery.trim().toLocaleLowerCase();
-    if (!query) return selectableModels;
-    return selectableModels.filter((model) => (
+    if (!query) return visibleModels;
+    return visibleModels.filter((model) => (
       model.display_name.toLocaleLowerCase().includes(query)
       || model.model_id.toLocaleLowerCase().includes(query)
     ));
-  }, [modelQuery, selectableModels]);
+  }, [modelQuery, visibleModels]);
   const orderedModels = useMemo(() => {
     const pinnedModelId = effectiveCapabilityRoute?.connection_id === selected?.id
       ? effectiveCapabilityRoute?.model_id ?? ""
@@ -202,7 +212,7 @@ export function ModelSettingsPage(props: {
 
   const renderConnectionItem = (connection: ModelConnection, custom = false) => {
     const configuredModelCount = connection.models.length;
-    const availableModelCount = connection.models.filter((model) => model.available).length;
+    const availableModelCount = connection.models.filter(isSelectableModel).length;
     const modelSummary = configuredModelCount === availableModelCount
       ? `${configuredModelCount} 个模型`
       : `${availableModelCount} 可用 · ${configuredModelCount} 已配置`;
@@ -224,12 +234,12 @@ export function ModelSettingsPage(props: {
       status = configuredModelCount ? `${modelSummary} · 已停用` : "已停用 · 无可用模型";
     } else if (!availableModelCount) {
       status = configuredModelCount ? `无可用模型 · ${configuredModelCount} 个已配置` : "无可用模型";
-    } else if (isActiveRouteConnection && (!routedModel?.available || !reasoningValid)) {
+    } else if (isActiveRouteConnection && (!isSelectableModel(routedModel) || !reasoningValid)) {
       status = `${routeLabel}失效`;
     } else if (isActiveRouteConnection) {
       status = `${routeLabel} · ${modelSummary}`;
     }
-    const routeOnline = !isActiveRouteConnection || Boolean(routedModel?.available && reasoningValid);
+    const routeOnline = !isActiveRouteConnection || Boolean(isSelectableModel(routedModel) && reasoningValid);
     return <button type="button" key={connection.id} className={`connection-item ${selectedId === connection.id ? "active" : ""}`} onClick={() => selectConnection(connection)}>
       <span className={`provider-avatar${custom ? " custom" : ""}`} data-provider={connection.provider}>{providerMark(connection.provider, connection.name)}</span>
       <span><strong>{connection.name}</strong><small>{status}</small></span>
@@ -261,7 +271,7 @@ export function ModelSettingsPage(props: {
       enabled: connection.enabled,
       default_adapter: connection.default_adapter,
       wire_api: connection.wire_api ?? "chat_completions",
-      builtin_model_ids: [],
+      template_id: connection.template_id ?? "",
     } : EMPTY_DRAFT);
     setEditingModel(null);
     setAddingModel(false);
@@ -270,8 +280,8 @@ export function ModelSettingsPage(props: {
     const defaultModelId = preferredModelId
       ?? (defaultRoute && connection && defaultRoute.connection_id === connection.id ? defaultRoute.model_id : "");
     setTestModelId(connection?.models.find((model) => (
-      model.available && model.model_id === defaultModelId
-    ))?.model_id ?? connection?.models.find((model) => model.available)?.model_id ?? "");
+      isSelectableModel(model) && model.model_id === defaultModelId
+    ))?.model_id ?? connection?.models.find(isSelectableModel)?.model_id ?? "");
     setModelQuery("");
     setDeleteConfirmationOpen(false);
     setRevealedApiKey(null);
@@ -366,17 +376,13 @@ export function ModelSettingsPage(props: {
     const isIndependent = activeCapability !== "primary" && activeMode === "independent";
     const canUpdateSelected = Boolean(selected) && (!isIndependent || selected?.id === independentRoute?.connection_id);
     const creatingConnection = !canUpdateSelected;
-    if (creatingConnection && draft.builtin_model_ids.length) {
-      payload.builtin_model_ids = [...draft.builtin_model_ids];
-    } else {
-      delete payload.builtin_model_ids;
-    }
+    if (!creatingConnection) delete payload.template_id;
     // 独立能力只允许更新自己已绑定的连接；主连接或其他连接一律复制为新配置。
     const saved = canUpdateSelected
       ? await updateModelConnection(selected!.id, payload)
       : await createModelConnection(payload);
     const settings = await props.onRefresh();
-    const seededCount = creatingConnection ? draft.builtin_model_ids.length : 0;
+    const seededCount = creatingConnection ? pendingTemplate?.models.length ?? 0 : 0;
     selectConnection(settings.connections.find((item) => item.id === saved.id) ?? null);
     setNotice(
       creatingConnection
@@ -469,10 +475,6 @@ export function ModelSettingsPage(props: {
                   {customConnections.map((connection) => renderConnectionItem(connection, true))}
                 </section> : null}
               </div>
-              <button type="button" className="catalog-update" disabled={Boolean(busy)} onClick={() => run("catalog", async () => {
-                const result = await updateModelCatalog(); await props.onRefresh();
-                setNotice(`资料库已更新，共 ${result.models} 个模型`);
-              })}><Database size={15} />{busy === "catalog" ? "更新中" : "更新模型资料库"}</button>
             </aside>
             <section className="connection-editor">
               <header className="connection-editor-header">
@@ -483,7 +485,7 @@ export function ModelSettingsPage(props: {
                       <strong>{selected?.name || "新增连接"}</strong>
                       {selected ? <small className={selected.enabled ? "enabled" : "disabled"}><i />{selected.enabled ? "连接已启用" : "连接已停用"}</small> : null}
                     </span>
-                    <p>{selected ? `${selected.provider || "自定义供应商"} · ${selected.wire_api === "anthropic_messages" ? "Anthropic Messages" : selected.wire_api === "responses" ? "Responses" : "Chat Completions"} · ${availableModels.length} 个可用模型` : "选择模板或配置自定义接入"}</p>
+                    <p>{selected ? `${selected.provider || "自定义供应商"} · ${wireApiLabel(selected.wire_api ?? "chat_completions")} · ${availableModels.length} 个可用模型` : "选择模板或配置自定义接入"}</p>
                   </div>
                 </div>
                 <div className="connection-editor-actions">
@@ -511,9 +513,9 @@ export function ModelSettingsPage(props: {
                 </div>
               <div className="connection-form-grid">
                 <label><span>连接名称</span><input disabled={!connectionEditable} maxLength={80} value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} placeholder="例如：DeepSeek 官方" /></label>
-                <label><span>供应商 ID</span><input disabled={!connectionEditable} maxLength={80} value={draft.provider} onChange={(e) => setDraft({ ...draft, provider: e.target.value, builtin_model_ids: [] })} placeholder="如 deepseek、qwen、openai，可留空" /></label>
+                <label><span>供应商 ID</span><input disabled={!connectionEditable} maxLength={80} value={draft.provider} onChange={(e) => setDraft({ ...draft, provider: e.target.value })} placeholder="如 deepseek、qwen、openai，可留空" /></label>
                 <label className="wide"><span>Base URL</span><input disabled={!connectionEditable} value={draft.base_url} onChange={(e) => setDraft({ ...draft, base_url: e.target.value })} placeholder="https://api.example.com/v1" /></label>
-                <div className="model-adapter-field"><span>Wire API</span><WireApiSelect value={draft.wire_api} disabled={!connectionEditable} ariaLabel="默认 Wire API" onChange={(wire_api) => setDraft({ ...draft, wire_api, builtin_model_ids: [] })} /></div>
+                <div className="model-adapter-field"><span>Wire API</span><WireApiSelect value={draft.wire_api} disabled={!connectionEditable} ariaLabel="默认 Wire API" onChange={(wire_api) => setDraft({ ...draft, wire_api })} /></div>
                 <label className="wide api-key-field"><span className="field-label"><span>API Key</span>{selected ? <span className={`api-key-state ${selected.has_api_key ? "configured" : "missing"}`}>{selected.has_api_key ? <CircleCheck size={13} /> : <KeyRound size={13} />}{selected.has_api_key ? "已配置" : "未配置"}</span> : null}</span>
                   {selected?.has_api_key ? <span className="stored-api-key">
                     <code aria-label={revealedApiKey?.connectionId === selected.id ? "API Key 完整值" : "API Key 掩码"}>{revealedApiKey?.connectionId === selected.id ? revealedApiKey.value : maskedApiKeyPreview(selected.api_key_preview)}</code>
@@ -528,9 +530,9 @@ export function ModelSettingsPage(props: {
                 {activeCapability === "primary" ? <div className="model-adapter-field"><span>默认适配器</span><ModelAdapterSelect value={draft.default_adapter} disabled={!connectionEditable} ariaLabel="默认适配器" onChange={(defaultAdapter) => setDraft({ ...draft, default_adapter: defaultAdapter })} /></div> : <div className="capability-auto-adapter"><span>调用方式</span><strong>直接调用对应接口</strong><small>{activeCapability === "embedding" ? "使用 /embeddings 验证向量维度" : "使用图片输入验证视觉响应"}，无需手动配置适配器</small></div>}
                 <label className="connection-enabled"><input disabled={!connectionEditable} type="checkbox" checked={draft.enabled} onChange={(e) => setDraft({ ...draft, enabled: e.target.checked })} /><span>启用连接</span></label>
               </div>
-              {draft.builtin_model_ids.length ? <div className="builtin-model-preview">
-                <div><strong>将预置 {draft.builtin_model_ids.length} 个常用模型</strong><span>保存连接后直接出现在模型列表；之后仍可获取真实模型列表。</span></div>
-                <div>{draft.builtin_model_ids.slice(0, 4).map((modelId) => <code key={modelId}>{modelId}</code>)}{draft.builtin_model_ids.length > 4 ? <code>+{draft.builtin_model_ids.length - 4}</code> : null}</div>
+              {pendingTemplate ? <div className="builtin-model-preview">
+                <div><strong>将预置 {pendingTemplate.models.length} 个内置模型</strong><span>配置 revision {props.settings.provider_config?.revision ?? 0}；后续模板更新会自动同步。</span></div>
+                <div>{pendingTemplate.models.slice(0, 4).map((model) => <code key={model.model_id}>{model.model_id}</code>)}{pendingTemplate.models.length > 4 ? <code>+{pendingTemplate.models.length - 4}</code> : null}</div>
               </div> : null}
               </section>
               {selected ? <>
@@ -555,7 +557,7 @@ export function ModelSettingsPage(props: {
                 <div className="model-search-row">
                   <Search size={16} aria-hidden="true" />
                   <input type="search" aria-label="搜索当前连接的模型" value={modelQuery} onChange={(event) => setModelQuery(event.target.value)} placeholder="搜索模型名称或模型 ID" />
-                  <span>{filteredModels.length}/{selectableModels.length}</span>
+                  <span>{filteredModels.length}/{visibleModels.length}</span>
                 </div>
                 <div className="model-profile-list">
                   {orderedModels.length ? orderedModels.map((model) => {
@@ -574,14 +576,16 @@ export function ModelSettingsPage(props: {
                       <span className="model-capacity">上下文 {formatCapacity(model.context_window)}</span>
                       <span className="model-source" title={!model.available
                         ? "模型当前不可用，可编辑能力或重新获取模型列表"
+                        : model.enabled === false
+                          ? "模型已由模板或用户停用"
                         : model.supports_reasoning == null || (model.supports_reasoning && model.capability_confidence !== "high")
                           ? "模型资料标记支持思考，但尚未通过实际调用验证"
-                          : undefined}>{!model.available ? "不可用" : model.supports_reasoning
+                          : undefined}>{!model.available ? "不可用" : model.enabled === false ? "已停用" : model.supports_reasoning
                         ? reasoningStatusForModel(model)
                         : Object.prototype.hasOwnProperty.call(model.user_overrides, "context_window") ? "手动设置" : "思考关闭"}</span>
-                      <button className={isDefault ? "default-model active" : "default-model"} disabled={Boolean(busy) || !selected.enabled || !model.available || (activeCapability !== "primary" && activeMode !== "independent")} title={!selected.enabled ? "连接已停用，请先启用并保存" : !model.available ? "模型当前不可用，不能设为路由" : activeCapability !== "primary" && activeMode !== "independent" ? "跟随主模型时不能单独选择" : ""} onClick={() => void saveCapabilityModel(model)}>{isDefault ? (activeCapability === "primary" ? "默认" : "当前") : activeCapability === "primary" ? "设为默认" : "设为当前"}</button>
+                      <button className={isDefault ? "default-model active" : "default-model"} disabled={Boolean(busy) || !selected.enabled || !isSelectableModel(model) || (activeCapability !== "primary" && activeMode !== "independent")} title={!selected.enabled ? "连接已停用，请先启用并保存" : !model.available ? "模型当前不可用，不能设为路由" : model.enabled === false ? "模型已停用，不能设为路由" : activeCapability !== "primary" && activeMode !== "independent" ? "跟随主模型时不能单独选择" : ""} onClick={() => void saveCapabilityModel(model)}>{isDefault ? (activeCapability === "primary" ? "默认" : "当前") : activeCapability === "primary" ? "设为默认" : "设为当前"}</button>
                     </div>;
-                  }) : <p className="model-list-empty">{selectableModels.length ? "没有匹配的模型。" : "请先获取模型。"}</p>}
+                  }) : <p className="model-list-empty">{visibleModels.length ? "没有匹配的模型。" : "请先获取模型。"}</p>}
                 </div>
                 {addingModel && activeCapability === "primary" && selected ? <ModelProfileEditorDialog
                   mode="add"
@@ -617,17 +621,18 @@ export function ModelSettingsPage(props: {
       </div> : null}
       <ConnectionTemplatePickerDialog
         open={templatePickerOpen}
+        templates={providerTemplates}
         onClose={() => setTemplatePickerOpen(false)}
-        onSelect={(template: ModelConnectionTemplate | null) => {
+        onSelect={(template: ProviderTemplate | null) => {
           setDraft(template ? {
             name: template.name,
             provider: template.provider,
-            base_url: template.baseUrl,
+            base_url: template.base_url,
             api_key: "",
             enabled: true,
-            default_adapter: template.defaultAdapter,
-            wire_api: template.wireApi,
-            builtin_model_ids: [...template.builtinModels],
+            default_adapter: template.default_adapter,
+            wire_api: template.wire_api,
+            template_id: template.template_id,
           } : EMPTY_DRAFT);
           setTemplatePickerOpen(false);
         }}

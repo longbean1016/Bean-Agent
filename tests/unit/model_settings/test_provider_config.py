@@ -91,7 +91,7 @@ def test_provider_config_rejects_duplicate_models_and_invalid_protocol(tmp_path:
         ProviderConfigService(path).load()
 
 
-def test_provider_config_preserves_last_good_snapshot_on_reload_failure(tmp_path: Path) -> None:
+def test_provider_config_preserves_last_good_snapshot_on_reload_failure(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     path = write_config(tmp_path / "providers.json", {
         "schema_version": 1,
         "revision": 2,
@@ -109,3 +109,64 @@ def test_provider_config_preserves_last_good_snapshot_on_reload_failure(tmp_path
     path.write_text("not-json", encoding="utf-8")
 
     assert service.load().revision == 2
+    assert "供应商配置重新加载失败" in caplog.text
+
+
+def test_provider_config_rejects_invalid_base_url_and_schema_version(tmp_path: Path) -> None:
+    base = {
+        "schema_version": 1,
+        "revision": 1,
+        "templates": [{
+            "template_id": "one",
+            "name": "One",
+            "provider": "one",
+            "base_url": "not-a-url",
+            "wire_api": "chat_completions",
+            "models": [{"model_id": "m1", "display_name": "M1"}],
+        }],
+    }
+    with pytest.raises(ProviderConfigError, match="base_url"):
+        ProviderConfigService(write_config(tmp_path / "bad-url.json", base)).load()
+
+    unsupported = {**base, "schema_version": 2}
+    unsupported["templates"] = [{**base["templates"][0], "base_url": "https://one.example/v1"}]
+    with pytest.raises(ProviderConfigError, match="schema_version"):
+        ProviderConfigService(write_config(tmp_path / "bad-schema.json", unsupported)).load()
+
+
+
+def test_provider_config_requires_template_provider_identity(tmp_path: Path) -> None:
+    path = write_config(tmp_path / "providers.json", {
+        "schema_version": 1,
+        "revision": 1,
+        "templates": [{
+            "template_id": "one",
+            "name": "One",
+            "base_url": "https://one.example/v1",
+            "wire_api": "chat_completions",
+            "models": [{"model_id": "m1", "display_name": "M1"}],
+        }],
+    })
+
+    with pytest.raises(ProviderConfigError, match="provider"):
+        ProviderConfigService(path).load()
+
+
+def test_repository_provider_config_is_valid() -> None:
+    path = Path(__file__).resolve().parents[3] / "config" / "model-providers" / "builtin-providers.json"
+
+    config = ProviderConfigService(path).load()
+
+    assert config.revision >= 1
+    assert len(config.templates) >= 20
+    deepseek = config.template("deepseek")
+    assert deepseek is not None
+    assert deepseek.name == "DeepSeek"
+    assert [model.model_id for model in deepseek.builtin_models] == [
+        "deepseek-flash", "deepseek-v4-pro",
+    ]
+    assert deepseek.wire_api == "chat_completions"
+    capabilities = config.model_rule_values("deepseek-v4-pro")
+    assert capabilities["supports_reasoning"] is True
+    assert capabilities["reasoning_options"] == ("none", "low", "high", "max")
+    assert capabilities["supports_tools"] is True

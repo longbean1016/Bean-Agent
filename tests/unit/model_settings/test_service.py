@@ -2,9 +2,10 @@ from pathlib import Path
 
 import pytest
 
+from agent.provider import supported_wire_apis
 from model_settings.catalog import ModelCatalogService
 from model_settings.discovery import DiscoveredModel
-from model_settings.models import ModelRoute
+from model_settings.models import WIRE_APIS, ModelRoute
 from model_settings.secrets import MemorySecretStore
 from model_settings.service import ModelSettingsService, ModelSettingsValidationError
 from model_settings.store import ModelSettingsStore
@@ -65,64 +66,16 @@ async def test_model_list_test_does_not_replace_saved_models(tmp_path: Path) -> 
     assert settings.store.list_models(connection["id"]) == []
 
 
-def test_connection_creation_seeds_builtin_models(tmp_path: Path) -> None:
-    settings = service(tmp_path)
-    connection = settings.create_connection({
-        "name": "DeepSeek 官方",
-        "provider": "deepseek",
-        "base_url": "https://api.deepseek.com/v1",
-        "api_key": "top-secret",
-        "default_adapter": "deepseek",
-        "builtin_model_ids": ["deepseek-v4.1-flash", "deepseek-v4-pro"],
-    })
-
-    models = settings.store.list_models(connection["id"])
-
-    assert {model.model_id for model in models} == {
-        "deepseek-v4.1-flash",
-        "deepseek-v4-pro",
-    }
-    assert all(model.protocol == "chat_completions" for model in models)
-
-
-def test_connection_creation_rejects_invalid_builtin_model_ids(tmp_path: Path) -> None:
+def test_connection_creation_rejects_renderer_supplied_builtin_members(tmp_path: Path) -> None:
     settings = service(tmp_path)
 
-    with pytest.raises(ModelSettingsValidationError, match="内置模型列表无效"):
+    with pytest.raises(ModelSettingsValidationError, match="供应商模板"):
         settings.create_connection({
             "name": "连接",
             "base_url": "https://example.com/v1",
             "api_key": "top-secret",
-            "builtin_model_ids": "not-a-list",
+            "builtin_model_ids": ["deepseek-v4.1-flash"],
         })
-
-
-def test_connection_creation_rolls_back_when_builtin_model_save_fails(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    settings = service(tmp_path)
-    original_save_model = settings.store.save_model
-    calls = 0
-
-    def fail_second_model(profile):
-        nonlocal calls
-        calls += 1
-        if calls == 2:
-            raise RuntimeError("model write failed")
-        return original_save_model(profile)
-
-    monkeypatch.setattr(settings.store, "save_model", fail_second_model)
-
-    with pytest.raises(RuntimeError, match="model write failed"):
-        settings.create_connection({
-            "name": "DeepSeek 官方",
-            "base_url": "https://api.deepseek.com/v1",
-            "api_key": "top-secret",
-            "builtin_model_ids": ["deepseek-v4.1-flash", "deepseek-v4-pro"],
-        })
-
-    assert settings.store.list_connections() == []
-    assert settings._secrets._values == {}
 
 
 def test_route_rejects_unsupported_reasoning_effort(tmp_path: Path) -> None:
@@ -386,3 +339,6 @@ def test_connection_supports_anthropic_messages_and_model_inheritance(tmp_path: 
     profile = settings.store.get_model(connection["id"], "claude-test")
     assert profile is not None
     assert profile.protocol == "anthropic_messages"
+
+def test_wire_api_registry_matches_runtime_adapters() -> None:
+    assert set(WIRE_APIS) == set(supported_wire_apis())

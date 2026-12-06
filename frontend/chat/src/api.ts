@@ -541,6 +541,7 @@ export async function fetchModelSettings(): Promise<ModelSettingsPayload> {
   const payload = await settingsRequest<Partial<ModelSettingsPayload>>("/api/settings");
   return {
     connections: payload.connections ?? [],
+    provider_config: payload.provider_config ?? { schema_version: 1, revision: 0, templates: [] },
     default_route: payload.default_route ?? null,
     catalog: payload.catalog ?? {},
     routing_required: payload.routing_required ?? false,
@@ -690,8 +691,4 @@ export async function saveDefaultModelRoute(route: ModelRoute): Promise<ModelRou
     method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(route),
   });
   return payload.route;
-}
-
-export async function updateModelCatalog(): Promise<{ updated_at: string; providers: number; models: number }> {
-  return settingsRequest("/api/settings/catalog/update", { method: "POST" });
 }

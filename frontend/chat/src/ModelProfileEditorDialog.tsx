@@ -19,6 +19,7 @@ export type ModelProfileUpdate = {
   protocol?: ModelWireApi;
   inherit_protocol?: boolean;
   capabilities_json: Record<string, unknown>;
+  enabled: boolean;
 };
 
 function asWireApi(value: string | undefined): ModelWireApi {
@@ -100,6 +101,7 @@ export function ModelProfileEditorDialog(props: {
   const capabilitiesId = useId();
   const [modelIdentifier, setModelIdentifier] = useState(props.model.model_id);
   const [displayName, setDisplayName] = useState(props.model.display_name);
+  const [enabled, setEnabled] = useState(props.model.enabled !== false);
   const [contextWindow, setContextWindow] = useState(
     props.model.context_window ? String(props.model.context_window) : "",
   );
@@ -171,6 +173,7 @@ export function ModelProfileEditorDialog(props: {
         supports_reasoning: supportsReasoning,
         reasoning_options: supportsReasoning === false ? [] : reasoningOptions,
         adapter,
+        enabled,
         ...(overrideProtocol ? { protocol: wireApi } : { inherit_protocol: true }),
         capabilities_json: parsedCapabilities as Record<string, unknown>,
       });
@@ -194,6 +197,7 @@ export function ModelProfileEditorDialog(props: {
           <h3 className="model-capability-section-title">基础信息</h3>
           <label htmlFor={modelId}><span>模型 ID</span><input id={modelId} value={modelIdentifier} readOnly={props.mode !== "add"} onChange={(event) => setModelIdentifier(event.target.value)} /></label>
           <label htmlFor={displayNameId}><span>显示名称</span><input id={displayNameId} value={displayName} onChange={(event) => setDisplayName(event.target.value)} /></label>
+          <label className="model-capability-enabled"><input type="checkbox" checked={enabled} onChange={(event) => setEnabled(event.target.checked)} />在模型选择器中启用</label>
           <h3 className="model-capability-section-title">容量</h3>
           <label htmlFor={contextWindowId}><span>上下文窗口</span><input id={contextWindowId} type="number" min="1" value={contextWindow} onChange={(event) => setContextWindow(event.target.value)} /></label>
           <label htmlFor={maxOutputId}><span>最大输出 token</span><input id={maxOutputId} type="number" min="1" value={maxOutputTokens} onChange={(event) => setMaxOutputTokens(event.target.value)} /></label>

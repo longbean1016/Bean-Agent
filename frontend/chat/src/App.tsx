@@ -39,6 +39,7 @@ import { StickToBottom, useStickToBottomContext } from "use-stick-to-bottom";
 import type { StickToBottomContext } from "use-stick-to-bottom";
 
 import { ApiRequestError, deleteSession, deleteWorkspace, fetchMessagePage, fetchMessagesAroundPage, fetchModelSettings, fetchNotifications, fetchOlderMessages, fetchSessionModelRoute, fetchSessions, fetchTurns, fetchWorkspaces, mediaUrl, openWorkspaceDirectory, registerWorkspace, renameSession, saveSessionModelRoute, setSessionPinned, updateWorkspace, uploadAttachment } from "./api";
+import { isSelectableModel } from "./modelAvailability";
 import { idleTurnState, initialChatState, notificationRowsToMessages, reduceChatFrame, rowsToMessages } from "./chatReducer";
 import { composeTimeline, reconcileMessages } from "./timeline";
 import { parseMemoryCitations } from "./citations";
@@ -2432,7 +2433,7 @@ function normalizeModelRoute(route: ModelRoute | null, connections: ModelConnect
   const connection = connections.find((item) => item.id === route.connection_id);
   if (!connection?.enabled) return null;
   const profile = connection.models.find((model) => model.model_id === route.model_id);
-  if (!profile?.available) return null;
+  if (!profile || !isSelectableModel(profile)) return null;
   const reasoningEffort = normalizeReasoningEffortForModel(profile, route.reasoning_effort);
   return reasoningEffort === (route.reasoning_effort ?? null)
     ? route
@@ -2456,7 +2457,7 @@ function ModelRouteControl(props: {
   );
   const available = useMemo(() => enabled.map((connection) => ({
     connection,
-    models: connection.models.filter((model) => model.available),
+    models: connection.models.filter(isSelectableModel),
   })).filter((group) => group.models.length), [enabled]);
   const currentProfile = props.profile ?? available
     .find((group) => group.connection.id === props.route?.connection_id)

@@ -190,11 +190,22 @@ class ModelSettingsStore:
             current = self.list_models(connection_id)
             for profile in discovered:
                 existing = next((item for item in current if item.model_id == profile.model_id), None)
-                overrides = dict(existing.user_overrides) if existing else {}
-                saved = profile.with_overrides(overrides) if overrides else profile
+                if existing is not None and existing.source == "builtin":
+                    # 模板成员的能力由配置 revision 掌握；模型发现只刷新可见性。
+                    saved = replace(existing, available=True)
+                elif existing is not None and existing.source == "personal":
+                    # 个人模型仍可用目录刷新能力，但所有权、启停和用户覆盖不变。
+                    saved = replace(
+                        profile.with_overrides(dict(existing.user_overrides)),
+                        source="personal",
+                        enabled=existing.enabled,
+                    )
+                else:
+                    overrides = dict(existing.user_overrides) if existing else {}
+                    saved = profile.with_overrides(overrides) if overrides else profile
                 self.save_model(replace(saved, available=True))
             for existing in current:
-                if existing.model_id not in incoming and existing.available:
+                if existing.source != "builtin" and existing.model_id not in incoming and existing.available:
                     self.save_model(replace(existing, available=False))
         return self.list_models(connection_id)
 

@@ -237,3 +237,31 @@ def test_settings_api_accepts_anthropic_messages_connection(tmp_path: Path) -> N
     assert response.status_code == 201
     assert response.json()["wire_api"] == "anthropic_messages"
     assert response.json()["base_url"] == "https://api.anthropic.com/v1"
+
+
+def test_settings_payload_exposes_versioned_provider_templates(tmp_path: Path) -> None:
+    test_client, _runtime = client(tmp_path)
+    with test_client:
+        response = test_client.get("/api/settings")
+
+    assert response.status_code == 200
+    provider_config = response.json()["provider_config"]
+    assert provider_config["revision"] >= 1
+    assert any(template["template_id"] == "deepseek" for template in provider_config["templates"])
+
+
+def test_create_connection_from_provider_template_seeds_models(tmp_path: Path) -> None:
+    test_client, _runtime = client(tmp_path)
+    with test_client:
+        response = test_client.post("/api/settings/connections", json={
+            "template_id": "deepseek",
+            "name": "我的 DeepSeek",
+            "api_key": "secret",
+        })
+        assert response.status_code == 201
+        connection = response.json()
+        models = test_client.get("/api/settings").json()["connections"][0]["models"]
+
+    assert connection["template_id"] == "deepseek"
+    assert {model["model_id"] for model in models} == {"deepseek-flash", "deepseek-v4-pro"}
+    assert all(model["source"] == "builtin" for model in models)

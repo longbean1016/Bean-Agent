@@ -2,9 +2,66 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { afterEach, expect, it, vi } from "vitest";
 
 import { ModelSettingsPage } from "./ModelSettingsPage";
-import type { ModelSettingsPayload } from "./types";
+import type { ModelSettingsPayload, ProviderTemplate } from "./types";
+
+const providerTemplates: ProviderTemplate[] = [
+  {
+    template_id: "deepseek",
+    name: "DeepSeek",
+    provider: "deepseek",
+    base_url: "https://api.deepseek.com/v1",
+    default_adapter: "deepseek",
+    wire_api: "chat_completions",
+    description: "DeepSeek 官方 Chat Completions 接入",
+    models: [
+      { model_id: "deepseek-flash", display_name: "DeepSeek Flash", aliases: [], enabled: true },
+      { model_id: "deepseek-v4-pro", display_name: "DeepSeek V4 Pro", aliases: [], enabled: true },
+    ],
+  },
+  {
+    template_id: "qwen",
+    name: "Qwen / DashScope",
+    provider: "qwen",
+    base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    default_adapter: "qwen_dashscope",
+    wire_api: "chat_completions",
+    description: "DashScope OpenAI-compatible 接入",
+    models: [],
+  },
+  {
+    template_id: "openai",
+    name: "OpenAI Responses",
+    provider: "openai",
+    base_url: "https://api.openai.com/v1",
+    default_adapter: "generic_openai",
+    wire_api: "responses",
+    description: "OpenAI Responses API 接入",
+    models: [],
+  },
+  {
+    template_id: "openrouter",
+    name: "OpenRouter",
+    provider: "openrouter",
+    base_url: "https://openrouter.ai/api",
+    default_adapter: "generic_openai",
+    wire_api: "chat_completions",
+    description: "多模型路由接入",
+    models: [],
+  },
+  {
+    template_id: "anthropic",
+    name: "Anthropic Messages",
+    provider: "anthropic",
+    base_url: "https://api.anthropic.com",
+    default_adapter: "generic_openai",
+    wire_api: "anthropic_messages",
+    description: "Anthropic Messages 原生协议接入",
+    models: [],
+  },
+];
 
 const settings: ModelSettingsPayload = {
+  provider_config: { schema_version: 1, revision: 7, templates: providerTemplates },
   routing_required: true,
   default_route: { connection_id: "company", model_id: "model-a" },
   catalog: {},
@@ -698,6 +755,28 @@ it("模型能力编辑器拒绝无效缓存协议结构", async () => {
   expect(fetchMock).not.toHaveBeenCalled();
 });
 
+it("模型能力编辑器可保存显式启停覆盖", async () => {
+  let savedBody: Record<string, unknown> | undefined;
+  vi.stubGlobal("fetch", vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+    savedBody = JSON.parse(String(init?.body));
+    return { ok: true, json: async () => ({}) } as Response;
+  }));
+  render(<ModelSettingsPage
+    settings={settings}
+    onBack={vi.fn()}
+    onRefresh={vi.fn(async () => settings)}
+    onDefaultRoute={vi.fn()}
+  />);
+
+  fireEvent.click(await screen.findByRole("button", { name: /Model Amodel-a/ }));
+  const enabled = screen.getByRole("checkbox", { name: "在模型选择器中启用" });
+  expect(enabled).toBeChecked();
+  fireEvent.click(enabled);
+  fireEvent.click(screen.getByRole("button", { name: "保存能力" }));
+
+  await waitFor(() => expect(savedBody).toMatchObject({ enabled: false }));
+});
+
 it("模型列表为空时仍可手动添加完整模型", async () => {
   let savedBody: Record<string, unknown> | undefined;
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -757,23 +836,24 @@ it("从内置模板新增连接并预填接入配置", async () => {
   expect(screen.getByRole("dialog", { name: "添加模型连接" })).toBeVisible();
   expect(screen.getByRole("button", { name: /Qwen \/ DashScope/ })).toBeVisible();
   expect(screen.getByRole("button", { name: /OpenAI Responses/ })).toBeVisible();
-  fireEvent.click(screen.getByRole("button", { name: /DeepSeek 官方/ }));
+  fireEvent.click(screen.getByRole("button", { name: /DeepSeek/ }));
 
-  expect(screen.getByPlaceholderText("例如：DeepSeek 官方")).toHaveValue("DeepSeek 官方");
+  expect(screen.getByPlaceholderText("例如：DeepSeek 官方")).toHaveValue("DeepSeek");
   expect(screen.getByPlaceholderText("https://api.example.com/v1")).toHaveValue("https://api.deepseek.com/v1");
   expect(screen.getByRole("button", { name: "默认适配器：DeepSeek" })).toBeVisible();
   expect(screen.getByRole("button", { name: "默认 Wire API：Chat Completions" })).toBeVisible();
-  expect(screen.getByText("将预置 2 个常用模型")).toBeVisible();
+  expect(screen.getByText("将预置 2 个内置模型")).toBeVisible();
 
   fireEvent.change(screen.getByPlaceholderText("输入 API Key"), { target: { value: "secret" } });
   fireEvent.click(screen.getByRole("button", { name: "保存连接" }));
   await waitFor(() => expect(savedBody).toMatchObject({
-    name: "DeepSeek 官方",
+    name: "DeepSeek",
     base_url: "https://api.deepseek.com/v1",
     default_adapter: "deepseek",
     wire_api: "chat_completions",
-    builtin_model_ids: ["deepseek-flash", "deepseek-v4-pro"],
+    template_id: "deepseek",
   }));
+  expect(savedBody).not.toHaveProperty("builtin_model_ids");
 });
 
 it("设为默认时会话路由保存失败不显示成功提示", async () => {
@@ -806,7 +886,7 @@ it("OpenRouter 模板使用可发现模型的 API 根路径", async () => {
   fireEvent.click(await screen.findByRole("button", { name: "新增连接" }));
   fireEvent.click(screen.getByRole("button", { name: /OpenRouter/ }));
 
-  expect(screen.getByPlaceholderText("https://api.example.com/v1")).toHaveValue("https://openrouter.ai/api/v1");
+  expect(screen.getByPlaceholderText("https://api.example.com/v1")).toHaveValue("https://openrouter.ai/api");
 });
 
 it("修改模板供应商后清除内置模型预览", async () => {
@@ -826,8 +906,8 @@ it("修改模板供应商后清除内置模型预览", async () => {
   />);
 
   fireEvent.click(await screen.findByRole("button", { name: "新增连接" }));
-  fireEvent.click(screen.getByRole("button", { name: /DeepSeek 官方/ }));
-  expect(screen.getByText("将预置 2 个常用模型")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: /DeepSeek/ }));
+  expect(screen.getByText("将预置 2 个内置模型")).toBeVisible();
   fireEvent.change(screen.getByPlaceholderText("如 deepseek、qwen、openai，可留空"), {
     target: { value: "private" },
   });
@@ -865,6 +945,7 @@ it("从 Anthropic Messages 模板创建连接", async () => {
     name: "Anthropic Messages",
     base_url: "https://api.anthropic.com",
     wire_api: "anthropic_messages",
+    template_id: "anthropic",
   }));
 });
 
@@ -876,13 +957,15 @@ it("供应商工作区按内置和自定义供应商分组", async () => {
         ...settings.connections[0],
         id: "deepseek",
         name: "DeepSeek",
-        provider: "deepseek",
+        provider: "private",
+        template_id: "deepseek",
       },
       {
         ...settings.connections[0],
         id: "private",
         name: "私有网关",
-        provider: "",
+        provider: "deepseek",
+        template_id: undefined,
         models: [],
       },
     ],
@@ -894,10 +977,14 @@ it("供应商工作区按内置和自定义供应商分组", async () => {
     onDefaultRoute={vi.fn()}
   />);
 
-  expect(await screen.findByRole("heading", { name: "内置供应商" })).toBeVisible();
-  expect(screen.getByRole("heading", { name: "自定义供应商" })).toBeVisible();
-  expect(screen.getByRole("button", { name: /DeepSeek/ })).toBeVisible();
-  expect(screen.getByRole("button", { name: /私有网关无可用模型/ })).toBeVisible();
+  const builtinGroup = (await screen.findByRole("heading", { name: "内置供应商" })).closest("section");
+  const customGroup = screen.getByRole("heading", { name: "自定义供应商" }).closest("section");
+  expect(builtinGroup).not.toBeNull();
+  expect(customGroup).not.toBeNull();
+  expect(within(builtinGroup as HTMLElement).getByRole("button", { name: /DeepSeek/ })).toBeVisible();
+  expect(within(builtinGroup as HTMLElement).queryByRole("button", { name: /私有网关/ })).not.toBeInTheDocument();
+  expect(within(customGroup as HTMLElement).getByRole("button", { name: /私有网关无可用模型/ })).toBeVisible();
+  expect(within(customGroup as HTMLElement).queryByRole("button", { name: /DeepSeek/ })).not.toBeInTheDocument();
 });
 
 it("模型级 Anthropic Messages 覆盖不会被重置为 Chat Completions", async () => {
