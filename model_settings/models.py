@@ -10,12 +10,14 @@ from uuid import uuid4
 from wire_api import WIRE_APIS
 
 
-ADAPTER_IDS = frozenset({
-    "generic_openai",
-    "deepseek",
-    "qwen_dashscope",
-    "openai_reasoning",
-})
+# 旧 adapter 标识只用于读取既有数据和配置，不再参与运行时策略选择。
+LEGACY_ADAPTER_TO_REQUEST_PROFILE = {
+    "generic_openai": "generic",
+    "deepseek": "deepseek_reasoning",
+    "qwen_dashscope": "qwen_thinking",
+    "openai_reasoning": "openai_reasoning",
+}
+ADAPTER_IDS = frozenset(LEGACY_ADAPTER_TO_REQUEST_PROFILE)
 # 能力路由复用 ``model_routes.scope``，不为每种能力增加重复的关系型列。
 # primary 是主对话模型；其余能力没有独立覆盖时自动回退到 primary。
 MODEL_CAPABILITIES = ("primary", "embedding", "vision")
@@ -217,6 +219,7 @@ class ModelRoute:
 
 __all__ = [
     "ADAPTER_IDS",
+    "LEGACY_ADAPTER_TO_REQUEST_PROFILE",
     "WIRE_APIS",
     "MODEL_CAPABILITIES",
     "INDEPENDENT_MODEL_CAPABILITIES",

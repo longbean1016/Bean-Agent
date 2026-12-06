@@ -1,4 +1,5 @@
 from dataclasses import replace
+from types import SimpleNamespace
 from pathlib import Path
 
 import pytest
@@ -29,6 +30,8 @@ def setup(
     capabilities_json: dict[str, object] | None = None,
     provider: str = "deepseek",
     base_url: str = "https://example.com/v1",
+    request_profile: str = "deepseek_reasoning",
+    adapter: str = "deepseek",
 ):
     store = ModelSettingsStore(tmp_path / "models.db")
     secrets = MemorySecretStore()
@@ -37,8 +40,8 @@ def setup(
     ))
     profile = store.save_model(ModelProfile(
         "one", "reasoner", "Reasoner", context_window=64000, max_output_tokens=8000,
-        supports_reasoning=True, reasoning_options=("low", "high"), adapter="deepseek",
-        request_profile="deepseek_reasoning",
+        supports_reasoning=True, reasoning_options=("low", "high"), adapter=adapter,
+        request_profile=request_profile,
         metadata_source="models.dev:deepseek", protocol=protocol,
         capabilities_json=dict(capabilities_json or {}),
     ))
@@ -57,6 +60,28 @@ def setup(
     ))
     return store, settings, manager, connection, profile
 
+
+def _capture_chat_requests(provider) -> list[dict[str, object]]:
+    requests: list[dict[str, object]] = []
+
+    class Completions:
+        async def create(self, **kwargs):
+            requests.append(kwargs)
+            return SimpleNamespace(
+                choices=[SimpleNamespace(
+                    message=SimpleNamespace(content="ok", tool_calls=[])
+                )],
+                usage=None,
+            )
+
+    async def close_client() -> None:
+        return None
+
+    provider._client = SimpleNamespace(
+        chat=SimpleNamespace(completions=Completions()),
+        close=close_client,
+    )
+    return requests
 
 def test_unsupported_wire_api_is_rejected_before_provider_creation(tmp_path: Path) -> None:
     _store, settings, manager, _connection, _profile = setup(
@@ -236,7 +261,9 @@ async def test_same_frozen_route_reuses_client_and_reference_counts(tmp_path: Pa
 
 
 @pytest.mark.asyncio
-async def test_page_route_replaces_legacy_reasoning_fields(tmp_path: Path) -> None:
+async def test_page_route_replaces_legacy_reasoning_fields_at_chat_boundary(
+    tmp_path: Path,
+) -> None:
     _store, settings, manager, _connection, _profile = setup(tmp_path)
 
     default_route = manager.freeze(
@@ -247,14 +274,72 @@ async def test_page_route_replaces_legacy_reasoning_fields(tmp_path: Path) -> No
     )
     default_lease = await manager.acquire(default_route.metadata())
     explicit_lease = await manager.acquire(explicit_route.metadata())
+    default_requests = _capture_chat_requests(default_lease.provider)
+    explicit_requests = _capture_chat_requests(explicit_lease.provider)
 
-    assert default_lease.provider._extra_body == {"temperature": 0.2}
-    assert explicit_lease.provider._extra_body == {
+    await default_lease.provider.chat([{"role": "user", "content": "default"}])
+    await explicit_lease.provider.chat([{"role": "user", "content": "explicit"}])
+
+    assert default_requests[0]["reasoning_effort"] == "max"
+    assert default_requests[0]["extra_body"] == {
         "temperature": 0.2,
-        "reasoning_effort": "high",
+        "thinking": {"type": "enabled"},
+    }
+    assert explicit_requests[0]["reasoning_effort"] == "high"
+    assert explicit_requests[0]["extra_body"] == {
+        "temperature": 0.2,
+        "thinking": {"type": "enabled"},
     }
     await manager.release(default_lease)
     await manager.release(explicit_lease)
+    await manager.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("request_profile", ["generic", "unknown_profile"])
+async def test_generic_profile_does_not_forward_vendor_thinking_aliases(
+    tmp_path: Path,
+    request_profile: str,
+) -> None:
+    _store, settings, manager, _connection, _profile = setup(
+        tmp_path,
+        request_profile=request_profile,
+        adapter="generic_openai",
+    )
+    frozen = manager.freeze(
+        settings, session_key="web:generic", requested=ModelRoute("one", "reasoner")
+    )
+    lease = await manager.acquire(frozen.metadata())
+    requests = _capture_chat_requests(lease.provider)
+
+    await lease.provider.chat([{"role": "user", "content": "hello"}])
+
+    assert requests[0]["extra_body"] == {"temperature": 0.2}
+    assert "reasoning_effort" not in requests[0]
+    await manager.release(lease)
+    await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_legacy_toml_extra_body_reaches_chat_through_migrated_profile(
+    tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+
+    _store, settings, manager, _connection, _profile = setup(tmp_path)
+    frozen = manager.freeze(
+        settings, session_key="web:legacy", requested=ModelRoute("one", "reasoner")
+    )
+    lease = await manager.acquire(frozen.metadata())
+    requests = _capture_chat_requests(lease.provider)
+    await lease.provider.chat([{"role": "user", "content": "hello"}])
+
+    assert requests[0]["reasoning_effort"] == "max"
+    assert requests[0]["extra_body"] == {
+        "temperature": 0.2,
+        "thinking": {"type": "enabled"},
+    }
+    await manager.release(lease)
     await manager.close()
 
 

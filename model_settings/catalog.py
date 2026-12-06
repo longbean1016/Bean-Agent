@@ -85,7 +85,7 @@ class ModelCatalogService:
             # 否则前端会因空选项完全隐藏思考入口，用户无法显式开启。
             reasoning_options = ("none", "enabled")
         has_effort_levels = bool(set(reasoning_options) - {"none", "enabled"})
-        adapter = _suggest_adapter(catalog_provider, profile.model_id, supports_reasoning, default_adapter)
+        adapter = default_adapter
         catalog_capabilities = {
             "reasoning": {
                 "mode": "effort" if has_effort_levels else "toggle",
@@ -269,19 +269,6 @@ def _known_reasoning_options(provider: str, model_id: str) -> tuple[str, ...]:
     ):
         return ("none", "low", "high", "max")
     return ()
-
-
-def _suggest_adapter(
-    provider: str, model_id: str, reasoning: bool, fallback: str
-) -> str:
-    text = f"{provider} {model_id}".lower()
-    if "deepseek" in text:
-        return "deepseek"
-    if "qwen" in text or "dashscope" in text or "alibaba" in text:
-        return "qwen_dashscope"
-    if provider == "openai" and reasoning:
-        return "openai_reasoning"
-    return fallback
 
 
 def _profile_id_for_adapter(profile: ModelProfile, adapter: str) -> str:

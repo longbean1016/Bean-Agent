@@ -93,7 +93,11 @@ def _provider(client: _Client, **config_overrides: Any) -> LLMProvider:
 
 
 def _profile_provider(
-    client: _Client, profile_id: str, **config_overrides: Any
+    client: _Client,
+    profile_id: str,
+    *,
+    force_disable_thinking: bool = False,
+    **config_overrides: Any,
 ) -> LLMProvider:
     config = LLMConfig(api_key="test-key", **config_overrides)
     profile = ModelProfile(
@@ -105,6 +109,7 @@ def _profile_provider(
     provider = LLMProvider(
         config,
         strategy=RequestProfileRegistry().create(profile),
+        force_disable_thinking=force_disable_thinking,
     )
     provider._client = client
     return provider
@@ -631,7 +636,7 @@ async def test_request_observer_sees_final_chat_stream_payload() -> None:
         _ns(choices=[], usage=None),
     )
     client = _Client(stream)
-    provider = _provider(client)
+    provider = _profile_provider(client, "deepseek_reasoning")
     observed: list[object] = []
 
     async def collect(_delta: dict[str, str]) -> None:
@@ -679,14 +684,14 @@ async def test_force_disable_thinking_overrides_every_call() -> None:
         usage=None,
     )
     client = _Client(response)
-    config = LLMConfig(
+    provider = _profile_provider(
+        client,
+        "deepseek_reasoning",
+        force_disable_thinking=True,
         provider="deepseek",
         model="deepseek-v4-flash",
-        api_key="test",
         extra_body={"enable_thinking": True},
     )
-    provider = LLMProvider(config, force_disable_thinking=True)
-    provider._client = client
 
     await provider.complete([{"role": "user", "content": "问题"}])
 
@@ -765,8 +770,9 @@ async def test_complete_builds_request_and_parses_tool_call_and_cache() -> None:
         ),
     )
     client = _Client(response)
-    provider = _provider(
+    provider = _profile_provider(
         client,
+        "deepseek_reasoning",
         model="deepseek-test",
         max_tokens=2048,
         system_prompt="你是测试助手",
@@ -1282,7 +1288,7 @@ async def test_stream_stops_forwarding_temporary_deltas_after_tool_call() -> Non
             usage=None,
         ),
     )
-    provider = _provider(_Client(stream))
+    provider = _profile_provider(_Client(stream), "deepseek_reasoning")
     deltas: list[dict[str, str]] = []
 
     async def receive_delta(delta: dict[str, str]) -> None:

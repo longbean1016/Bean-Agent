@@ -56,7 +56,7 @@ def test_catalog_matches_provider_and_exact_model_id(tmp_path: Path) -> None:
     assert result.max_output_tokens == 16000
     assert result.supports_vision is True
     assert result.reasoning_options == ("low", "high")
-    assert result.adapter == "openai_reasoning"
+    assert result.adapter == "generic_openai"
 
 
 def test_catalog_does_not_guess_ambiguous_provider_independent_model(tmp_path: Path) -> None:
@@ -102,7 +102,7 @@ def test_catalog_accepts_wrapped_models_dev_catalog(tmp_path: Path) -> None:
     assert result.context_window == 1000000
     assert result.max_output_tokens == 384000
     assert result.reasoning_options == ("none", "low", "high", "max")
-    assert result.adapter == "deepseek"
+    assert result.adapter == "generic_openai"
     assert result.metadata_source == "models.dev:deepseek"
 
 
@@ -193,5 +193,5 @@ def test_catalog_matches_unique_canonical_base_model_for_gateway_id(tmp_path: Pa
     assert result.context_window == 1_000_000
     assert result.max_output_tokens == 384_000
     assert result.reasoning_options == ("none", "low", "high", "max")
-    assert result.adapter == "deepseek"
+    assert result.adapter == "generic_openai"
     assert result.metadata_source == "models.dev:deepseek"

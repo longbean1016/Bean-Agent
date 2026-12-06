@@ -396,11 +396,11 @@ class ProviderManager:
         if not api_key:
             raise ModelSettingsValidationError("连接尚未配置 API Key")
         extra_body = dict(self._legacy_config.extra_body)
-        # 页面路由是主模型推理设置的唯一事实源，不能让旧 TOML 中的推理字段
-        # 在用户选择“默认”时继续生效；其他兼容扩展参数仍可沿用。
-        for key in ("enable_thinking", "thinking", "reasoning_effort"):
-            extra_body.pop(key, None)
+        # 显式页面路由优先于旧 TOML；没有路由档位时保留原扩展字段，由统一
+        # Profile 执行器决定哪些字段可被当前模型安全消费。
         if route.reasoning_effort:
+            for key in ("enable_thinking", "thinking", "reasoning_effort"):
+                extra_body.pop(key, None)
             extra_body["reasoning_effort"] = route.reasoning_effort
         context_source = (
             "user_override" if "context_window" in profile.user_overrides

@@ -29,7 +29,7 @@ from agent.context_budget import estimate_payload_tokens, estimate_tokens
 from agent.model_capabilities import resolve_context_window
 from agent.provider_cache import ProviderCachePolicy
 from wire_api import WIRE_APIS
-from agent.provider_profile import RequestProfileDefinition
+from agent.provider_profile import GENERIC_REQUEST_PROFILE, RequestProfileDefinition
 from agent.tool_schema_plan import (
     ToolSchemaPlan,
     ToolSchemaMode,
@@ -293,244 +293,6 @@ class ProviderStrategy:
         return {**request, "stream": True}
 
 
-class DeepSeekStrategy(ProviderStrategy):
-    """处理 DeepSeek 的请求与响应协议差异。
-
-    Strategy 只处理 DeepSeek 特有差异；重试、流式消费和 Cache 指标仍由
-    ``LLMProvider`` 统一负责。
-    """
-
-    def normalize_messages(
-        self, messages: list[dict[str, Any]]
-    ) -> list[dict[str, Any]]:
-        """复制并规范消息，同时移除 DeepSeek 文本接口不支持的图片块。"""
-
-        # 不为工具调用编造说明文本，只规范空 content；真实信息保留在 tool_calls。
-        normalized = _normalize_chat_messages(
-            messages, fill_tool_call_content=False
-        )
-        # DeepSeek 需要保留自身 reasoning_content，但 Anthropic 私有 block
-        # 只属于另一条协议链，不能透传给 Chat Completions 端点。
-        return _strip_chat_provider_fields(
-            _strip_image_url_blocks(normalized),
-            keep_reasoning_content=True,
-        )
-
-    def normalize_effort(self, model_id: str, requested_effort: str | None) -> str | None:
-        value = super().normalize_effort(model_id, requested_effort)
-        if value == "medium":
-            return "high"
-        if value == "xhigh":
-            return "max"
-        return value
-
-    def probe(self, model_id: str, requested_effort: str | None = None) -> dict[str, Any]:
-        return {
-            "model_id": model_id,
-            "protocol": "chat_completions",
-            "requested_effort": requested_effort,
-            "status": "unverified",
-            "reasoning": {
-                "mode": "effort",
-                "native": ["none", "low", "high", "max"],
-                "aliases": {"medium": "high", "xhigh": "max"},
-                "response_field": "reasoning_content",
-            },
-        }
-
-    def prepare_request(
-        self,
-        request: dict[str, Any],
-        extra_body: dict[str, Any],
-        *,
-        disable_thinking: bool,
-    ) -> None:
-        """映射 thinking 配置，并原地补充最终 DeepSeek 请求参数。"""
-
-        # enable_thinking 是配置层的友好别名，DeepSeek 实际接受的是
-        # extra_body.thinking.type；pop 可避免把非协议字段继续发送给服务端。
-        thinking_enabled = extra_body.pop("enable_thinking", None)
-        reasoning_effort = extra_body.pop("reasoning_effort", None)
-        normalized_effort = str(reasoning_effort or "").strip().lower()
-        if normalized_effort == "none":
-            extra_body["thinking"] = {"type": "disabled"}
-            reasoning_effort = None
-        elif normalized_effort == "enabled":
-            extra_body["thinking"] = {"type": "enabled"}
-            reasoning_effort = None
-        thinking_requested = bool(thinking_enabled) or bool(reasoning_effort)
-        if _deepseek_thinking_enabled(extra_body):
-            thinking_requested = True
-
-        # 单次禁用拥有最高优先级：覆盖全局 enabled，同时禁止发送推理强度。
-        if disable_thinking:
-            extra_body["thinking"] = {"type": "disabled"}
-            reasoning_effort = None
-            thinking_requested = False
-        elif thinking_enabled is not None and "thinking" not in extra_body:
-            extra_body["thinking"] = {
-                "type": "enabled" if bool(thinking_enabled) else "disabled"
-            }
-            thinking_requested = bool(thinking_enabled)
-
-        # 将通用等级 xhigh 映射为 DeepSeek 接受的 max；thinking 被
-        # 明确关闭时不能继续发送 reasoning_effort，否则请求语义互相冲突。
-        if reasoning_effort and not _deepseek_thinking_disabled(extra_body):
-            # DeepSeek 新模型只有同时收到 thinking=enabled 与 reasoning_effort
-            # 才会稳定返回 reasoning 内容；仅传 effort 会被部分网关忽略。
-            extra_body.setdefault("thinking", {"type": "enabled"})
-            request["reasoning_effort"] = self.normalize_effort(
-                request.get("model", ""), str(reasoning_effort)
-            )
-
-        # Thinking 多轮协议要求 assistant 历史含 reasoning_content。只在
-        # 确实请求 thinking 时修复，且每条消息都复制，绝不污染 Session 原数据。
-        if thinking_requested and not _deepseek_thinking_disabled(extra_body):
-            messages = request.get("messages")
-            if isinstance(messages, list):
-                request["messages"] = _ensure_deepseek_reasoning_content(messages)
-
-        if extra_body:
-            request["extra_body"] = extra_body
-
-    def extract_message(
-        self,
-        message: Any,
-        content: str | None,
-    ) -> tuple[str | None, str | None, dict[str, Any]]:
-        """提取 DeepSeek reasoning，并保留工具续轮需要的原始字段。"""
-
-        reasoning = _get_field(message, "reasoning_content")
-        if reasoning is None:
-            reasoning = _get_field(message, "reasoning")
-        if reasoning is None:
-            reasoning = _get_field(message, "thinking_content")
-        if reasoning is None:
-            reasoning = _reasoning_details_text(_get_field(message, "reasoning_details"))
-        if reasoning is None:
-            return content, None, {}
-        text = str(reasoning)
-        return content, text, {"reasoning_content": text}
-
-    def provider_fields_for_tool_call(
-        self,
-        fields: dict[str, Any],
-        request: dict[str, Any],
-    ) -> dict[str, Any]:
-        """确保 thinking 工具调用的下一轮 assistant 消息字段完整。"""
-
-        # 明确关闭 thinking 时无需 reasoning_content；否则即使服务端没有返回
-        # 推理文本，也要补空字符串以满足 DeepSeek 工具续轮消息协议。
-        if _deepseek_thinking_disabled(dict(request.get("extra_body") or {})):
-            return fields
-        if "reasoning_content" in fields:
-            return fields
-        return {**fields, "reasoning_content": ""}
-
-    def prepare_stream_request(
-        self, request: dict[str, Any]
-    ) -> dict[str, Any]:
-        """创建流式请求，并要求末尾返回 usage 供 Prompt Cache 观测。"""
-
-        stream_request = {**request, "stream": True}
-        stream_options = dict(stream_request.get("stream_options") or {})
-        stream_options["include_usage"] = True
-        stream_request["stream_options"] = stream_options
-        return stream_request
-
-
-class DashScopeStrategy(ProviderStrategy):
-    """适配 DashScope/Qwen 兼容接口的 thinking 关闭语义。"""
-
-    def prepare_request(
-        self,
-        request: dict[str, Any],
-        extra_body: dict[str, Any],
-        *,
-        disable_thinking: bool,
-    ) -> None:
-        """单次禁用时清理其他推理字段，并发送 DashScope 专属开关。"""
-
-        effort = str(extra_body.pop("reasoning_effort", "") or "").strip().lower()
-        if disable_thinking or effort == "none":
-            _drop_thinking_keys(extra_body)
-            extra_body["enable_thinking"] = False
-        elif effort == "enabled":
-            extra_body.pop("thinking", None)
-            extra_body["enable_thinking"] = True
-        elif effort:
-            # 新版 DashScope reasoning 模型接受明确等级；enable_thinking 仍负责
-            # 打开 hybrid 模型的思考模式，两者表达不同维度，不能降级丢失等级。
-            extra_body.pop("thinking", None)
-            extra_body["enable_thinking"] = True
-            request["reasoning_effort"] = effort
-        if extra_body:
-            request["extra_body"] = extra_body
-
-    def extract_message(
-        self,
-        message: Any,
-        content: str | None,
-    ) -> tuple[str | None, str | None, dict[str, Any]]:
-        reasoning = _get_field(message, "reasoning_content")
-        if reasoning is None:
-            return super().extract_message(message, content)
-        text = str(reasoning)
-        return content, text, {"reasoning_content": text}
-
-    def probe(self, model_id: str, requested_effort: str | None = None) -> dict[str, Any]:
-        return {
-            "model_id": model_id,
-            "protocol": "chat_completions",
-            "requested_effort": requested_effort,
-            "status": "unverified",
-            "reasoning": {
-                "mode": "effort",
-                "native": ["none", "enabled", "low", "medium", "high", "max"],
-                "response_field": "reasoning_content",
-            },
-        }
-
-
-class OpenAIReasoningStrategy(ProviderStrategy):
-    """适配 OpenAI reasoning Chat Completions 的顶层参数。"""
-
-    def prepare_request(
-        self,
-        request: dict[str, Any],
-        extra_body: dict[str, Any],
-        *,
-        disable_thinking: bool,
-    ) -> None:
-        effort = extra_body.pop("reasoning_effort", None)
-        _drop_thinking_keys(extra_body)
-        if disable_thinking:
-            effort = "none"
-        elif effort == "enabled":
-            # 开启但不指定等级等价于使用 OpenAI 模型自身的默认强度。
-            effort = None
-        if effort:
-            request["reasoning_effort"] = str(effort)
-        # 新 reasoning 模型使用 max_completion_tokens；保留这一差异在适配器内。
-        max_tokens = request.pop("max_tokens", None)
-        if max_tokens is not None:
-            request["max_completion_tokens"] = max_tokens
-        if extra_body:
-            request["extra_body"] = extra_body
-
-    def extract_message(
-        self,
-        message: Any,
-        content: str | None,
-    ) -> tuple[str | None, str | None, dict[str, Any]]:
-        for field in ("reasoning_content", "reasoning", "thinking_content"):
-            reasoning = _get_field(message, field)
-            if reasoning is not None:
-                text = str(reasoning)
-                return content, text, {field: text}
-        return super().extract_message(message, content)
-
-
 class ConfiguredRequestProfileStrategy(ProviderStrategy):
     """直接执行声明式 Profile，不依赖厂商策略类或适配器注册表。"""
 
@@ -610,7 +372,7 @@ class ConfiguredRequestProfileStrategy(ProviderStrategy):
             and not disable_thinking
             and isinstance(built.get("messages"), list)
         ):
-            built["messages"] = _ensure_deepseek_reasoning_content(built["messages"])
+            built["messages"] = _ensure_assistant_reasoning_content(built["messages"])
         return built
 
     def apply_protocol_body(
@@ -2451,10 +2213,8 @@ class LLMProvider:
         """
 
         selected_model = model or self._model
-        strategy = self._strategy or _select_provider_strategy(
-            provider_name=self._provider_name,
-            base_url=self._base_url,
-            model=selected_model,
+        strategy = self._strategy or ConfiguredRequestProfileStrategy(
+            GENERIC_REQUEST_PROFILE
         )
         merged_extra_body = dict(self._extra_body)
         if extra_body:
@@ -2598,26 +2358,6 @@ def _normalize_openai_base_url(base_url: str | None) -> str | None:
     )
 
 
-def _select_provider_strategy(
-    *,
-    provider_name: str,
-    base_url: str,
-    model: str,
-) -> ProviderStrategy:
-    """根据配置特征选择策略，兼容 provider 名称缺失的旧配置。"""
-
-    provider_text = f"{provider_name} {base_url} {model}".lower()
-    if "deepseek" in provider_text:
-        return DeepSeekStrategy()
-    if (
-        "dashscope.aliyuncs.com" in provider_text
-        or "dashscope" in provider_text
-        or "xiaomimimo.com" in provider_text
-    ):
-        return DashScopeStrategy()
-    return ProviderStrategy()
-
-
 def _drop_thinking_keys(extra_body: dict[str, Any]) -> None:
     """删除通用接口不应收到的 thinking 扩展参数。"""
 
@@ -2646,39 +2386,14 @@ def _strip_chat_provider_fields(
     ]
 
 
-def _deepseek_thinking_disabled(extra_body: dict[str, Any]) -> bool:
-    """判断 DeepSeek 原生 thinking 配置是否明确关闭。"""
-
-    thinking = extra_body.get("thinking")
-    if not isinstance(thinking, dict):
-        return False
-    return str(thinking.get("type", "") or "").lower() == "disabled"
-
-
-def _deepseek_thinking_enabled(extra_body: dict[str, Any]) -> bool:
-    """判断 DeepSeek 原生 thinking 配置是否明确开启。"""
-
-    thinking = extra_body.get("thinking")
-    if not isinstance(thinking, dict):
-        return False
-    return str(thinking.get("type", "") or "").lower() == "enabled"
-
-
-def _normalize_deepseek_effort(value: str) -> str:
-    """把通用推理强度名称转换为 DeepSeek 接受的名称。"""
-
-    effort = value.strip().lower()
-    return "max" if effort == "xhigh" else effort
-
-
-def _ensure_deepseek_reasoning_content(
+def _ensure_assistant_reasoning_content(
     messages: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """为 thinking 历史中的 assistant 消息补齐 reasoning_content。
+    """为思考历史中的 assistant 消息补齐统一 reasoning_content 字段。
 
-    Session 中可能存在启用 thinking 之前保存的旧消息。DeepSeek 要求推理
-    多轮中的 assistant 消息具有该字段，因此缺失时补空字符串；已有内容
-    原样保留。函数总是复制消息，调用方持有的历史不会被修改。
+    Session 中可能存在启用 thinking 之前保存的旧消息。声明该约束的模型
+    要求多轮 assistant 消息具有字段，因此缺失时补空字符串；已有内容原样
+    保留。函数总是复制消息，调用方持有的历史不会被修改。
     """
 
     normalized: list[dict[str, Any]] = []
@@ -2697,8 +2412,8 @@ def _normalize_chat_messages(
 ) -> list[dict[str, Any]]:
     """复制消息并把用户、助手、工具角色的 None content 规范为字符串。
 
-    参数保留通用策略行为。DeepSeekStrategy 传 False，不为工具
-    调用伪造说明文本；未来如果加入其他 Provider，可复用默认 True 行为。
+    参数把“是否为工具调用补说明文本”收敛为 Profile 开关；需要保持
+    工具调用消息原样的模型可以显式关闭，避免伪造模型未返回的内容。
     """
 
     normalized: list[dict[str, Any]] = []
@@ -3028,10 +2743,7 @@ __all__ = [
     "ConfiguredRequestProfileStrategy",
     "ContentSafetyError",
     "ContextLengthError",
-    "DashScopeStrategy",
-    "DeepSeekStrategy",
     "LLMProvider",
-    "OpenAIReasoningStrategy",
     "LLMResponse",
     "ProviderRequestSnapshot",
     "RequestPrefixGuardRejected",

@@ -11,7 +11,6 @@ from uuid import uuid4
 
 import httpx
 
-from model_settings.adapter_resolution import resolve_default_adapter
 from model_settings.catalog import CatalogUpdateError, ModelCatalogService
 from model_settings.discovery import OpenAIModelDiscovery
 from model_settings.models import (
@@ -171,18 +170,14 @@ class ModelSettingsService:
                     provider_config_revision=config.revision,
                 ))
 
-    def _resolve_connection_adapter(
-        self,
-        template_id: str,
-        provider: str,
-        base_url: str,
-        wire_api: str,
-    ) -> str:
+    def _resolve_connection_adapter(self, template_id: str) -> str:
         if template_id and self._provider_config is not None:
             template = self._provider_config.load().template(template_id)
             if template is not None:
                 return template.default_adapter
-        return resolve_default_adapter(provider, base_url, wire_api)
+        # 自定义连接未声明 Profile 时保持通用兼容行为；协议和参数语义必须
+        # 来自模板、模型规则或用户显式配置，不能按供应商名称猜测。
+        return "generic_openai"
 
     def get_connection_api_key(self, connection_id: str) -> str:
         connection = self._connection(connection_id)
@@ -227,9 +222,7 @@ class ModelSettingsService:
             base_url=base_url,
             secret_ref=secret_ref,
             enabled=bool(values.get("enabled", True)),
-            default_adapter=self._resolve_connection_adapter(
-                template_id, provider, base_url, wire_api
-            ),
+            default_adapter=self._resolve_connection_adapter(template_id),
             wire_api=wire_api,
             template_id=template_id,
             provider_config_revision=provider_revision,
@@ -266,9 +259,7 @@ class ModelSettingsService:
             provider=provider,
             base_url=base_url,
             enabled=bool(values.get("enabled", current.enabled)),
-            default_adapter=self._resolve_connection_adapter(
-                current.template_id, provider, base_url, wire_api
-            ),
+            default_adapter=self._resolve_connection_adapter(current.template_id),
             wire_api=wire_api,
         )
         previous_key = self._secrets.get(current.secret_ref)

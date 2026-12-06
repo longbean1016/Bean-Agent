@@ -114,10 +114,10 @@ def _resolve(value: str) -> str:
 
 
 def _load_llm_extra_body(llm_raw: dict[str, Any]) -> dict[str, object]:
-    """把 DeepSeek 专属配置整理为 Provider 可消费的扩展参数。
+    """把旧 TOML 中的模型扩展参数整理为请求 Profile 可消费的字段。
 
-    配置层保留用户熟悉的 ``enable_thinking`` 写法，真正的 DeepSeek 请求
-    格式由 ``DeepSeekStrategy`` 转换。这样 config.py 不承担供应商协议逻辑。
+    配置层只保留用户熟悉的扩展字段写法，具体 Vendor 参数由模型请求
+    Profile 转换。这样 config.py 不承担协议或供应商语义。
     """
 
     extra_body: dict[str, object] = {}

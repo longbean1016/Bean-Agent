@@ -69,13 +69,13 @@ async def test_model_list_test_does_not_replace_saved_models(tmp_path: Path) -> 
 @pytest.mark.parametrize(
     ("provider", "base_url", "wire_api", "expected"),
     [
-        ("deepseek", "https://api.deepseek.com/v1", "chat_completions", "deepseek"),
-        ("qwen", "https://dashscope.aliyuncs.com/compatible-mode/v1", "chat_completions", "qwen_dashscope"),
-        ("openai", "https://api.openai.com/v1", "responses", "openai_reasoning"),
+        ("deepseek", "https://api.deepseek.com/v1", "chat_completions", "generic_openai"),
+        ("qwen", "https://dashscope.aliyuncs.com/compatible-mode/v1", "chat_completions", "generic_openai"),
+        ("openai", "https://api.openai.com/v1", "responses", "generic_openai"),
         ("private", "https://gateway.example.com/v1", "chat_completions", "generic_openai"),
     ],
 )
-def test_connection_creation_infers_default_adapter(
+def test_connection_creation_uses_generic_adapter_without_template(
     tmp_path: Path, provider: str, base_url: str, wire_api: str, expected: str
 ) -> None:
     settings = service(tmp_path)
@@ -91,7 +91,7 @@ def test_connection_creation_infers_default_adapter(
     assert connection["default_adapter"] == expected
 
 
-def test_connection_update_reinfers_default_adapter(tmp_path: Path) -> None:
+def test_connection_update_does_not_infer_adapter_from_provider(tmp_path: Path) -> None:
     settings = service(tmp_path)
     connection = settings.create_connection({
         "name": "Gateway",
@@ -105,7 +105,7 @@ def test_connection_update_reinfers_default_adapter(tmp_path: Path) -> None:
         "base_url": "https://api.deepseek.com/v1",
     })
 
-    assert updated["default_adapter"] == "deepseek"
+    assert updated["default_adapter"] == "generic_openai"
 
 
 def test_connection_creation_rejects_renderer_supplied_builtin_members(tmp_path: Path) -> None:

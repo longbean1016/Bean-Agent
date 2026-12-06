@@ -5,13 +5,13 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import Any
 
-from agent.provider_profile import RequestProfileDefinition
-from model_settings.models import ModelProfile
+from agent.provider_profile import GENERIC_REQUEST_PROFILE, RequestProfileDefinition
+from model_settings.models import LEGACY_ADAPTER_TO_REQUEST_PROFILE, ModelProfile
 
 
 # 内置 Profile 是运行时唯一的行为事实源，不再引用厂商策略类。
 BUILTIN_REQUEST_PROFILES: tuple[RequestProfileDefinition, ...] = (
-    RequestProfileDefinition("generic"),
+    GENERIC_REQUEST_PROFILE,
     RequestProfileDefinition(
         "deepseek_reasoning",
         semantic_revision=2,
@@ -38,6 +38,7 @@ BUILTIN_REQUEST_PROFILES: tuple[RequestProfileDefinition, ...] = (
     RequestProfileDefinition(
         "qwen_thinking",
         semantic_revision=2,
+        allowed_wire_apis=("chat_completions",),
         response_reasoning_paths=("reasoning_content",),
         thinking_parameter="enable_thinking",
         thinking_enabled_value=True,
@@ -58,12 +59,6 @@ BUILTIN_REQUEST_PROFILES: tuple[RequestProfileDefinition, ...] = (
     ),
 )
 BUILTIN_REQUEST_PROFILE_MAP = {profile.profile_id: profile for profile in BUILTIN_REQUEST_PROFILES}
-LEGACY_ADAPTER_TO_REQUEST_PROFILE = {
-    "generic_openai": "generic",
-    "deepseek": "deepseek_reasoning",
-    "qwen_dashscope": "qwen_thinking",
-    "openai_reasoning": "openai_reasoning",
-}
 REQUEST_PROFILE_TO_LEGACY_ADAPTER = {
     profile: adapter for adapter, profile in LEGACY_ADAPTER_TO_REQUEST_PROFILE.items()
 }

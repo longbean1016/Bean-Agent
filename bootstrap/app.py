@@ -758,12 +758,9 @@ def _import_legacy_model_settings(settings: ModelSettingsService, config: Config
         base_url = "https://api.openai.com/v1"
     if not base_url:
         return
-    text = f"{config.llm.provider} {base_url} {config.llm.model}".lower()
-    adapter = (
-        "deepseek" if "deepseek" in text
-        else "qwen_dashscope" if "qwen" in text or "dashscope" in text
-        else "generic_openai"
-    )
+    # 旧 TOML 没有请求 Profile 声明时按通用兼容协议导入，后续可由供应商
+    # 模板或模型规则覆盖；不从供应商名称或 URL 推断私有参数语义。
+    adapter = "generic_openai"
     try:
         connection = settings.create_connection({
             "name": "原配置模型",

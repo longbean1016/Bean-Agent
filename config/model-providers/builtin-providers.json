@@ -833,7 +833,7 @@
       "name": "阿里云百炼（中国）",
       "provider": "qwen",
       "base_url": "https://dashscope.aliyuncs.com/apps/anthropic",
-      "default_adapter": "qwen_dashscope",
+      "default_adapter": "generic_openai",
       "wire_api": "anthropic_messages",
       "description": "阿里云百炼（中国） 模型接入",
       "models": [
