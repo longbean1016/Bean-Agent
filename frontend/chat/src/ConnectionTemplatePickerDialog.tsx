@@ -2,20 +2,7 @@ import * as Dialog from "@radix-ui/react-dialog";
 import { Bot, ChevronRight, Plus } from "lucide-react";
 
 import { MODEL_CONNECTION_TEMPLATE_GROUPS, type ModelConnectionTemplate } from "./modelConnectionTemplates";
-
-function templateMark(template: ModelConnectionTemplate): string {
-  const value = `${template.provider} ${template.name}`.toLocaleLowerCase();
-  if (value.includes("deepseek")) return "DS";
-  if (value.includes("qwen") || value.includes("dashscope")) return "QW";
-  if (value.includes("anthropic")) return "AN";
-  if (value.includes("openai")) return "OA";
-  if (value.includes("moonshot") || value.includes("kimi")) return "KM";
-  if (value.includes("zai") || value.includes("bigmodel") || value.includes("glm")) return "GL";
-  if (value.includes("minimax")) return "MM";
-  if (value.includes("xai") || value.includes("grok")) return "XA";
-  if (value.includes("openrouter")) return "OR";
-  return template.name.slice(0, 2).toLocaleUpperCase();
-}
+import { providerMark } from "./providerPresentation";
 
 export function ConnectionTemplatePickerDialog(props: {
   open: boolean;
@@ -42,7 +29,7 @@ export function ConnectionTemplatePickerDialog(props: {
                 onClick={() => props.onSelect(template)}
               >
                 <span className="connection-template-icon" data-provider={template.provider}>
-                  {templateMark(template)}
+                  {providerMark(template.provider, template.name)}
                 </span>
                 <span><strong>{template.name}</strong><small>{template.description}</small><em>{template.builtinModels.length} 个常用模型</em></span>
                 <ChevronRight size={16} aria-hidden="true" />
