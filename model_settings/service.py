@@ -120,6 +120,8 @@ class ModelSettingsService:
                 )
                 self.store.save_model(enriched)
         except Exception:
+            # 连接元数据与密钥必须先于内置模型落库；任一步失败都要整体回滚，
+            # 否则界面会留下一个无法解释的半成品连接。
             if saved is not None:
                 self.store.delete_connection(saved.id)
             self._secrets.delete(secret_ref)
