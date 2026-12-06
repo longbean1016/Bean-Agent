@@ -59,6 +59,7 @@ from model_settings.discovery import (
 )
 from model_settings.models import ModelRoute
 from model_settings.provider_manager import ModelInvocationTestError, ProviderManager
+from model_settings.provider_config import ProviderConfigError, ProviderConfigService
 from model_settings.secrets import SecretStore, SecretStoreError, SqliteSecretStore
 from model_settings.service import (
     ModelCapabilityTestError,
@@ -514,15 +515,20 @@ def build_core_runtime(
     model_database = root / "model-settings.db"
     secrets = model_secret_store or SqliteSecretStore(model_database)
     model_store = ModelSettingsStore(model_database)
+    project_root = Path(__file__).resolve().parent.parent
     model_settings = ModelSettingsService(
         model_store,
         secrets,
         OpenAIModelDiscovery(),
         ModelCatalogService(root / "catalog" / "models-dev-catalog.json"),
         embedding_dimensions=config.memory.embedding.dimensions,
+        provider_config=ProviderConfigService(
+            project_root / "config" / "model-providers" / "builtin-providers.json"
+        ),
     )
     _import_legacy_model_settings(model_settings, config)
     model_settings.refresh_cached_profiles()
+    model_settings.sync_provider_config()
     provider_manager = ProviderManager(model_store, secrets, AdapterRegistry(), config.llm)
 
     memory: MemoryEngine | None = None
@@ -863,6 +869,10 @@ def create_fastapi_app(
         CatalogUpdateError,
         lambda _request, error: settings_error(502, "catalog_update_failed", error),
     )
+    app.add_exception_handler(
+        ProviderConfigError,
+        lambda _request, error: settings_error(500, "provider_config_invalid", error),
+    )
 
     @app.get("/api/settings")
     async def get_model_settings() -> dict[str, Any]:
@@ -878,6 +888,7 @@ def create_fastapi_app(
                 key: value for key, value in capability_routes.items() if key != "primary"
             },
             "catalog": settings.store.get_catalog_state(),
+            "provider_config": settings.provider_template_catalog(),
             "routing_required": not (
                 application.core.legacy_model_available
                 and not settings.store.list_connections()

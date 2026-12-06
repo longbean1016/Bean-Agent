@@ -412,6 +412,30 @@ export type ModelCapability = "primary" | "embedding" | "vision";
 /** 能力路由模式。后端可能返回 inherit/follow/follow_main，前端统一按 follow 处理。 */
 export type CapabilityRouteMode = "follow" | "inherit" | "follow_main" | "independent";
 
+export interface ProviderModelTemplate {
+  model_id: string;
+  display_name: string;
+  aliases: string[];
+  enabled: boolean;
+}
+
+export interface ProviderTemplate {
+  template_id: string;
+  name: string;
+  provider: string;
+  base_url: string;
+  default_adapter: ModelAdapterId;
+  wire_api: ModelWireApi;
+  description: string;
+  models: ProviderModelTemplate[];
+}
+
+export interface ProviderConfigPayload {
+  schema_version: number;
+  revision: number;
+  templates: ProviderTemplate[];
+}
+
 export interface ModelProfile {
   connection_id: string;
   model_id: string;
@@ -432,6 +456,8 @@ export interface ModelProfile {
   protocol?: "chat_completions" | "responses" | string;
   capability_source?: "catalog" | "probe" | "manual" | "unknown" | string;
   capability_confidence?: "high" | "medium" | "low" | string;
+  source?: "builtin" | "personal" | "discovered" | string;
+  enabled?: boolean;
   capabilities_json?: {
     reasoning?: {
       mode?: "toggle" | "effort" | string;
@@ -453,6 +479,8 @@ export interface ModelConnection {
   enabled: boolean;
   default_adapter: ModelAdapterId;
   wire_api?: ModelWireApi;
+  template_id?: string;
+  provider_config_revision?: number;
   revision: number;
   created_at: string;
   updated_at: string;
@@ -481,6 +509,7 @@ export interface CapabilityRouteState {
 
 export interface ModelSettingsPayload {
   connections: ModelConnection[];
+  provider_config?: ProviderConfigPayload;
   default_route: ModelRoute | null;
   catalog: { updated_at?: string | null };
   routing_required: boolean;

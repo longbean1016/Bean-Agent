@@ -26,6 +26,7 @@ from model_settings.models import (
 )
 from model_settings.provider_config import (
     BuiltinModelDefinition,
+    ProviderConfig,
     ProviderConfigService,
     ProviderTemplate,
 )
@@ -108,7 +109,18 @@ class ModelSettingsService:
             active_ids = {model.model_id for model in template.builtin_models}
             for definition in template.builtin_models:
                 current = existing.get(definition.model_id)
-                profile = self._builtin_profile(connection, template, definition)
+                if current is not None and current.source == "personal":
+                    # 个人模型一旦存在，模板同名成员不能接管其所有权；否则模板移除时
+                    # 用户手工配置会随内置成员一起被退役。
+                    continue
+                profile = self._builtin_profile(connection, template, definition, config)
+                if current is not None:
+                    # 非能力元数据必须保留，否则每次启动都会因时间戳变化推进 revision。
+                    profile = replace(
+                        profile,
+                        discovered_at=current.discovered_at,
+                        metadata_updated_at=current.metadata_updated_at,
+                    )
                 if current is not None and current.user_overrides:
                     profile = profile.with_overrides(current.user_overrides)
                 if current is not None and current.capability_source == "probe":
@@ -128,11 +140,11 @@ class ModelSettingsService:
                 target = self.store.get_model(connection.id, definition.model_id)
                 if target is None:
                     continue
-                allowed = (
-                    set(target.reasoning_options)
-                    if target.supports_reasoning is True
-                    else set()
-                )
+                allowed = self._normalize_model_reasoning_routes(target)
+                if not target.enabled or not target.available:
+                    # 别名迁移只能落到当前可用的新模型；否则保留旧路由，
+                    # 让路由校验明确暴露失效状态而不是制造新的非法路由。
+                    continue
                 for alias in definition.aliases:
                     current = existing.get(alias)
                     if current is None or current.source != "builtin":
@@ -163,6 +175,9 @@ class ModelSettingsService:
 
     def create_connection(self, values: dict[str, Any]) -> dict[str, Any]:
         api_key = _required_text(values.get("api_key"), "API Key", 4096)
+        if values.get("builtin_model_ids") not in (None, []):
+            # 内置成员只能由后端供应商模板决定，不能信任 Renderer 自报名单。
+            raise ModelSettingsValidationError("内置模型成员必须来自供应商模板")
         template_id = _optional_text(values.get("template_id"), 100)
         template: ProviderTemplate | None = None
         provider_revision = 0
@@ -174,7 +189,6 @@ class ModelSettingsService:
             if template is None:
                 raise ModelSettingsValidationError("供应商模板不存在")
             provider_revision = config.revision
-        builtin_model_ids = _builtin_model_ids(values.get("builtin_model_ids"))
         connection_id = uuid4().hex
         secret_ref = f"connection:{connection_id}"
         connection = ModelConnection(
@@ -206,22 +220,7 @@ class ModelSettingsService:
             saved = self.store.save_connection(connection)
             if template is not None:
                 for definition in template.builtin_models:
-                    self.store.save_model(self._builtin_profile(saved, template, definition))
-            else:
-                for model_id in builtin_model_ids:
-                    profile = ModelProfile(
-                        saved.id,
-                        model_id,
-                        model_id,
-                        protocol=saved.wire_api,
-                        source="builtin",
-                    )
-                    enriched = self._catalog.enrich(
-                        profile,
-                        provider=saved.provider,
-                        default_adapter=saved.default_adapter,
-                    )
-                    self.store.save_model(enriched)
+                    self.store.save_model(self._builtin_profile(saved, template, definition, config))
         except Exception:
             # 连接元数据与密钥必须先于内置模型落库；任一步失败都要整体回滚，
             # 否则界面会留下一个无法解释的半成品连接。
@@ -307,6 +306,7 @@ class ModelSettingsService:
                     item.id,
                     item.name,
                     protocol=connection.wire_api,
+                    source="discovered",
                 ),
                 provider=connection.provider,
                 default_adapter=connection.default_adapter,
@@ -381,6 +381,9 @@ class ModelSettingsService:
     def save_manual_model(self, connection_id: str, values: dict[str, Any]) -> dict[str, Any]:
         connection = self._connection(connection_id)
         model_id = _required_text(values.get("model_id"), "模型 ID", 300)
+        existing = self.store.get_model(connection_id, model_id)
+        if existing is not None and existing.source == "builtin":
+            raise ModelSettingsValidationError("该模型已由供应商模板管理")
         profile = ModelProfile(
             connection_id=connection.id,
             model_id=model_id,
@@ -723,28 +726,35 @@ class ModelSettingsService:
                 if replace(enriched, metadata_updated_at=profile.metadata_updated_at) != profile
                 else profile
             )
-            allowed = (
-                set(saved.reasoning_options)
-                if saved.supports_reasoning is True
-                else set()
-            )
-            replacements = {}
-            if "enabled" not in allowed and "high" in allowed:
-                # 旧 toggle 路由无法直接表达新 effort 能力；保留用户“要思考”
-                # 的意图，迁移到 high，而不是静默退回模型默认。
-                replacements["enabled"] = "high"
-            self.store.normalize_model_reasoning_routes(
-                saved.connection_id,
-                saved.model_id,
-                allowed,
-                replacements=replacements,
-            )
+            self._normalize_model_reasoning_routes(saved)
+
+    def _normalize_model_reasoning_routes(self, profile: ModelProfile) -> set[str]:
+        """能力变化后统一迁移或清理指向该模型的路由，避免旧档位继续生效。"""
+
+        allowed = (
+            set(profile.reasoning_options)
+            if profile.supports_reasoning is True
+            else set()
+        )
+        replacements = {}
+        if "enabled" not in allowed and "high" in allowed:
+            # 旧 toggle 路由无法直接表达新 effort 能力；保留用户“要思考”
+            # 的意图，迁移到 high，而不是静默退回模型默认。
+            replacements["enabled"] = "high"
+        self.store.normalize_model_reasoning_routes(
+            profile.connection_id,
+            profile.model_id,
+            allowed,
+            replacements=replacements,
+        )
+        return allowed
 
     def _builtin_profile(
         self,
         connection: ModelConnection,
         template: ProviderTemplate,
         definition: BuiltinModelDefinition,
+        provider_config: ProviderConfig,
     ) -> ModelProfile:
         profile = ModelProfile(
             connection.id,
@@ -768,6 +778,16 @@ class ModelSettingsService:
             provider=connection.provider,
             default_adapter=connection.default_adapter,
         )
+        rule_values = provider_config.model_rule_values(definition.model_id)
+        if rule_values:
+            # 规则和目录都用于补全能力，但规则属于配置 revision，必须覆盖目录猜测；
+            # 模板模型上的显式字段仍拥有最高优先级。
+            enriched = replace(
+                enriched,
+                **rule_values,
+                capability_source="catalog",
+                capability_confidence="high",
+            )
         explicit = {
             key: value
             for key, value in {
@@ -827,7 +847,7 @@ def _model_overrides(values: dict[str, Any]) -> dict[str, Any]:
     for key in (
         "display_name", "context_window", "max_output_tokens",
         "supports_tools", "supports_vision", "supports_reasoning",
-        "reasoning_options", "adapter", "protocol",
+        "reasoning_options", "adapter", "enabled", "protocol",
         "capabilities_json", "prompt_cache",
     ):
         if key not in values:
@@ -855,6 +875,9 @@ def _model_overrides(values: dict[str, Any]) -> dict[str, Any]:
             value = list(dict.fromkeys(str(item) for item in value))
         elif key == "display_name":
             value = _required_text(value, "显示名称", 300)
+        elif key == "enabled":
+            if not isinstance(value, bool):
+                raise ModelSettingsValidationError("enabled 必须是布尔值")
         elif value is not None:
             value = bool(value)
         result[key] = value
@@ -996,29 +1019,6 @@ def _required_text(value: Any, label: str, maximum: int) -> str:
     if len(text) > maximum:
         raise ModelSettingsValidationError(f"{label}过长")
     return text
-
-
-def _builtin_model_ids(value: Any) -> tuple[str, ...]:
-    """校验连接创建时的内置模型列表，保持顺序并去重。"""
-
-    if value is None:
-        return ()
-    if not isinstance(value, list):
-        raise ModelSettingsValidationError("内置模型列表无效")
-    if len(value) > 100:
-        raise ModelSettingsValidationError("内置模型列表不能超过 100 个")
-    result: list[str] = []
-    seen: set[str] = set()
-    for item in value:
-        if not isinstance(item, str):
-            raise ModelSettingsValidationError("内置模型列表无效")
-        model_id = item.strip()
-        if not model_id or len(model_id) > 300:
-            raise ModelSettingsValidationError("内置模型列表无效")
-        if model_id not in seen:
-            result.append(model_id)
-            seen.add(model_id)
-    return tuple(result)
 
 
 def _api_key_preview(value: str | None) -> str | None:

@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 import json
+import logging
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from model_settings.models import ADAPTER_IDS, REASONING_EFFORTS, WIRE_APIS
+
+
+logger = logging.getLogger(__name__)
 
 
 class ProviderConfigError(ValueError):
@@ -64,16 +70,34 @@ class ProviderTemplate:
 
 
 @dataclass(frozen=True, slots=True)
+class ModelRuleDefinition:
+    match: str
+    values: dict[str, Any]
+
+    def applies_to(self, model_id: str) -> bool:
+        # 与 ZCode 的 modelMatch 语义一致：整个模型 ID 必须匹配规则。
+        return re.fullmatch(self.match, model_id) is not None
+
+
+@dataclass(frozen=True, slots=True)
 class ProviderConfig:
     schema_version: int
     revision: int
     templates: tuple[ProviderTemplate, ...]
+    model_rules: tuple[ModelRuleDefinition, ...] = ()
 
     def template(self, template_id: str) -> ProviderTemplate | None:
         return next(
             (item for item in self.templates if item.template_id == template_id),
             None,
         )
+
+    def model_rule_values(self, model_id: str) -> dict[str, Any]:
+        values: dict[str, Any] = {}
+        for rule in self.model_rules:
+            if rule.applies_to(model_id):
+                values.update(rule.values)
+        return values
 
     def public_dict(self) -> dict[str, Any]:
         return {
@@ -101,6 +125,11 @@ class ProviderConfigService:
             config = _parse_config(payload)
         except Exception as error:
             if self._config is not None:
+                logger.warning(
+                    "供应商配置重新加载失败，继续使用 revision %s: %s",
+                    self._config.revision,
+                    error,
+                )
                 return self._config
             if isinstance(error, ProviderConfigError):
                 raise
@@ -114,10 +143,16 @@ def _parse_config(payload: Any) -> ProviderConfig:
     if not isinstance(payload, dict):
         raise ProviderConfigError("供应商配置必须是对象")
     schema_version = _positive_int(payload.get("schema_version"), "schema_version")
+    if schema_version != 1:
+        raise ProviderConfigError("schema_version 不受支持")
     revision = _positive_int(payload.get("revision"), "revision")
     raw_templates = payload.get("templates")
     if not isinstance(raw_templates, list):
         raise ProviderConfigError("templates 必须是数组")
+    raw_model_rules = payload.get("model_rules", [])
+    if not isinstance(raw_model_rules, list):
+        raise ProviderConfigError("model_rules 必须是数组")
+    model_rules = tuple(_parse_model_rule(item) for item in raw_model_rules)
     templates: list[ProviderTemplate] = []
     seen_templates: set[str] = set()
     for raw in raw_templates:
@@ -126,7 +161,51 @@ def _parse_config(payload: Any) -> ProviderConfig:
             raise ProviderConfigError(f"template_id 重复: {template.template_id}")
         seen_templates.add(template.template_id)
         templates.append(template)
-    return ProviderConfig(schema_version, revision, tuple(templates))
+    return ProviderConfig(schema_version, revision, tuple(templates), model_rules)
+
+
+def _parse_model_rule(value: Any) -> ModelRuleDefinition:
+    if not isinstance(value, dict):
+        raise ProviderConfigError("model_rules 项必须是对象")
+    match = _required_text(value.get("match"), "model_rules.match", 500)
+    try:
+        re.compile(match)
+    except re.error as error:
+        raise ProviderConfigError("model_rules.match 不是有效正则") from error
+    values: dict[str, Any] = {}
+    if value.get("context_window") is not None:
+        values["context_window"] = _positive_int(value["context_window"], "context_window")
+    if value.get("max_output_tokens") is not None:
+        values["max_output_tokens"] = _positive_int(
+            value["max_output_tokens"], "max_output_tokens"
+        )
+    for key in ("supports_tools", "supports_vision", "supports_reasoning"):
+        parsed = _optional_bool(value.get(key))
+        if parsed is not None:
+            values[key] = parsed
+    options = value.get("reasoning_options")
+    if options is not None:
+        if not isinstance(options, list) or any(
+            str(item) not in REASONING_EFFORTS for item in options
+        ):
+            raise ProviderConfigError("model_rules.reasoning_options 无效")
+        values["reasoning_options"] = tuple(dict.fromkeys(str(item) for item in options))
+    adapter = value.get("adapter")
+    if adapter is not None:
+        if str(adapter) not in ADAPTER_IDS:
+            raise ProviderConfigError("model_rules.adapter 无效")
+        values["adapter"] = str(adapter)
+    wire_api = value.get("wire_api")
+    if wire_api is not None:
+        if str(wire_api) not in WIRE_APIS:
+            raise ProviderConfigError("model_rules.wire_api 无效")
+        values["protocol"] = str(wire_api)
+    capabilities = value.get("capabilities_json")
+    if capabilities is not None:
+        if not isinstance(capabilities, dict):
+            raise ProviderConfigError("model_rules.capabilities_json 必须是对象")
+        values["capabilities_json"] = dict(capabilities)
+    return ModelRuleDefinition(match, values)
 
 
 def _parse_template(value: Any) -> ProviderTemplate:
@@ -134,8 +213,11 @@ def _parse_template(value: Any) -> ProviderTemplate:
         raise ProviderConfigError("模板必须是对象")
     template_id = _required_text(value.get("template_id"), "template_id", 100)
     name = _required_text(value.get("name"), f"{template_id}.name", 120)
-    provider = _optional_text(value.get("provider"), f"{template_id}.provider", 80)
+    provider = _required_text(value.get("provider"), f"{template_id}.provider", 80)
     base_url = _required_text(value.get("base_url"), f"{template_id}.base_url", 1000).rstrip("/")
+    parsed_url = urlsplit(base_url)
+    if parsed_url.scheme not in {"http", "https"} or not parsed_url.netloc:
+        raise ProviderConfigError(f"{template_id}.base_url 必须是有效的 HTTP/HTTPS 地址")
     wire_api = _required_text(value.get("wire_api"), f"{template_id}.wire_api", 80)
     if wire_api not in WIRE_APIS:
         raise ProviderConfigError(f"{template_id}.wire_api 无效")
@@ -266,6 +348,7 @@ def _optional_bool(value: Any) -> bool | None:
 
 __all__ = [
     "BuiltinModelDefinition",
+    "ModelRuleDefinition",
     "ProviderConfig",
     "ProviderConfigError",
     "ProviderConfigService",

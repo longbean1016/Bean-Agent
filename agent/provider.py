@@ -28,6 +28,7 @@ from agent.config_models import LLMConfig, VisionConfig
 from agent.context_budget import estimate_payload_tokens, estimate_tokens
 from agent.model_capabilities import resolve_context_window
 from agent.provider_cache import ProviderCachePolicy
+from wire_api import WIRE_APIS
 from agent.tool_schema_plan import (
     ToolSchemaPlan,
     ToolSchemaMode,
@@ -1985,6 +1986,8 @@ _WIRE_ADAPTERS: dict[str, type[WireAPIAdapter]] = {
     ResponsesWireAdapter.protocol: ResponsesWireAdapter,
     AnthropicMessagesWireAdapter.protocol: AnthropicMessagesWireAdapter,
 }
+if frozenset(_WIRE_ADAPTERS) != WIRE_APIS:
+    raise RuntimeError("Wire API 设置白名单与 Provider 适配器注册表不一致")
 
 
 def supported_wire_apis() -> tuple[str, ...]:

@@ -7,6 +7,8 @@ from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
 
+from wire_api import WIRE_APIS
+
 
 ADAPTER_IDS = frozenset({
     "generic_openai",
@@ -14,7 +16,6 @@ ADAPTER_IDS = frozenset({
     "qwen_dashscope",
     "openai_reasoning",
 })
-WIRE_APIS = frozenset({"chat_completions", "responses", "anthropic_messages"})
 # 能力路由复用 ``model_routes.scope``，不为每种能力增加重复的关系型列。
 # primary 是主对话模型；其余能力没有独立覆盖时自动回退到 primary。
 MODEL_CAPABILITIES = ("primary", "embedding", "vision")
@@ -99,7 +100,7 @@ class ModelProfile:
         allowed = {
             "display_name", "context_window", "max_output_tokens",
             "supports_tools", "supports_vision", "supports_reasoning",
-            "reasoning_options", "adapter",
+            "reasoning_options", "adapter", "enabled",
             "protocol", "capabilities_json", "prompt_cache",
         }
         values = {key: value for key, value in overrides.items() if key in allowed}
