@@ -800,6 +800,49 @@ it("设为默认时会话路由保存失败不显示成功提示", async () => {
   expect(screen.queryByText(/已设为默认并切换当前会话/)).not.toBeInTheDocument();
 });
 
+it("OpenRouter 模板使用可发现模型的 API 根路径", async () => {
+  render(<ModelSettingsPage
+    settings={settings}
+    onBack={vi.fn()}
+    onRefresh={vi.fn(async () => settings)}
+    onDefaultRoute={vi.fn()}
+  />);
+
+  fireEvent.click(await screen.findByRole("button", { name: "新增连接" }));
+  fireEvent.click(screen.getByRole("button", { name: /OpenRouter/ }));
+
+  expect(screen.getByPlaceholderText("https://api.example.com/v1")).toHaveValue("https://openrouter.ai/api/v1");
+});
+
+it("修改模板供应商后清除内置模型预览", async () => {
+  let savedBody: Record<string, unknown> | undefined;
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input) === "/api/settings/connections") {
+      savedBody = JSON.parse(String(init?.body));
+      return { ok: true, json: async () => ({ ...settings.connections[0], id: "custom" }) } as Response;
+    }
+    return { ok: true, json: async () => ({}) } as Response;
+  }));
+  render(<ModelSettingsPage
+    settings={settings}
+    onBack={vi.fn()}
+    onRefresh={vi.fn(async () => settings)}
+    onDefaultRoute={vi.fn()}
+  />);
+
+  fireEvent.click(await screen.findByRole("button", { name: "新增连接" }));
+  fireEvent.click(screen.getByRole("button", { name: /DeepSeek 官方/ }));
+  expect(screen.getByText("将预置 4 个常用模型")).toBeVisible();
+  fireEvent.change(screen.getByPlaceholderText("如 deepseek、qwen、openai，可留空"), {
+    target: { value: "private" },
+  });
+  expect(screen.queryByText("将预置 4 个常用模型")).not.toBeInTheDocument();
+  fireEvent.change(screen.getByPlaceholderText("输入 API Key"), { target: { value: "secret" } });
+  fireEvent.click(screen.getByRole("button", { name: "保存连接" }));
+
+  await waitFor(() => expect(savedBody).not.toHaveProperty("builtin_model_ids"));
+});
+
 it("从 Anthropic Messages 模板创建连接", async () => {
   let savedBody: Record<string, unknown> | undefined;
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
