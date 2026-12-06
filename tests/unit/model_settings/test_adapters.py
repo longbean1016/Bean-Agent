@@ -119,6 +119,34 @@ def test_dashscope_non_stream_response_preserves_reasoning_content() -> None:
     assert fields == {"reasoning_content": "internal steps"}
 
 
+def test_registry_maps_legacy_strategy_inside_generic_snapshot() -> None:
+    profile = ModelProfile(
+        "one",
+        "reasoner",
+        "Reasoner",
+        request_profile="generic",
+        capabilities_json={
+            "request_profile_definition": {
+                "profile_id": "generic",
+                "strategy": "deepseek",
+            }
+        },
+    )
+    strategy = RequestProfileRegistry().create(profile)
+
+    assert strategy.normalize_effort("reasoner", "xhigh") == "max"
+    assert strategy.definition.ensure_tool_reasoning_content is True
+
+
+def test_registry_maps_legacy_profile_identifier_to_declarative_profile() -> None:
+    profile = ModelProfile(
+        "one", "reasoner", "Reasoner", request_profile="deepseek"
+    )
+    strategy = RequestProfileRegistry().create(profile)
+
+    assert strategy.normalize_effort("reasoner", "xhigh") == "max"
+
+
 def test_profile_normalizes_unified_effort_before_protocol_mapping() -> None:
     deepseek = _profile_strategy("deepseek_reasoning")
     assert deepseek.normalize_effort("deepseek-v4-flash", "medium") == "high"

@@ -126,4 +126,12 @@ class RequestProfileDefinition:
         }
 
 
-__all__ = ["RequestProfileDefinition"]
+GENERIC_REQUEST_PROFILE = RequestProfileDefinition(
+    "generic",
+    # 通用兼容链无法安全解释厂商私有 thinking 别名，必须显式丢弃；
+    # 专用 Profile 会先把它们归一化，再写入自己的协议字段。
+    drop_extra_body_keys=("enable_thinking", "thinking", "reasoning_effort"),
+)
+
+
+__all__ = ["GENERIC_REQUEST_PROFILE", "RequestProfileDefinition"]

@@ -321,13 +321,21 @@ def _parse_request_profile(value: Any) -> RequestProfileDefinition:
         if field_name in value and not isinstance(value[field_name], bool):
             raise ProviderConfigError(f"request_profiles.{field_name} 必须是布尔值")
 
-    legacy_profile_id = normalize_request_profile(
-        raw.get("profile_id") or raw.get("strategy")
+    declared_profile_id = str(raw.get("profile_id") or "").strip()
+    legacy_strategy = str(raw.get("strategy") or "").strip()
+    raw_profile_id = (
+        legacy_strategy
+        if legacy_strategy and declared_profile_id in {"", "generic"}
+        else declared_profile_id or "generic"
     )
-    base = BUILTIN_REQUEST_PROFILE_MAP.get(
-        legacy_profile_id,
-        BUILTIN_REQUEST_PROFILE_MAP["generic"],
-    )
+    legacy_profile_id = normalize_request_profile(raw_profile_id)
+    if raw_profile_id in BUILTIN_REQUEST_PROFILE_MAP or raw_profile_id in ADAPTER_IDS:
+        base = BUILTIN_REQUEST_PROFILE_MAP.get(
+            legacy_profile_id,
+            BUILTIN_REQUEST_PROFILE_MAP["generic"],
+        )
+    else:
+        base = RequestProfileDefinition(raw_profile_id)
     merged = base.to_dict()
     is_legacy_snapshot = bool(str(value.get("strategy") or "").strip())
     for key, field_value in raw.items():

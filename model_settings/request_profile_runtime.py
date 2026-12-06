@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from agent.provider import ConfiguredRequestProfileStrategy
-from model_settings.models import ModelProfile
+from model_settings.models import ADAPTER_IDS, ModelProfile
 from model_settings.request_profiles import (
     BUILTIN_REQUEST_PROFILE_MAP,
     RequestProfileDefinition,
@@ -20,20 +20,31 @@ class RequestProfileRegistry:
     def _definition(self, profile: ModelProfile) -> RequestProfileDefinition:
         raw = profile.capabilities_json.get("request_profile_definition")
         if not isinstance(raw, dict):
+            profile_id = normalize_request_profile(profile.request_profile)
             return BUILTIN_REQUEST_PROFILE_MAP.get(
-                profile.request_profile,
+                profile_id,
                 BUILTIN_REQUEST_PROFILE_MAP["generic"],
             )
 
         # 旧快照可能只保存 strategy 和少量字段。先按 profile ID 或旧标识找到
         # 对应内置定义，再用快照覆盖，避免升级后丢失尚未迁移的消息与思考规则。
-        legacy_profile_id = normalize_request_profile(
-            raw.get("profile_id") or raw.get("strategy") or profile.request_profile
+        declared_profile_id = str(raw.get("profile_id") or "").strip()
+        legacy_strategy = str(raw.get("strategy") or "").strip()
+        raw_profile_id = (
+            legacy_strategy
+            if legacy_strategy and declared_profile_id in {"", "generic"}
+            else declared_profile_id or profile.request_profile or "generic"
         )
-        base = BUILTIN_REQUEST_PROFILE_MAP.get(
-            legacy_profile_id,
-            BUILTIN_REQUEST_PROFILE_MAP["generic"],
-        )
+        legacy_profile_id = normalize_request_profile(raw_profile_id)
+        # 内置或旧 adapter 标识继承对应内置定义；自定义 Profile 从空声明
+        # 开始，避免无意继承 generic 的字段丢弃规则或其他厂商语义。
+        if raw_profile_id in BUILTIN_REQUEST_PROFILE_MAP or raw_profile_id in ADAPTER_IDS:
+            base = BUILTIN_REQUEST_PROFILE_MAP.get(
+                legacy_profile_id,
+                BUILTIN_REQUEST_PROFILE_MAP["generic"],
+            )
+        else:
+            base = RequestProfileDefinition(raw_profile_id)
         merged = base.to_dict()
         is_legacy_snapshot = bool(str(raw.get("strategy") or "").strip())
         for key, value in raw.items():

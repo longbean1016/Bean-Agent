@@ -294,6 +294,33 @@ def test_template_model_can_reference_configured_request_profile(tmp_path: Path)
     assert profile.thinking_parameter == "thinking.type"
     assert profile.reasoning_effort_map == {"high": "deep"}
 
+def test_generic_profile_with_legacy_strategy_migrates_to_builtin_definition(
+    tmp_path: Path,
+) -> None:
+    path = write_config(tmp_path / "providers.json", {
+        "schema_version": 1,
+        "revision": 9,
+        "request_profiles": [{
+            "profile_id": "generic",
+            "strategy": "deepseek",
+        }],
+        "templates": [{
+            "template_id": "test",
+            "name": "Test",
+            "provider": "test",
+            "base_url": "https://example.com/v1",
+            "wire_api": "chat_completions",
+            "models": [{"model_id": "model"}],
+        }],
+    })
+
+    profile = ProviderConfigService(path).load().request_profile("generic")
+
+    assert profile is not None
+    assert profile.normalize_effort_map == {"medium": "high", "xhigh": "max"}
+    assert profile.ensure_tool_reasoning_content is True
+
+
 def test_request_profile_rejects_empty_protocol_allow_list(tmp_path: Path) -> None:
     path = write_config(tmp_path / "providers.json", {
         "schema_version": 1,

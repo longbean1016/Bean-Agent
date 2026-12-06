@@ -2655,7 +2655,7 @@ class Pipeline:
             thinking=merged_turn_thinking(),
             # 达到最大迭代次数的 fallback 路径没有真正完成终答，没有单轮终答
             # 思考可记录。留空时持久化为空字符串，下次重建历史走 fallback 机制
-            # 使用旧 ``reasoning_content`` 字段或 strategy 临场补齐 ``reasoning_content=""``。
+            # 使用旧 ``reasoning_content`` 字段或请求 Profile 规则补齐 ``reasoning_content=""``。
             final_reasoning="",
             tool_chain=tool_chain,
             tools_used=list(dict.fromkeys(tools_used)),
