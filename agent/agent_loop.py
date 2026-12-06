@@ -17,6 +17,7 @@ from agent.event_bus import (
     TurnCommitted,
     TurnQueued,
     TurnQueueRejected,
+    TurnFinished,
     TurnStarted,
 )
 from agent.message_bus import InboundMessage, MessageBus, OutboundMessage, PipelineResult
@@ -174,9 +175,15 @@ class AgentLoop:
         )
         self._active_tasks[message.session_key] = task
         self._active_turn_ids[message.session_key] = turn_id
+        turn_status = "error"
         try:
-            await self._process_message(message, turn_id)
+            turn_status = await self._process_message(message, turn_id)
         finally:
+            await self._events.emit(TurnFinished(
+                session_key=message.session_key,
+                turn_id=turn_id,
+                status=turn_status,
+            ))
             if self._active_tasks.get(message.session_key) is task:
                 self._active_tasks.pop(message.session_key, None)
                 self._active_turn_ids.pop(message.session_key, None)
@@ -209,7 +216,7 @@ class AgentLoop:
 
         return self._scheduler.is_busy(session_key)
 
-    async def _process_message(self, message: InboundMessage, turn_id: str) -> None:
+    async def _process_message(self, message: InboundMessage, turn_id: str) -> str:
         request_id = str(message.metadata.get("request_id") or "")
         # 用户消息在推理结束后才批量落库，因此工具执行前只能从 Session 的
         # 权威 next_seq 预测 ID。系统值必须覆盖入站同名字段，避免伪造 evidence。
@@ -234,7 +241,7 @@ class AgentLoop:
         except asyncio.CancelledError:
             # Channel 已同步返回 turn.interrupted；这里不写 Session 或发送 final，避免覆盖前端半截回复。
             await self._sessions.delete_if_empty(message.session_key)
-            return
+            return "cancelled"
         except Exception as error:
             logger.exception("Agent 推理异常: session_key=%s", message.session_key)
             snapshotter = getattr(self._pipeline, "snapshot_interrupt_state", None)
@@ -259,7 +266,7 @@ class AgentLoop:
                     **({"generated_at": terminal_timing.get("ended_at")} if terminal_timing.get("ended_at") else {}),
                 },
             ))
-            return
+            return "error"
 
         session = await self._sessions.get_or_create(message.session_key)
         context_retry = dict(getattr(result, "context_retry", {}) or {})
@@ -360,6 +367,8 @@ class AgentLoop:
                 **({"generated_at": turn_ended_at} if turn_ended_at else {}),
             },
         ))
+        return "ok"
+
     async def _persist_terminal_turn(
         self,
         message: InboundMessage,

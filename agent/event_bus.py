@@ -100,6 +100,44 @@ class SessionUsageUpdated:
 
 
 @dataclass(frozen=True, slots=True)
+class GenerationStarted:
+    """一次 Provider 模型请求开始；不携带 Prompt 正文。"""
+
+    session_key: str
+    turn_id: str
+    iteration: int
+    attempt: str
+    provider: str
+    model: str
+    wire_api: str
+    message_count: int
+    tool_count: int
+    endpoint_host: str = ""
+    adapter: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class GenerationCompleted:
+    """一次 Provider 模型请求结束，携带归一化 usage 和可选输出。"""
+
+    session_key: str
+    turn_id: str
+    iteration: int
+    attempt: str
+    status: str
+    duration_ms: int
+    usage_available: bool = False
+    output_text: str = ""
+    tool_names: tuple[str, ...] = ()
+    uncached_input_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
+    output_tokens: int = 0
+    total_input_tokens: int = 0
+    error: str = ""
+
+
+@dataclass(frozen=True, slots=True)
 class TurnQueued:
     """普通 Turn 已进入全局等待队列，position 从 1 开始。"""
 
@@ -206,6 +244,17 @@ class TurnCommitted:
 
 
 @dataclass(frozen=True, slots=True)
+class TurnFinished:
+    """Turn 已进入终态；观察者用它关闭根 Trace，不改变业务语义。"""
+
+    session_key: str
+    turn_id: str
+    status: str
+    duration_ms: int | None = None
+    reason: str = ""
+
+
+@dataclass(frozen=True, slots=True)
 class SessionUpdated:
     """会话目录摘要已更新，可安全推送给前端刷新标题和排序。"""
 
@@ -262,6 +311,8 @@ __all__ = [
     "ContextCompactionStarted",
     "ContextUsageUpdated",
     "SessionUsageUpdated",
+    "GenerationStarted",
+    "GenerationCompleted",
     "EventBus",
     "EventHandler",
     "SessionUpdated",
@@ -272,6 +323,7 @@ __all__ = [
     "ToolCallCompleted",
     "ToolCallStarted",
     "TurnCommitted",
+    "TurnFinished",
     "TurnQueued",
     "TurnQueueRejected",
     "TurnStarted",

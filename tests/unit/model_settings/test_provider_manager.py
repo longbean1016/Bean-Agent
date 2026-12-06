@@ -6,7 +6,11 @@ from agent.config_models import LLMConfig
 from model_settings.adapters import AdapterRegistry
 from model_settings.catalog import ModelCatalogService
 from model_settings.models import ModelConnection, ModelProfile, ModelRoute
-from model_settings.provider_manager import ModelInvocationTestError, ProviderManager
+from model_settings.provider_manager import (
+    ModelInvocationTestError,
+    ProviderManager,
+    provider_label_from_url,
+)
 from model_settings.secrets import MemorySecretStore
 from model_settings.service import ModelSettingsService, ModelSettingsValidationError
 from model_settings.store import ModelSettingsStore
@@ -22,11 +26,13 @@ def setup(
     *,
     protocol: str = "chat_completions",
     capabilities_json: dict[str, object] | None = None,
+    provider: str = "deepseek",
+    base_url: str = "https://example.com/v1",
 ):
     store = ModelSettingsStore(tmp_path / "models.db")
     secrets = MemorySecretStore()
     connection = store.save_connection(ModelConnection(
-        "one", "连接", "deepseek", "https://example.com/v1", "connection:one"
+        "one", "连接", provider, base_url, "connection:one"
     ))
     profile = store.save_model(ModelProfile(
         "one", "reasoner", "Reasoner", context_window=64000, max_output_tokens=8000,
@@ -326,3 +332,33 @@ async def test_model_test_classifies_forbidden_without_upstream_body(tmp_path: P
     assert "连接“连接”" in str(captured.value)
     assert "sensitive" not in str(captured.value)
     await manager.close()
+
+def test_provider_label_from_url_maps_known_hosts_and_preserves_unknown_hosts() -> None:
+    assert provider_label_from_url("https://amr-link.open-design.ai/v1") == "opendesign"
+    assert provider_label_from_url("https://api.deepseek.com/v1") == "deepseek"
+    assert provider_label_from_url("https://custom.example.com/v1") == "custom.example.com"
+    assert provider_label_from_url("not-a-url") == ""
+
+
+@pytest.mark.asyncio
+async def test_provider_label_falls_back_to_url_not_connection_name(tmp_path: Path) -> None:
+    store, settings, manager, _connection, _profile = setup(
+        tmp_path,
+        provider="",
+        base_url="https://amr-link.open-design.ai/v1",
+    )
+    try:
+        frozen = manager.freeze(
+            settings,
+            session_key="web:provider-label",
+            requested=ModelRoute("one", "reasoner"),
+        )
+        lease = await manager.acquire(frozen.metadata())
+        assert lease.provider.provider_name == ""
+        assert lease.provider.provider_label == "opendesign"
+        assert lease.provider.endpoint_host == "amr-link.open-design.ai"
+        assert lease.provider.adapter_name == "deepseek"
+        await manager.release(lease)
+    finally:
+        await manager.close()
+        store.close()

@@ -34,6 +34,8 @@ from agent.event_bus import (
     ContextCompactionFailed,
     ContextCompactionStarted,
     ContextUsageUpdated,
+    GenerationCompleted,
+    GenerationStarted,
     EventBus,
     SessionUsageUpdated,
     StreamDeltaReady,
@@ -580,25 +582,98 @@ class Pipeline:
             return await self._process_with_provider(message, turn_id=turn_id, provider=self._provider)
         lease = await self._provider_manager.acquire(route)
         try:
-            cache_policy = getattr(
-                getattr(lease, "route", None),
-                "prompt_cache_policy",
-                None,
-            )
-            tool_schema_policy = getattr(
-                getattr(lease, "route", None),
-                "tool_schema_policy",
-                None,
-            )
+            lease_route = getattr(lease, "route", None)
+            cache_policy = getattr(lease_route, "prompt_cache_policy", None)
+            tool_schema_policy = getattr(lease_route, "tool_schema_policy", None)
+            # 中转/聚合连接可能没有单独的 provider 标识；connection_name 仍然
+            # 是稳定的观测维度，可作为 provider 缺失时的回退值。
+            provider_label = str(getattr(lease_route, "connection_name", "") or "")
             return await self._process_with_provider(
                 message,
                 turn_id=turn_id,
                 provider=lease.provider,
                 prompt_cache_policy=cache_policy,
                 tool_schema_policy=tool_schema_policy,
+                provider_label=provider_label,
             )
         finally:
             await self._provider_manager.release(lease)
+
+    async def _call_provider_observed(
+        self,
+        provider: ProviderApi,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+        *,
+        session_key: str,
+        turn_id: str,
+        iteration: int,
+        attempt: str,
+        provider_label: str = "",
+        **kwargs: Any,
+    ) -> LLMResponse:
+        """包装一次 Provider 请求，并发出不阻塞主链的观测事件。"""
+
+        await self._events.emit(GenerationStarted(
+            session_key=session_key,
+            turn_id=turn_id,
+            iteration=iteration,
+            attempt=attempt,
+            provider=str(
+                getattr(provider, "provider_label", "")
+                or getattr(provider, "provider_name", "")
+                or provider_label,
+            ),
+            model=str(getattr(provider, "model", "") or ""),
+            wire_api=str(getattr(provider, "wire_api", "") or ""),
+            message_count=len(messages),
+            tool_count=len(tools or ()),
+            endpoint_host=str(getattr(provider, "endpoint_host", "") or ""),
+            adapter=str(getattr(provider, "adapter_name", "") or ""),
+        ))
+        started_monotonic = time.perf_counter()
+        try:
+            response = await provider.chat(messages, tools, **kwargs)
+        except asyncio.CancelledError:
+            await self._events.emit(GenerationCompleted(
+                session_key=session_key,
+                turn_id=turn_id,
+                iteration=iteration,
+                attempt=attempt,
+                status="cancelled",
+                duration_ms=_elapsed_monotonic_ms(started_monotonic),
+            ))
+            raise
+        except Exception as error:
+            await self._events.emit(GenerationCompleted(
+                session_key=session_key,
+                turn_id=turn_id,
+                iteration=iteration,
+                attempt=attempt,
+                status="error",
+                duration_ms=_elapsed_monotonic_ms(started_monotonic),
+                error=type(error).__name__,
+            ))
+            raise
+
+        usage = response.usage if isinstance(response.usage, ProviderUsage) else None
+        await self._events.emit(GenerationCompleted(
+            session_key=session_key,
+            turn_id=turn_id,
+            iteration=iteration,
+            attempt=attempt,
+            status="ok",
+            duration_ms=_elapsed_monotonic_ms(started_monotonic),
+            usage_available=usage is not None,
+            output_text=str(response.content or ""),
+            tool_names=tuple(call.name for call in response.tool_calls),
+            uncached_input_tokens=(usage.uncached_input_tokens if usage else 0),
+            cache_read_tokens=(usage.cache_read_tokens if usage else 0),
+            cache_write_tokens=(usage.cache_write_tokens if usage else 0),
+            output_tokens=(usage.output_tokens if usage else 0),
+            total_input_tokens=(usage.prompt_tokens_total if usage else 0),
+        ))
+        return response
 
     async def _process_with_provider(
         self,
@@ -608,6 +683,7 @@ class Pipeline:
         provider: ProviderApi,
         prompt_cache_policy: ProviderCachePolicy | None = None,
         tool_schema_policy: ToolSchemaPolicy | None = None,
+        provider_label: str = "",
     ) -> PipelineResult:
         turn_started_at = datetime.now(_LOCAL_TZ).isoformat()
         presentation = TurnPresentation(turn_started_at)
@@ -1531,9 +1607,15 @@ class Pipeline:
                             storage_suffix=current_usage_storage_suffix,
                         )
 
-                    response = await provider.chat(
+                    response = await self._call_provider_observed(
+                        provider,
                         model_messages,
                         tool_schemas,
+                        session_key=message.session_key,
+                        turn_id=turn_id,
+                        iteration=iteration,
+                        attempt="main",
+                        provider_label=provider_label,
                         tool_choice="auto",
                         on_content_delta=on_delta,
                         on_usage=on_usage,
@@ -1896,9 +1978,15 @@ class Pipeline:
                             storage_suffix=retry_usage_storage_suffix,
                         )
 
-                    retry = await provider.chat(
+                    retry = await self._call_provider_observed(
+                        provider,
                         [*last_base_messages, *react_messages],
-                        tools=[],
+                        [],
+                        session_key=message.session_key,
+                        turn_id=turn_id,
+                        iteration=iteration,
+                        attempt="empty_retry",
+                        provider_label=provider_label,
                         tool_choice="none",
                         on_request=on_retry_request,
                         on_usage=on_retry_usage,
