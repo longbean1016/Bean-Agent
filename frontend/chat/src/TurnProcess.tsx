@@ -17,10 +17,13 @@ type Props = {
 export const TurnProcess = memo(function TurnProcess({ message, parts, disclosure, disclosureKey,
   approvals, approvalDecisionRequests, onApprovalDecision, renderText }: Props) {
   const final = Boolean(message.presentation?.final || !message.streaming);
+  const failedOrStopped = message.status === "interrupted" || message.status === "error";
+  // 完成后的思考/工具是用户需要看到的真实过程；失败或停止状态仍默认折叠，避免把半成品当成完整过程。
+  const defaultOpen = !final || (parts.length > 0 && !failedOrStopped);
   const phaseKey = `${disclosureKey}:process:${final ? "final" : "running"}`;
   const [choice, setChoice] = useState<{ key: string; open: boolean } | null>(null);
-  // 每个阶段只应用一次默认值；用户在最终正文生成期间手动展开后不再被流式更新覆盖。
-  const open = choice?.key === phaseKey ? choice.open : disclosure.get(phaseKey) ?? !final;
+  // 每个阶段只应用一次默认值；用户手动切换后不再被流式更新覆盖。
+  const open = choice?.key === phaseKey ? choice.open : disclosure.get(phaseKey) ?? defaultOpen;
   const toolProps = { disclosure, disclosureKey, approvalDecisionRequests, onApprovalDecision };
   const toolsById = new Map(message.tools.map((tool) => [tool.callId, tool]));
   return <section className="turn-process">
@@ -40,6 +43,7 @@ export const TurnProcess = memo(function TurnProcess({ message, parts, disclosur
             message.presentation ? message.presentation.parts.at(-1)?.id === part.id
               : parts.at(-1)?.id === part.id && !message.content
           ))}
+          thinkingDefaultOpen={Boolean(final && !failedOrStopped)}
           interrupted={message.status === "interrupted"} />)}
       </Collapsible.Content>
     </Collapsible.Root>
@@ -49,9 +53,9 @@ export const TurnProcess = memo(function TurnProcess({ message, parts, disclosur
 });
 
 // 已完成段落保持引用稳定，正文分片不能触发全部历史过程的 Markdown 重渲染。
-const ProcessItem = memo(function ProcessItem({ part, tool, disclosure, disclosureKey, renderText, thinkingRunning, interrupted }: {
+const ProcessItem = memo(function ProcessItem({ part, tool, disclosure, disclosureKey, renderText, thinkingRunning, thinkingDefaultOpen, interrupted }: {
   part: ProcessPart; tool?: ToolActivity; disclosure: ToolDisclosureState; disclosureKey: string;
-  renderText: Props["renderText"]; thinkingRunning: boolean; interrupted: boolean;
+  renderText: Props["renderText"]; thinkingRunning: boolean; thinkingDefaultOpen: boolean; interrupted: boolean;
 }) {
   if (part.kind === "tool") return tool ? <ToolTimeline disclosure={disclosure} disclosureKey={disclosureKey}
     tools={[part.memory_result ? { ...tool, memoryResult: part.memory_result } : tool]}
@@ -61,7 +65,7 @@ const ProcessItem = memo(function ProcessItem({ part, tool, disclosure, disclosu
     <MemoryResults query={part.query} items={part.items} origin="本轮自动检索" />
     {part.duration_ms !== undefined ? <p className="process-detail-time">检索耗时 {formatCompactDuration(part.duration_ms)}</p> : null}
   </ProcessDisclosure>;
-  if (part.kind === "thinking") return <ProcessDisclosure id={`${disclosureKey}:${part.id}`} disclosure={disclosure}
+  if (part.kind === "thinking") return <ProcessDisclosure id={`${disclosureKey}:${part.id}`} disclosure={disclosure} defaultOpen={thinkingDefaultOpen}
     label={thinkingRunning ? "正在思考…" : interrupted ? "思考已停止" : "思考"} icon={<Atom size={16} />}>
     {renderText(part.text, false)}
   </ProcessDisclosure>;
@@ -82,12 +86,14 @@ function WorkDuration({ message }: { message: ChatMessage }) {
   return <span>{label}{elapsed === undefined ? "" : ` ${formatCompactDuration(elapsed)}`}</span>;
 }
 
-function ProcessDisclosure({ id, disclosure, label, icon, children }: {
-  id: string; disclosure: ToolDisclosureState; label: string; icon: ReactNode; children: ReactNode;
+function ProcessDisclosure({ id, disclosure, label, icon, children, defaultOpen = false }: {
+  id: string; disclosure: ToolDisclosureState; label: string; icon: ReactNode; children: ReactNode; defaultOpen?: boolean;
 }) {
-  const [open, setOpen] = useState(() => disclosure.get(id) ?? false);
+  const [choice, setChoice] = useState<boolean | null>(null);
+  // 默认值可能在流式结束或失败状态变化时更新；用户一旦手动切换，以用户选择为准。
+  const open = choice ?? disclosure.get(id) ?? defaultOpen;
   return <Collapsible.Root className="process-disclosure" open={open} onOpenChange={(value) => {
-    disclosure.set(id, value); setOpen(value);
+    disclosure.set(id, value); setChoice(value);
   }}>
     <Collapsible.Trigger className="process-row">{icon}<span>{label}</span>
       {label.startsWith("已检索") ? <Check size={13} className="process-success" /> : null}

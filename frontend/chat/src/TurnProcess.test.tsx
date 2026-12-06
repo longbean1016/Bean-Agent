@@ -32,12 +32,14 @@ it("过程按顺序显示且思考/记忆/技能均默认收起，终答时统�
   const final = { ...message, presentation: { ...presentation, final: true } };
   rerender(<TurnProcess {...initial} message={final} />);
   const trigger = screen.getByRole("button", { name: /工作中/ });
-  expect(trigger).toHaveAttribute("aria-expanded", "false");
-  fireEvent.click(trigger);
-  rerender(<TurnProcess {...initial} message={{ ...final, content: "回答继续增长" }} />);
   expect(trigger).toHaveAttribute("aria-expanded", "true");
+  expect(screen.getByText("先查看天气")).toBeVisible();
+  fireEvent.click(trigger);
+  expect(trigger).toHaveAttribute("aria-expanded", "false");
+  rerender(<TurnProcess {...initial} message={{ ...final, content: "回答继续增长" }} />);
+  expect(trigger).toHaveAttribute("aria-expanded", "false");
   rerender(<TurnProcess {...initial} message={{ ...final, streaming: false, durationMs: 4200 }} />);
-  expect(screen.getByRole("button", { name: "已工作 4.2 秒" })).toHaveAttribute("aria-expanded", "true");
+  expect(screen.getByRole("button", { name: "已工作 4.2 秒" })).toHaveAttribute("aria-expanded", "false");
 });
 
 it("工作时钟包含正文生成时间，完成后冻结；历史缺时长不编造", () => {

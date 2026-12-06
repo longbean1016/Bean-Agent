@@ -809,9 +809,8 @@ it("工具完成后显示完成勾并保留语义动作文案", async () => {
   });
 
   const group = screen.getByRole("button", { name: /已工作/ });
-  expect(group).toHaveAttribute("aria-expanded", "false");
+  expect(group).toHaveAttribute("aria-expanded", "true");
   expect(group.querySelector("svg.lucide-activity")).not.toBeInTheDocument();
-  fireEvent.click(group);
   expect(screen.getByText("运行了命令")).toBeVisible();
   expect(screen.getByText("已使用浏览器运行了命令")).toBeVisible();
   expect(screen.getByText("已向 Backend tool timing 发送消息")).toBeVisible();
