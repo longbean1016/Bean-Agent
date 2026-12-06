@@ -129,6 +129,7 @@ def test_catalog_uses_known_deepseek_effort_levels_for_v41_flash(tmp_path: Path)
     path.write_text(json.dumps({
         "providers": {"deepseek": {"models": {"deepseek-v4.1-flash": {
             "reasoning": True,
+            "reasoning_options": {"type": "toggle"},
             "tool_call": True,
         }}}},
     }), encoding="utf-8")

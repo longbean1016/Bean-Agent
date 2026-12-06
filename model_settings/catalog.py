@@ -62,9 +62,11 @@ class ModelCatalogService:
         modalities = model.get("modalities") if isinstance(model.get("modalities"), dict) else {}
         input_modes = modalities.get("input") if isinstance(modalities.get("input"), list) else []
         supports_reasoning = bool(model.get("reasoning"))
+        # 已知协议规则优先于公共目录：目录可能滞后为 toggle 或缺失档位，
+        # 但 DeepSeek 4.1 Flash 等模型实际支持明确的 effort 等级。
         reasoning_options = (
-            _reasoning_values(model.get("reasoning_options"))
-            or _known_reasoning_options(catalog_provider, profile.model_id)
+            _known_reasoning_options(catalog_provider, profile.model_id)
+            or _reasoning_values(model.get("reasoning_options"))
         )
         if supports_reasoning and not reasoning_options:
             # 目录只声明“支持思考”但未给出档位时，按开关型能力处理；
@@ -249,9 +251,6 @@ def _known_reasoning_options(provider: str, model_id: str) -> tuple[str, ...]:
     if (
         normalized.startswith("deepseek-v4.1-flash")
         or normalized.startswith("deepseek-v4-1-flash")
-        or normalized.startswith("deepseek-v4-flash")
-        or normalized.startswith("deepseek-v4-pro")
-        or normalized.startswith("deepseek-flash")
     ):
         return ("none", "low", "high", "max")
     return ()
