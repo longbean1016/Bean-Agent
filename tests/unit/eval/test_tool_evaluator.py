@@ -321,6 +321,7 @@ class _RecordingObserver:
         self.calls: list[dict] = []
         self.trace_id = "b" * 32
         self.trace_config: dict | None = None
+        self.closed = False
 
     def configure_next_trace(self, **kwargs) -> None:
         self.trace_config = kwargs
@@ -333,7 +334,7 @@ class _RecordingObserver:
         return True
 
     async def close(self) -> None:
-        return None
+        self.closed = True
 
 
 def test_upload_evaluation_scores_writes_bool_numeric_and_failures() -> None:
@@ -421,8 +422,12 @@ async def test_live_runner_uploads_scores_to_injected_observer(monkeypatch) -> N
         variant="baseline",
         upload_langfuse=True,
         langfuse_observer_override=observer,
+        close_langfuse_observer=False,
     )
 
+    assert observer.closed is False
+    await observer.close()
+    assert observer.closed is True
     assert record["trace_id"] == "b" * 32
     assert record["langfuse_upload"]["status"] == "ok"
     assert observer.trace_config["metadata"]["case_id"] == "tool-list-dir-notes"

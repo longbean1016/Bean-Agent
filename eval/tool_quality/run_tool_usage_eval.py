@@ -485,6 +485,8 @@ async def _run_live_case(
     variant: str = "baseline",
     upload_langfuse: bool = False,
     langfuse_observer_override: Any | None = None,
+    enable_langfuse: bool = True,
+    close_langfuse_observer: bool = True,
 ) -> dict[str, Any]:
     # 延迟导入，使 dry-run 和 Evaluator 单测不依赖完整 Web/Provider 装配。
     from agent.config_models import Config
@@ -524,10 +526,14 @@ async def _run_live_case(
             config,
             runtime_root,
             provider=provider_override,
+            enable_langfuse=enable_langfuse,
         )
         runtime = AppRuntime(core)
         if langfuse_observer_override is not None:
             core.langfuse_observer = langfuse_observer_override
+            install = getattr(langfuse_observer_override, "install", None)
+            if callable(install):
+                install(core.event_bus)
         metadata = case.get("metadata")
         meta = metadata if isinstance(metadata, Mapping) else {}
         trace_metadata = {
@@ -699,6 +705,9 @@ async def _run_live_case(
         }
     finally:
         if runtime is not None:
+            if core is not None and not close_langfuse_observer:
+                # 共享 Observer 由 run_live_cases 在全部案例结束后统一关闭。
+                core.langfuse_observer = None
             await runtime.shutdown()
         shutil.rmtree(case_root, ignore_errors=True)
 
@@ -751,32 +760,58 @@ async def run_live_cases(
 
     records: list[dict[str, Any]] = []
     dataset_hash = _dataset_sha256(dataset_path)
-    for index, case in enumerate(cases, start=1):
+    shared_observer: Any | None = None
+    try:
+        from agent.event_bus import EventBus
+        from observability.langfuse_observer import create_langfuse_observer_from_env
+
+        shared_observer = create_langfuse_observer_from_env(EventBus())
+    except Exception as error:
         print(
-            f"[{index}/{len(cases)}] 运行 {case.get('id')}",
+            f"Langfuse 共享 Observer 初始化失败，将仅保留本地评分：{type(error).__name__}: {error}",
             file=sys.stderr,
             flush=True,
         )
-        record = await _run_live_case(
-            case,
-            config_path=config_path,
-            timeout_s=timeout_s,
-            run_name=run_name,
-            dataset_hash=dataset_hash,
-            variant=variant,
-            upload_langfuse=upload_langfuse,
-        )
-        records.append(record)
-        evaluation = record.get("evaluation") or {}
-        upload = record.get("langfuse_upload") or {}
-        print(
-            f"  status={record.get('status')} "
-            f"trajectory_pass={evaluation.get('tool_trajectory_pass')} "
-            f"calls={evaluation.get('tool_call_count')} "
-            f"langfuse_upload={upload.get('status', 'not_requested')}",
-            file=sys.stderr,
-            flush=True,
-        )
+    try:
+        for index, case in enumerate(cases, start=1):
+            print(
+                f"[{index}/{len(cases)}] 运行 {case.get('id')}",
+                file=sys.stderr,
+                flush=True,
+            )
+            record = await _run_live_case(
+                case,
+                config_path=config_path,
+                timeout_s=timeout_s,
+                run_name=run_name,
+                dataset_hash=dataset_hash,
+                variant=variant,
+                upload_langfuse=upload_langfuse,
+                langfuse_observer_override=shared_observer,
+                enable_langfuse=False,
+                close_langfuse_observer=False,
+            )
+            records.append(record)
+            evaluation = record.get("evaluation") or {}
+            upload = record.get("langfuse_upload") or {}
+            print(
+                f"  status={record.get('status')} "
+                f"trajectory_pass={evaluation.get('tool_trajectory_pass')} "
+                f"calls={evaluation.get('tool_call_count')} "
+                f"langfuse_upload={upload.get('status', 'not_requested')}",
+                file=sys.stderr,
+                flush=True,
+            )
+    finally:
+        if shared_observer is not None:
+            try:
+                await shared_observer.close()
+            except Exception as error:
+                print(
+                    f"Langfuse 共享 Observer 关闭失败：{type(error).__name__}: {error}",
+                    file=sys.stderr,
+                    flush=True,
+                )
     return {
         "schema_version": RUN_SCHEMA_VERSION,
         "mode": "live",

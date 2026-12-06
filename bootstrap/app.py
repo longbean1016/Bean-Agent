@@ -454,6 +454,7 @@ def build_core_runtime(
     embedder: Any | None = None,
     model_secret_store: SecretStore | None = None,
     user_mcp_path: Path | None = None,
+    enable_langfuse: bool = True,
 ) -> CoreRuntime:
     """按依赖方向构造核心组件，不启动任务或监听端口。"""
 
@@ -466,11 +467,12 @@ def build_core_runtime(
     sessions = SessionManager(root)
     events = EventBus()
     langfuse_observer = None
-    try:
-        langfuse_observer = create_langfuse_observer_from_env(events)
-    except Exception:
-        # 观测是辅助能力，初始化失败不能阻止 BeanAgent 启动。
-        logger.exception("Langfuse 观测初始化失败，已跳过")
+    if enable_langfuse:
+        try:
+            langfuse_observer = create_langfuse_observer_from_env(events)
+        except Exception:
+            # 观测是辅助能力，初始化失败不能阻止 BeanAgent 启动。
+            logger.exception("Langfuse 观测初始化失败，已跳过")
     messages = MessageBus()
     proactive_store = ProactiveStore(root / "proactive.db")
     sandbox_policy = SandboxPolicyResolver(
