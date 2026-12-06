@@ -65,6 +65,38 @@ async def test_model_list_test_does_not_replace_saved_models(tmp_path: Path) -> 
     assert settings.store.list_models(connection["id"]) == []
 
 
+def test_connection_creation_seeds_builtin_models(tmp_path: Path) -> None:
+    settings = service(tmp_path)
+    connection = settings.create_connection({
+        "name": "DeepSeek 官方",
+        "provider": "deepseek",
+        "base_url": "https://api.deepseek.com/v1",
+        "api_key": "top-secret",
+        "default_adapter": "deepseek",
+        "builtin_model_ids": ["deepseek-v4.1-flash", "deepseek-v4-pro"],
+    })
+
+    models = settings.store.list_models(connection["id"])
+
+    assert {model.model_id for model in models} == {
+        "deepseek-v4.1-flash",
+        "deepseek-v4-pro",
+    }
+    assert all(model.protocol == "chat_completions" for model in models)
+
+
+def test_connection_creation_rejects_invalid_builtin_model_ids(tmp_path: Path) -> None:
+    settings = service(tmp_path)
+
+    with pytest.raises(ModelSettingsValidationError, match="内置模型列表无效"):
+        settings.create_connection({
+            "name": "连接",
+            "base_url": "https://example.com/v1",
+            "api_key": "top-secret",
+            "builtin_model_ids": "not-a-list",
+        })
+
+
 def test_route_rejects_unsupported_reasoning_effort(tmp_path: Path) -> None:
     settings = service(tmp_path)
     connection = settings.create_connection({
