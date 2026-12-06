@@ -355,6 +355,30 @@ async def test_generic_strategy_does_not_send_deepseek_reasoning_fields() -> Non
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("provider_name", ["openai", "deepseek"])
+async def test_chat_protocols_strip_anthropic_private_history(
+    provider_name: str,
+) -> None:
+    response = _ns(
+        choices=[_ns(message=_ns(content="完成", tool_calls=[]))],
+        usage=None,
+    )
+    client = _Client(response)
+    provider = _provider(client, provider=provider_name, model="chat-model")
+    messages = [{
+        "role": "assistant",
+        "content": "完成",
+        "anthropic_content": [{"type": "thinking", "thinking": "私有历史"}],
+    }]
+
+    await provider.complete(messages)
+
+    sent = client.completions.calls[-1]["messages"][0]
+    assert "anthropic_content" not in sent
+    assert messages[0]["anthropic_content"][0]["type"] == "thinking"
+
+
+@pytest.mark.asyncio
 async def test_generic_strategy_extracts_think_tags() -> None:
     response = _ns(
         choices=[
@@ -1340,6 +1364,48 @@ async def test_anthropic_messages_non_streaming_converts_request_and_response() 
     assert result.usage.cache_write_tokens == 3
     assert result.usage.cache_read_tokens == 2
     assert result.usage.output_tokens == 4
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_anthropic_thinking_omits_sampling_parameters() -> None:
+    captured: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(200, json={
+            "type": "message",
+            "content": [{"type": "text", "text": "完成"}],
+            "usage": {"input_tokens": 2, "output_tokens": 1},
+        })
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = LLMProvider(
+        LLMConfig(
+            api_key="anthropic-secret",
+            base_url="https://anthropic.example",
+            model="claude-test",
+            extra_body={
+                "reasoning_effort": "high",
+                "temperature": 0.2,
+                "top_p": 0.8,
+                "top_k": 20,
+            },
+        ),
+        wire_api="anthropic_messages",
+    )
+    provider._http_client = client
+
+    await provider.complete(
+        [{"role": "user", "content": "问题"}],
+        max_tokens=4096,
+    )
+
+    body = captured["body"]
+    assert body["thinking"] == {"type": "enabled", "budget_tokens": 4095}
+    assert "temperature" not in body
+    assert "top_p" not in body
+    assert "top_k" not in body
     await client.aclose()
 
 

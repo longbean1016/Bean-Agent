@@ -1,7 +1,8 @@
-"""OpenAI 兼容的语言模型调用层。
+"""统一的模型 Wire API 调用层。
 
-统一处理普通回复、流式增量、工具调用、请求重试和 Prompt Cache 指标，
-使 Agent 核心循环不依赖具体模型供应商的 SDK 返回结构。
+统一处理 Chat Completions、Responses、Anthropic Messages 的普通回复、
+流式增量、工具调用、请求重试和 Prompt Cache 指标，使 Agent 核心循环
+不依赖具体模型供应商的 SDK 返回结构。
 """
 
 from __future__ import annotations
@@ -176,7 +177,7 @@ class ProviderStrategy:
     ) -> list[dict[str, Any]]:
         """规范通用消息，并移除非 DeepSeek 请求中的 reasoning 字段。"""
 
-        return _strip_reasoning_content(_normalize_chat_messages(messages))
+        return _strip_chat_provider_fields(_normalize_chat_messages(messages))
 
     def prepare_request(
         self,
@@ -285,7 +286,12 @@ class DeepSeekStrategy(ProviderStrategy):
         normalized = _normalize_chat_messages(
             messages, fill_tool_call_content=False
         )
-        return _strip_image_url_blocks(normalized)
+        # DeepSeek 需要保留自身 reasoning_content，但 Anthropic 私有 block
+        # 只属于另一条协议链，不能透传给 Chat Completions 端点。
+        return _strip_chat_provider_fields(
+            _strip_image_url_blocks(normalized),
+            keep_reasoning_content=True,
+        )
 
     def normalize_effort(self, model_id: str, requested_effort: str | None) -> str | None:
         value = super().normalize_effort(model_id, requested_effort)
@@ -1528,6 +1534,8 @@ class AnthropicMessagesWireAdapter:
         on_usage: UsageCallback | None,
         state: dict[str, bool],
     ) -> LLMResponse:
+        # Anthropic SSE 以 block index 聚合增量；必须在收到完整事件后再消费，
+        # 且工具块出现后不再转发临时文本，避免 UI 展示已被模型撤回的片段。
         blocks: dict[int, dict[str, Any]] = {}
         usage_payload: dict[str, Any] = {}
         usage: ProviderUsage | None = None
@@ -1693,6 +1701,8 @@ def _anthropic_messages(
     messages: list[dict[str, Any]],
     system_prompt: str,
 ) -> tuple[str, list[dict[str, Any]]]:
+    # Anthropic 只接受顶层 system 和 user/assistant 消息；工具结果必须回填为
+    # user content block，否则下一轮工具调用无法与原 tool_use id 关联。
     full_messages = list(messages)
     if system_prompt and not full_messages:
         full_messages = [{"role": "system", "content": system_prompt}]
@@ -1725,6 +1735,8 @@ def _anthropic_messages(
             blocks: list[dict[str, Any]] = []
             raw_blocks = message.get("anthropic_content")
             # 已保存的 Anthropic blocks 才是完整事实源；再次按 tool_calls 生成会重复 tool_use。
+            # 原始 blocks 同时包含 thinking signature 和 tool_use；优先重放它，
+            # 再从 tool_calls 生成会重复工具块并破坏后续请求。
             if isinstance(raw_blocks, list):
                 blocks.extend(dict(block) for block in raw_blocks if isinstance(block, dict))
             else:
@@ -1842,6 +1854,15 @@ def _anthropic_extra_body(
                 "type": "enabled",
                 "budget_tokens": min(budget, max_tokens - 1),
             }
+    thinking = body.get("thinking")
+    if (
+        isinstance(thinking, dict)
+        and str(thinking.get("type") or "").lower() == "enabled"
+    ):
+        # Anthropic extended thinking 要求采样参数保持默认值；继续发送
+        # temperature/top_p/top_k 会被原生端点拒绝。
+        for key in ("temperature", "top_p", "top_k"):
+            body.pop(key, None)
     return body
 
 
@@ -2305,13 +2326,23 @@ def _drop_thinking_keys(extra_body: dict[str, Any]) -> None:
         extra_body.pop(key, None)
 
 
-def _strip_reasoning_content(
+def _strip_chat_provider_fields(
     messages: list[dict[str, Any]],
+    *,
+    keep_reasoning_content: bool = False,
 ) -> list[dict[str, Any]]:
-    """非 DeepSeek 请求不发送其专属 reasoning_content 字段。"""
+    """移除仅属于其他 Wire API 的消息字段。
 
+    Anthropic 的 ``anthropic_content`` 是原生 block 的完整事实源，但
+    Chat Completions 供应商会把它当未知字段并拒绝请求。DeepSeek 仍需
+    ``reasoning_content`` 续接工具轮次，因此只在非 DeepSeek 链删除该字段。
+    """
+
+    private_fields = {"anthropic_content"}
+    if not keep_reasoning_content:
+        private_fields.add("reasoning_content")
     return [
-        {key: value for key, value in message.items() if key != "reasoning_content"}
+        {key: value for key, value in message.items() if key not in private_fields}
         for message in messages
     ]
 
