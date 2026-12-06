@@ -2419,5 +2419,8 @@ it("失效默认路由会阻止发送", async () => {
   }));
   render(<App />);
 
+  fireEvent.change(await screen.findByPlaceholderText("请先在设置中配置模型"), {
+    target: { value: "这条消息不应发送" },
+  });
   await waitFor(() => expect(screen.getByRole("button", { name: "发送" })).toBeDisabled());
 });
