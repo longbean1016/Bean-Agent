@@ -221,32 +221,44 @@ class ProviderManager:
         lease = await self.acquire(frozen.metadata())
         started = perf_counter()
         profile = self._store.get_model(frozen.connection_id, frozen.model_id)
+        probe_messages = [{"role": "user", "content": "Reply OK."}]
+        probe_tools = ([{
+            "type": "function",
+            "function": {
+                "name": "probe_echo",
+                "description": "Return the supplied probe text",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"text": {"type": "string"}},
+                    "required": ["text"],
+                },
+            },
+        }] if kind == "tool_call" else None)
         probe_max_tokens = 2048 if kind == "reasoning" else 8
         provider_max_tokens = getattr(lease.provider, "max_tokens", None)
         if isinstance(provider_max_tokens, int) and provider_max_tokens > 0:
             probe_max_tokens = min(probe_max_tokens, provider_max_tokens)
+        # 上下文预算包含输入；探测请求也必须为固定测试消息预留空间，
+        # 否则 context_window - 1 仍可能在真实输入后越过供应商上限。
+        context_window = getattr(lease.provider, "context_window", None)
+        estimate_context = getattr(lease.provider, "estimate_context_tokens", None)
+        if (
+            isinstance(context_window, int)
+            and context_window > 0
+            and callable(estimate_context)
+        ):
+            input_tokens = max(0, int(estimate_context(probe_messages, probe_tools) or 0))
+            probe_max_tokens = min(probe_max_tokens, max(1, context_window - input_tokens))
         disable_thinking = kind != "reasoning" or not bool(frozen.reasoning_effort)
         if kind == "reasoning" and profile and profile.max_output_tokens:
-            # 探测预算同时受 Provider 容量与模型声明上限约束；
-            # 无法容纳最小 thinking budget 时必须安全关闭思考探测。
             probe_max_tokens = min(probe_max_tokens, profile.max_output_tokens)
-            if probe_max_tokens <= 1024:
-                disable_thinking = True
+        # 所有预算来源收口后统一判断，避免仅有上下文上限时漏关 thinking。
+        if kind == "reasoning" and probe_max_tokens <= 1024:
+            disable_thinking = True
         try:
             response = await lease.provider.chat(
-                [{"role": "user", "content": "Reply OK."}],
-                tools=([{
-                    "type": "function",
-                    "function": {
-                        "name": "probe_echo",
-                        "description": "Return the supplied probe text",
-                        "parameters": {
-                            "type": "object",
-                            "properties": {"text": {"type": "string"}},
-                            "required": ["text"],
-                        },
-                    },
-                }] if kind == "tool_call" else None),
+                probe_messages,
+                tools=probe_tools,
                 max_tokens=probe_max_tokens,
                 disable_thinking=disable_thinking,
             )
