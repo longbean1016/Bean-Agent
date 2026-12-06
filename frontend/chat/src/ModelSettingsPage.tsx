@@ -198,7 +198,11 @@ export function ModelSettingsPage(props: {
   const testEffort = testModel ? reasoningOptionsForModel(testModel).at(-1) ?? null : null;
 
   const renderConnectionItem = (connection: ModelConnection, custom = false) => {
-    const modelCount = connection.models.filter((model) => model.available).length;
+    const configuredModelCount = connection.models.length;
+    const availableModelCount = connection.models.filter((model) => model.available).length;
+    const modelSummary = configuredModelCount === availableModelCount
+      ? `${configuredModelCount} 个模型`
+      : `${availableModelCount} 可用 · ${configuredModelCount} 已配置`;
     // 导航在线点跟随当前能力标签的真实路由，而不是永远读取全局主模型。
     const activeRoute = effectiveCapabilityRoute;
     const isActiveRouteConnection = activeRoute?.connection_id === connection.id;
@@ -212,21 +216,21 @@ export function ModelSettingsPage(props: {
         : "当前视觉路由";
     const reasoningValid = !activeRoute?.reasoning_effort || !routedModel
       || normalizeReasoningEffortForModel(routedModel, activeRoute.reasoning_effort) === activeRoute.reasoning_effort;
-    let status = `${modelCount} 个模型 · 可用`;
+    let status = `${modelSummary} · 可用`;
     if (!connection.enabled) {
-      status = modelCount ? `${modelCount} 个模型 · 已停用` : "已停用 · 无可用模型";
-    } else if (!modelCount) {
-      status = "无可用模型";
+      status = configuredModelCount ? `${modelSummary} · 已停用` : "已停用 · 无可用模型";
+    } else if (!availableModelCount) {
+      status = configuredModelCount ? `无可用模型 · ${configuredModelCount} 个已配置` : "无可用模型";
     } else if (isActiveRouteConnection && (!routedModel?.available || !reasoningValid)) {
       status = `${routeLabel}失效`;
     } else if (isActiveRouteConnection) {
-      status = `${routeLabel} · ${modelCount} 个模型`;
+      status = `${routeLabel} · ${modelSummary}`;
     }
     const routeOnline = !isActiveRouteConnection || Boolean(routedModel?.available && reasoningValid);
     return <button type="button" key={connection.id} className={`connection-item ${selectedId === connection.id ? "active" : ""}`} onClick={() => selectConnection(connection)}>
       <span className={`provider-avatar${custom ? " custom" : ""}`}><Bot size={17} aria-hidden="true" /></span>
       <span><strong>{connection.name}</strong><small>{status}</small></span>
-      <span className={`connection-dot ${connection.enabled && modelCount > 0 && routeOnline ? "online" : ""}`} />
+      <span className={`connection-dot ${connection.enabled && availableModelCount > 0 && routeOnline ? "online" : ""}`} />
     </button>;
   };
 
