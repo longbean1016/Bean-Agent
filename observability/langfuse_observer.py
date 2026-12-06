@@ -103,6 +103,7 @@ class LangfuseObserver:
         self._turn_wire_apis: dict[str, set[str]] = {}
         self._turn_endpoint_hosts: dict[str, set[str]] = {}
         self._turn_adapters: dict[str, set[str]] = {}
+        self._turn_output_text: dict[str, str] = {}
         self._installed_handlers: list[tuple[type[object], Callable[[object], Any]]] = []
         # 评测 Runner 在 Turn 结束后需要按 turn_id 找到根 Trace；保留有限窗口，
         # 避免长期运行的服务因为历史映射无限增长。
@@ -310,6 +311,7 @@ class LangfuseObserver:
                 self._turn_hits[event.turn_id] = self._turn_hits.get(event.turn_id, 0) + 1
         output: dict[str, Any] = {"tool_names": list(event.tool_names)} if event.tool_names else {}
         if self._settings.capture_content and event.output_text:
+            self._turn_output_text[event.turn_id] = event.output_text
             output["text"] = _truncate(event.output_text, self._settings.max_text_length)
         update: dict[str, Any] = {
             "output": output or None,
@@ -400,6 +402,7 @@ class LangfuseObserver:
         if root is None:
             return
         session_usage = self._usage.pop(event.turn_id, {})
+        final_output_text = self._turn_output_text.pop(event.turn_id, "")
         turn_usage = self._turn_usage.pop(event.turn_id, {
             "uncached": 0,
             "cache_read": 0,
@@ -449,8 +452,14 @@ class LangfuseObserver:
             "session_cache_hit_rate": session_usage.get("cache_hit_rate"),
             "session_request_hit_rate": session_usage.get("request_hit_rate"),
         }
+        root_output: dict[str, Any] = {
+            "status": event.status,
+            **({"reason": event.reason} if event.reason else {}),
+        }
+        if self._settings.capture_content and final_output_text:
+            root_output["text"] = _truncate(final_output_text, self._settings.max_text_length)
         update: dict[str, Any] = {
-            "output": {"status": event.status, **({"reason": event.reason} if event.reason else {})},
+            "output": root_output,
             "metadata": {
                 **self._base_metadata(event.session_key, event.turn_id),
                 "status": event.status,
@@ -506,6 +515,7 @@ class LangfuseObserver:
         self._turn_wire_apis.clear()
         self._turn_endpoint_hosts.clear()
         self._turn_adapters.clear()
+        self._turn_output_text.clear()
         await asyncio.to_thread(self._client.flush)
         await asyncio.to_thread(self._client.shutdown)
 

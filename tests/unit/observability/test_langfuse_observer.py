@@ -227,12 +227,22 @@ async def test_observer_can_capture_redacted_content_when_enabled() -> None:
     await events.emit(GenerationCompleted(
         "web:test", "turn-1", 1, "main", "ok", 1, output_text="abcdef",
     ))
+    await events.emit(ToolCallStarted(
+        "web:test", "turn-1", "call-1", "list_dir", {"path": "notes"},
+    ))
+    await events.emit(ToolCallCompleted(
+        "web:test", "turn-1", "call-1", "list_dir", "ok", "abcdef",
+        duration_ms=1, result_kind="text", is_truncated=False,
+    ))
     await events.emit(TurnFinished("web:test", "turn-1", "ok", duration_ms=2))
 
     root = client.roots[0]
     assert root.kwargs["input"] == {"message": "abcd...<truncated 2 chars>"}
-    generation = root.children[0]
+    generation, tool = root.children
     assert generation.updates[-1]["output"]["text"] == "abcd...<truncated 2 chars>"
+    assert tool.kwargs["input"] == {"path": "note...<truncated 1 chars>"}
+    assert tool.updates[-1]["output"]["preview"] == "abcd...<truncated 2 chars>"
+    assert root.updates[-1]["output"]["text"] == "abcd...<truncated 2 chars>"
 
 
 @pytest.mark.asyncio
