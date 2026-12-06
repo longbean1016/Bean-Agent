@@ -452,6 +452,17 @@ export interface ProviderConfigPayload {
   request_profiles: ProviderRequestProfile[];
   templates: ProviderTemplate[];
 }
+export interface ProviderConfigRuntimeStatus {
+  revision: number;
+  source: string;
+  active_path: string;
+  remote_url: string;
+  checked_at: string | null;
+  error: string | null;
+  etag: string | null;
+  last_modified: string | null;
+}
+
 
 export interface ModelProfile {
   connection_id: string;
@@ -528,6 +539,7 @@ export interface CapabilityRouteState {
 export interface ModelSettingsPayload {
   connections: ModelConnection[];
   provider_config?: ProviderConfigPayload;
+  provider_config_sync?: ProviderConfigRuntimeStatus | null;
   default_route: ModelRoute | null;
   catalog: { updated_at?: string | null };
   routing_required: boolean;

@@ -431,6 +431,11 @@ export function ModelSettingsPage(props: {
         <button type="button" className="icon-button" aria-label="返回会话" title="返回会话" onClick={props.onBack}><ArrowLeft size={18} /></button>
         <div><h1 id="model-settings-title">模型设置</h1><p>管理供应商、Wire API、密钥和模型能力</p></div>
       </header>
+      {props.settings.provider_config_sync?.error ? (
+        <p className="settings-message error" role="alert">
+          供应商配置刷新失败：{props.settings.provider_config_sync.error}
+        </p>
+      ) : null}
       <nav className="model-capability-tabs" aria-label="模型能力">
         {CAPABILITY_TABS.map((tab) => {
           const state = tab.id === "primary" ? null : capabilityState(tab.id);

@@ -1,4 +1,5 @@
 import type { CapabilityRouteState, ExtensionScope, McpExtensionRecord, MessagePage, MessageRow, ModelCapability, ModelConnection, ModelProfile, ModelRoute, ModelSettingsPayload, PluginExtensionRecord, ProactiveNotificationRow, ProactiveSettings, ScheduledReminder, SessionSummary, SkillExtensionRecord, TurnNavigationEntry, UploadedFile, Workspace } from "./types";
+import type { ProviderConfigRuntimeStatus } from "./types";
 
 // 仅控制聊天页面的滚动分页，不参与模型上下文 token gate 或 checkpoint 边界。
 const MESSAGE_WINDOW_LIMIT = 60;
@@ -537,6 +538,14 @@ async function settingsRequest<T>(url: string, init?: RequestInit): Promise<T> {
   return payload;
 }
 
+export async function fetchProviderConfigStatus(): Promise<ProviderConfigRuntimeStatus | null> {
+  const payload = await settingsRequest<{ status?: ProviderConfigRuntimeStatus | null }>(
+    "/api/settings/provider-config/status",
+  );
+  return payload.status ?? null;
+}
+
+
 export async function fetchModelSettings(): Promise<ModelSettingsPayload> {
   const payload = await settingsRequest<Partial<ModelSettingsPayload>>("/api/settings");
   return {
@@ -547,6 +556,7 @@ export async function fetchModelSettings(): Promise<ModelSettingsPayload> {
       request_profiles: [],
       templates: [],
     },
+    provider_config_sync: payload.provider_config_sync ?? null,
     default_route: payload.default_route ?? null,
     catalog: payload.catalog ?? {},
     routing_required: payload.routing_required ?? false,

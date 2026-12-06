@@ -59,7 +59,8 @@ from model_settings.discovery import (
 )
 from model_settings.models import ModelRoute
 from model_settings.provider_manager import ModelInvocationTestError, ProviderManager
-from model_settings.provider_config import ProviderConfigError, ProviderConfigService
+from model_settings.provider_config import ProviderConfigError
+from model_settings.provider_config_runtime import ProviderConfigRuntime
 from model_settings.secrets import SecretStore, SecretStoreError, SqliteSecretStore
 from model_settings.service import (
     ModelCapabilityTestError,
@@ -245,6 +246,8 @@ class AppRuntime:
                 await self.core.user_mcp_registry.load_and_connect_all()
             if self.core.mcp_registry is not self.core.user_mcp_registry:
                 await self.core.mcp_registry.load_and_connect_all()
+            if self.core.provider_config_runtime is not None:
+                await self.core.provider_config_runtime.start()
             # 恢复旧 outbox 必须先于 AgentLoop 接受新消息，保持事件顺序可审计。
             if self.maintenance is not None:
                 await self.maintenance.start()
@@ -271,6 +274,8 @@ class AppRuntime:
                 await asyncio.gather(self.agent_task, return_exceptions=True)
             if self.core.langfuse_observer is not None:
                 await _cleanup_step("langfuse_observer.close", self.core.langfuse_observer.close)
+            if self.core.provider_config_runtime is not None:
+                await _cleanup_step("provider_config_runtime.stop", self.core.provider_config_runtime.stop)
             await _cleanup_step("project_mcp_registries.shutdown", self.core.project_mcp_registries.shutdown)
             await _cleanup_step("mcp_registry.shutdown", self.core.mcp_registry.shutdown)
             if self.core.user_mcp_registry is not None and self.core.user_mcp_registry is not self.core.mcp_registry:
@@ -328,6 +333,7 @@ class CoreRuntime:
     model_store: ModelSettingsStore
     model_settings: ModelSettingsService
     provider_manager: ProviderManager
+    provider_config_runtime: ProviderConfigRuntime | None
     legacy_model_available: bool
     langfuse_observer: Any | None = None
     vision_provider: Any | None = None
@@ -516,19 +522,32 @@ def build_core_runtime(
     secrets = model_secret_store or SqliteSecretStore(model_database)
     model_store = ModelSettingsStore(model_database)
     project_root = Path(__file__).resolve().parent.parent
+    provider_config_runtime = ProviderConfigRuntime(
+        project_root / "config" / "model-providers" / "builtin-providers.json",
+        root / "runtime" / "provider-config.json",
+        enabled=config.model_provider_config.enabled,
+        remote_url=config.model_provider_config.remote_url,
+        refresh_interval_s=config.model_provider_config.refresh_interval_seconds,
+        local_check_interval_s=config.model_provider_config.local_check_interval_seconds,
+    )
+    provider_config_runtime.prepare()
     model_settings = ModelSettingsService(
         model_store,
         secrets,
         OpenAIModelDiscovery(),
         ModelCatalogService(root / "catalog" / "models-dev-catalog.json"),
         embedding_dimensions=config.memory.embedding.dimensions,
-        provider_config=ProviderConfigService(
-            project_root / "config" / "model-providers" / "builtin-providers.json"
-        ),
+        provider_config=provider_config_runtime.config_service,
     )
     _import_legacy_model_settings(model_settings, config)
     model_settings.refresh_cached_profiles()
     model_settings.sync_provider_config()
+
+    def apply_provider_config_change(_provider_config: Any) -> None:
+        model_settings.sync_provider_config()
+        model_settings.refresh_cached_profiles()
+
+    provider_config_runtime.set_change_callback(apply_provider_config_change)
     provider_manager = ProviderManager(model_store, secrets, RequestProfileRegistry(), config.llm)
 
     memory: MemoryEngine | None = None
@@ -722,6 +741,7 @@ def build_core_runtime(
         model_store=model_store,
         model_settings=model_settings,
         provider_manager=provider_manager,
+        provider_config_runtime=provider_config_runtime,
         legacy_model_available=legacy_model_available,
         langfuse_observer=langfuse_observer,
         vision_provider=vision_provider,
@@ -874,6 +894,24 @@ def create_fastapi_app(
         lambda _request, error: settings_error(500, "provider_config_invalid", error),
     )
 
+    @app.get("/api/settings/provider-config/status")
+    async def get_provider_config_status() -> dict[str, Any]:
+        runtime = application.core.provider_config_runtime
+        if runtime is None:
+            return {"status": None}
+        return {"status": runtime.status()}
+
+    @app.post("/api/settings/provider-config/check")
+    async def check_provider_config() -> dict[str, Any]:
+        runtime = application.core.provider_config_runtime
+        if runtime is None:
+            return {"status": None, "provider_config": settings.provider_template_catalog()}
+        status = await runtime.check_now(force=True)
+        return {
+            "status": status,
+            "provider_config": settings.provider_template_catalog(),
+        }
+
     @app.get("/api/settings")
     async def get_model_settings() -> dict[str, Any]:
         route = settings.get_route()
@@ -889,6 +927,10 @@ def create_fastapi_app(
             },
             "catalog": settings.store.get_catalog_state(),
             "provider_config": settings.provider_template_catalog(),
+            "provider_config_sync": (
+                application.core.provider_config_runtime.status()
+                if application.core.provider_config_runtime is not None else None
+            ),
             "routing_required": not (
                 application.core.legacy_model_available
                 and not settings.store.list_connections()

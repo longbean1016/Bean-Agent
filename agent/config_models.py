@@ -132,6 +132,22 @@ class AgentConfig:
 
 
 @dataclass
+class ModelProviderConfig:
+    """版本化供应商配置的刷新参数。"""
+
+    enabled: bool = True
+    remote_url: str = ""
+    refresh_interval_seconds: int = 21600
+    local_check_interval_seconds: int = 30
+
+    def __post_init__(self) -> None:
+        if self.refresh_interval_seconds < 1:
+            raise ValueError("refresh_interval_seconds 必须大于等于 1")
+        if self.local_check_interval_seconds < 1:
+            raise ValueError("local_check_interval_seconds 必须大于等于 1")
+
+
+@dataclass
 class ChannelsConfig:
     """消息通道配置集合。"""
 
@@ -146,6 +162,9 @@ class Config:
     memory: MemoryConfig = field(default_factory=MemoryConfig)  # 长期记忆参数
     agent: AgentConfig = field(default_factory=AgentConfig)  # Agent 运行参数
     channels: ChannelsConfig = field(default_factory=ChannelsConfig)  # 通道参数
+    model_provider_config: ModelProviderConfig = field(
+        default_factory=ModelProviderConfig
+    )
 
     @classmethod
     def load(cls, path: str | Path = "config.toml") -> Config:
@@ -164,6 +183,7 @@ __all__ = [
     "EmbeddingConfig",
     "LLMConfig",
     "MemoryConfig",
+    "ModelProviderConfig",
     "OptimizerConfig",
     "RetrievalConfig",
     "WebChatConfig",

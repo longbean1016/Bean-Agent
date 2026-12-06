@@ -20,6 +20,7 @@ def test_config_defaults_and_nested_instances_are_independent() -> None:
         "memory",
         "agent",
         "channels",
+        "model_provider_config",
     ]
     assert first.llm.model == "deepseek-v4-flash"
     assert first.llm.max_tokens == 8192
@@ -34,6 +35,9 @@ def test_config_defaults_and_nested_instances_are_independent() -> None:
     assert first.agent.max_queued_turns == 20
     assert first.channels.chat.port == 6322
     assert first.channels.chat.channel_name == "web"
+    assert first.model_provider_config.remote_url == ""
+    assert first.model_provider_config.refresh_interval_seconds == 21600
+    assert first.model_provider_config.local_check_interval_seconds == 30
 
     first.memory.embedding.model = "changed"
     assert second.memory.embedding.model == "text-embedding-v3"
@@ -259,3 +263,24 @@ def test_config_template_uses_project_runtime_defaults() -> None:
         config.memory.embedding.base_url
         == "https://dashscope.aliyuncs.com/compatible-mode/v1"
     )
+
+def test_load_config_maps_model_provider_refresh_settings(tmp_path: Path) -> None:
+    config_path = tmp_path / "provider.toml"
+    config_path.write_text(
+        """
+[model_provider_config]
+enabled = true
+remote_url = "https://example.com/builtin-providers.json"
+refresh_interval_seconds = 7200
+local_check_interval_seconds = 15
+""",
+        encoding="utf-8",
+    )
+
+    loaded = load_config(config_path)
+
+    assert loaded.model_provider_config.remote_url == (
+        "https://example.com/builtin-providers.json"
+    )
+    assert loaded.model_provider_config.refresh_interval_seconds == 7200
+    assert loaded.model_provider_config.local_check_interval_seconds == 15
