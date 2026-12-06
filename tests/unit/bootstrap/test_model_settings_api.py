@@ -224,3 +224,16 @@ def test_capability_route_api_supports_follow_and_independent_modes(tmp_path: Pa
         assert invalid.status_code == 400
 
     runtime.model_store.close()
+
+def test_settings_api_accepts_anthropic_messages_connection(tmp_path: Path) -> None:
+    test_client, _runtime = client(tmp_path)
+    with test_client:
+        response = test_client.post("/api/settings/connections", json={
+            "name": "Anthropic",
+            "base_url": "https://api.anthropic.com/v1/messages",
+            "api_key": "secret",
+            "wire_api": "anthropic_messages",
+        })
+    assert response.status_code == 201
+    assert response.json()["wire_api"] == "anthropic_messages"
+    assert response.json()["base_url"] == "https://api.anthropic.com/v1"

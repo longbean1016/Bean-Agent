@@ -9,11 +9,12 @@ from __future__ import annotations
 import asyncio
 import itertools
 import json
+import httpx
 import logging
 import os
 import re
 import tempfile
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -513,6 +514,7 @@ class WireAPIRequest:
     system_prompt: str
     prompt_cache_policy: ProviderCachePolicy | None
     tool_schema_plan: ToolSchemaPlan | None
+    api_key: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -1383,9 +1385,509 @@ def _is_retryable(error: Exception) -> bool:
     return any(keyword in text for keyword in _RETRYABLE_KEYWORDS)
 
 
+_ANTHROPIC_VERSION = "2023-06-01"
+_ANTHROPIC_REASONING_BUDGETS = {
+    "enabled": 2048,
+    "minimal": 1024,
+    "low": 2048,
+    "medium": 4096,
+    "high": 8192,
+    "xhigh": 16384,
+    "max": 32000,
+}
+
+
+class AnthropicMessagesWireAdapter:
+    """使用 Anthropic Messages 原生请求与 SSE 事件，保持统一响应边界。"""
+
+    protocol = "anthropic_messages"
+
+    async def send(
+        self,
+        *,
+        client: Any,
+        strategy: ProviderStrategy,
+        request: WireAPIRequest,
+        runtime: WireRuntimeOptions,
+        on_content_delta: StreamCallback | None,
+        on_usage: UsageCallback | None,
+        on_request: RequestObserver | None,
+    ) -> LLMResponse:
+        system, messages = _anthropic_messages(request.messages, request.system_prompt)
+        tools = _anthropic_tools(request.tools or [])
+        body: dict[str, Any] = {
+            "model": request.model,
+            "max_tokens": request.max_tokens,
+            "messages": messages,
+        }
+        if system:
+            body["system"] = system
+        if tools:
+            body["tools"] = tools
+            body["tool_choice"] = _anthropic_tool_choice(request.tool_choice)
+        body.update(_anthropic_extra_body(
+            request.extra_body,
+            max_tokens=request.max_tokens,
+            disable_thinking=request.disable_thinking,
+        ))
+        if on_request is not None:
+            try:
+                observed_messages = (
+                    [{"role": "system", "content": system}] if system else []
+                ) + messages
+                on_request(ProviderRequestSnapshot(
+                    protocol=self.protocol,
+                    messages=tuple(observed_messages),
+                    tools=tuple(tools),
+                    properties={
+                        key: value
+                        for key, value in body.items()
+                        if key not in {"system", "messages", "tools"}
+                    },
+                ))
+            except RequestPrefixGuardRejected:
+                raise
+            except Exception as error:
+                logger.warning("LLM 请求诊断回调失败 error=%s", error)
+
+        url = _anthropic_messages_url(runtime.base_url)
+        headers = {
+            "x-api-key": request.api_key,
+            "anthropic-version": _ANTHROPIC_VERSION,
+            "content-type": "application/json",
+        }
+        if on_content_delta is not None:
+            return await self._stream(
+                client=client,
+                url=url,
+                headers=headers,
+                body={**body, "stream": True},
+                runtime=runtime,
+                on_content_delta=on_content_delta,
+                on_usage=on_usage,
+            )
+        response = await _create_response_with_retry(
+            request=body,
+            runtime=runtime,
+            create=lambda: _anthropic_post(client, url, headers, body, runtime),
+        )
+        payload = _anthropic_json(response)
+        usage = _extract_provider_usage(_get_field(payload, "usage"))
+        await ChatCompletionsWireAdapter._notify_usage(on_usage, usage)
+        return _parse_anthropic_message(payload, usage)
+
+    async def _stream(
+        self,
+        *,
+        client: Any,
+        url: str,
+        headers: dict[str, str],
+        body: dict[str, Any],
+        runtime: WireRuntimeOptions,
+        on_content_delta: StreamCallback,
+        on_usage: UsageCallback | None,
+    ) -> LLMResponse:
+        blocks: dict[int, dict[str, Any]] = {}
+        usage_payload: dict[str, Any] = {}
+        usage: ProviderUsage | None = None
+        tool_seen = False
+        completed = False
+        try:
+            async with client.stream(
+                "POST", url, headers=headers, json=body, timeout=runtime.request_timeout_s
+            ) as response:
+                if not (200 <= int(response.status_code) < 300):
+                    await response.aread()
+                    raise WireTransportError(
+                        f"Anthropic Messages 请求失败（HTTP {response.status_code}）",
+                        status_code=int(response.status_code),
+                    )
+                async for event in _anthropic_sse_events(response):
+                    event_type = str(event.get("type") or "")
+                    if event_type == "message_start":
+                        message = event.get("message")
+                        raw_usage = _get_field(message, "usage")
+                        if isinstance(raw_usage, dict):
+                            usage_payload.update(raw_usage)
+                            usage = _extract_provider_usage(usage_payload)
+                            await ChatCompletionsWireAdapter._notify_usage(on_usage, usage)
+                        continue
+                    if event_type == "content_block_start":
+                        index = int(event.get("index") or 0)
+                        block = dict(event.get("content_block") or {})
+                        block_type = str(block.get("type") or "")
+                        block["_input_json"] = ""
+                        if block_type == "text":
+                            block["text"] = str(block.get("text") or "")
+                        elif block_type == "thinking":
+                            block["thinking"] = str(block.get("thinking") or "")
+                            block["signature"] = str(block.get("signature") or "")
+                        elif block_type == "tool_use":
+                            tool_seen = True
+                            block["input"] = dict(block.get("input") or {})
+                        blocks[index] = block
+                        continue
+                    if event_type == "content_block_delta":
+                        index = int(event.get("index") or 0)
+                        block = blocks.setdefault(index, {"type": "", "_input_json": ""})
+                        delta = dict(event.get("delta") or {})
+                        delta_type = str(delta.get("type") or "")
+                        if delta_type == "text_delta":
+                            piece = str(delta.get("text") or "")
+                            if piece:
+                                block["text"] = str(block.get("text") or "") + piece
+                                if not tool_seen:
+                                    await on_content_delta({"content_delta": piece})
+                        elif delta_type == "thinking_delta":
+                            piece = str(delta.get("thinking") or "")
+                            if piece:
+                                block["thinking"] = str(block.get("thinking") or "") + piece
+                                if not tool_seen:
+                                    await on_content_delta({"thinking_delta": piece})
+                        elif delta_type == "signature_delta":
+                            block["signature"] = str(block.get("signature") or "") + str(delta.get("signature") or "")
+                        elif delta_type == "input_json_delta":
+                            block["_input_json"] = str(block.get("_input_json") or "") + str(delta.get("partial_json") or "")
+                        continue
+                    if event_type == "content_block_stop":
+                        index = int(event.get("index") or 0)
+                        block = blocks.get(index)
+                        if block and block.get("type") == "tool_use":
+                            raw_input = str(block.pop("_input_json", "") or "")
+                            if raw_input:
+                                block["input"] = _parse_arguments(raw_input)
+                        continue
+                    if event_type == "message_delta":
+                        raw_usage = event.get("usage")
+                        if isinstance(raw_usage, dict):
+                            usage_payload.update(raw_usage)
+                            usage = _extract_provider_usage(usage_payload)
+                            await ChatCompletionsWireAdapter._notify_usage(on_usage, usage)
+                        continue
+                    if event_type == "message_stop":
+                        completed = True
+                        break
+                    if event_type == "error":
+                        error = event.get("error")
+                        raise WireProtocolError(
+                            f"Anthropic Messages 流式错误: {_get_field(error, 'message') or 'unknown'}"
+                        )
+        except httpx.TimeoutException as error:
+            raise WireTransportError("Anthropic Messages 流式请求超时") from error
+        except httpx.HTTPError as error:
+            raise WireTransportError("Anthropic Messages 流式连接失败") from error
+        if not completed:
+            raise WireProtocolError("Anthropic Messages 流在 message_stop 前结束")
+        content_blocks = [
+            _clean_anthropic_block(blocks[index])
+            for index in sorted(blocks)
+            if blocks[index].get("type")
+        ]
+        result = _parse_anthropic_content(content_blocks, usage)
+        if result.content is None and result.thinking is None and not result.tool_calls:
+            raise WireProtocolError("Anthropic Messages 流未返回可用输出")
+        return result
+
+
+def _anthropic_messages_url(base_url: str) -> str:
+    # 网关通常提供 /anthropic 根路径，Anthropic 兼容层再追加 /v1/messages；
+    # 已填写 /v1 的地址保持原样，避免产生 /v1/v1。
+    parsed = urlsplit((base_url or "").strip())
+    path = parsed.path.rstrip("/")
+    if path.endswith("/messages"):
+        return urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
+    if not path.endswith("/v1"):
+        path = f"{path}/v1" if path else "/v1"
+    return urlunsplit((parsed.scheme, parsed.netloc, f"{path}/messages", "", ""))
+
+
+def _anthropic_post(
+    client: Any,
+    url: str,
+    headers: dict[str, str],
+    body: dict[str, Any],
+    runtime: WireRuntimeOptions,
+) -> Awaitable[Any]:
+    async def request() -> Any:
+        try:
+            response = await client.post(
+                url,
+                headers=headers,
+                json=body,
+                timeout=runtime.request_timeout_s,
+            )
+        except httpx.TimeoutException as error:
+            raise WireTransportError("Anthropic Messages 请求超时") from error
+        except httpx.HTTPError as error:
+            raise WireTransportError("Anthropic Messages 连接失败") from error
+        if not (200 <= int(response.status_code) < 300):
+            text = str(getattr(response, "text", "") or "")
+            raise WireTransportError(
+                f"Anthropic Messages 请求失败（HTTP {response.status_code}）{text[:300]}",
+                status_code=int(response.status_code),
+            )
+        return response
+    return request()
+
+
+def _anthropic_json(response: Any) -> dict[str, Any]:
+    try:
+        payload = response.json()
+    except ValueError as error:
+        raise WireProtocolError("Anthropic Messages 响应不是有效 JSON") from error
+    if not isinstance(payload, dict):
+        raise WireProtocolError("Anthropic Messages 响应必须是 JSON 对象")
+    if str(payload.get("type") or "") == "error":
+        error = payload.get("error")
+        raise WireProtocolError(f"Anthropic Messages 返回错误: {_get_field(error, 'message') or 'unknown'}")
+    return payload
+
+
+def _anthropic_messages(
+    messages: list[dict[str, Any]],
+    system_prompt: str,
+) -> tuple[str, list[dict[str, Any]]]:
+    full_messages = list(messages)
+    if system_prompt and not full_messages:
+        full_messages = [{"role": "system", "content": system_prompt}]
+    elif system_prompt and not (
+        full_messages and full_messages[0].get("role") == "system"
+    ):
+        full_messages.insert(0, {"role": "system", "content": system_prompt})
+    merged = _merge_leading_system_messages(full_messages)
+    system_parts: list[str] = []
+    converted: list[dict[str, Any]] = []
+    leading = True
+    for message in merged:
+        role = str(message.get("role") or "")
+        content = message.get("content")
+        if leading and role in {"system", "developer"}:
+            text = _optional_text(content)
+            if text:
+                system_parts.append(text)
+            continue
+        leading = False
+        if role in {"system", "developer"}:
+            role = "user"
+            content = f"System update:\n{content}"
+        if role == "user":
+            blocks = _anthropic_content_blocks(content)
+            if blocks:
+                _append_anthropic_message(converted, "user", blocks)
+            continue
+        if role == "assistant":
+            blocks: list[dict[str, Any]] = []
+            raw_blocks = message.get("anthropic_content")
+            # 已保存的 Anthropic blocks 才是完整事实源；再次按 tool_calls 生成会重复 tool_use。
+            if isinstance(raw_blocks, list):
+                blocks.extend(dict(block) for block in raw_blocks if isinstance(block, dict))
+            else:
+                text = _optional_text(content)
+                if text:
+                    blocks.append({"type": "text", "text": text})
+                for call in message.get("tool_calls") or []:
+                    function = dict(_get_field(call, "function") or {})
+                    blocks.append({
+                        "type": "tool_use",
+                        "id": str(_get_field(call, "id") or ""),
+                        "name": str(function.get("name") or ""),
+                        "input": _parse_arguments(str(function.get("arguments") or "{}")),
+                    })
+            if blocks:
+                _append_anthropic_message(converted, "assistant", blocks)
+            continue
+        if role == "tool":
+            _append_anthropic_message(converted, "user", [{
+                "type": "tool_result",
+                "tool_use_id": str(message.get("tool_call_id") or ""),
+                "content": str(content or ""),
+            }])
+    return "\n\n".join(system_parts), converted
+
+
+def _append_anthropic_message(
+    messages: list[dict[str, Any]],
+    role: str,
+    blocks: list[dict[str, Any]],
+) -> None:
+    if messages and messages[-1].get("role") == role:
+        messages[-1]["content"].extend(blocks)
+    else:
+        messages.append({"role": role, "content": blocks})
+
+
+def _anthropic_content_blocks(content: Any) -> list[dict[str, Any]]:
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}] if content else []
+    if not isinstance(content, list):
+        text = _optional_text(content)
+        return [{"type": "text", "text": text}] if text else []
+    blocks: list[dict[str, Any]] = []
+    for item in content:
+        if not isinstance(item, dict):
+            continue
+        item_type = str(item.get("type") or "")
+        if item_type in {"text", "input_text"}:
+            text = str(item.get("text") or "")
+            if text:
+                blocks.append({"type": "text", "text": text})
+            continue
+        if item_type in {"image_url", "input_image"}:
+            image = item.get("image_url")
+            url = str(image.get("url") if isinstance(image, dict) else image or item.get("url") or "")
+            if url.startswith("data:"):
+                header, _, data = url.partition(",")
+                media_type = header.removeprefix("data:").split(";", 1)[0] or "image/png"
+                blocks.append({"type": "image", "source": {"type": "base64", "media_type": media_type, "data": data}})
+            elif url:
+                blocks.append({"type": "image", "source": {"type": "url", "url": url}})
+    return blocks
+
+
+def _anthropic_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    converted: list[dict[str, Any]] = []
+    for tool in tools:
+        function = _get_field(tool, "function")
+        if not isinstance(function, dict):
+            continue
+        item: dict[str, Any] = {
+            "name": str(function.get("name") or ""),
+            "description": str(function.get("description") or ""),
+            "input_schema": dict(function.get("parameters") or {"type": "object"}),
+        }
+        if "strict" in function:
+            item["strict"] = bool(function["strict"])
+        converted.append(item)
+    return converted
+
+
+def _anthropic_tool_choice(choice: str | dict[str, Any]) -> dict[str, Any]:
+    if isinstance(choice, dict):
+        function = _get_field(choice, "function")
+        name = str(_get_field(function, "name") or _get_field(choice, "name") or "")
+        if name:
+            return {"type": "tool", "name": name}
+        choice = str(_get_field(choice, "type") or "auto")
+    value = str(choice or "auto").strip().lower()
+    if value in {"required", "any"}:
+        return {"type": "any"}
+    if value == "none":
+        return {"type": "none"}
+    return {"type": "auto"}
+
+
+def _anthropic_extra_body(
+    extra_body: dict[str, Any],
+    *,
+    max_tokens: int,
+    disable_thinking: bool,
+) -> dict[str, Any]:
+    # Anthropic 缓存字段位于内容 block，不是顶层请求字段；未知缓存能力必须安全省略。
+    allowed = {"temperature", "top_p", "top_k", "stop_sequences", "metadata", "thinking"}
+    body = {key: value for key, value in extra_body.items() if key in allowed}
+    if disable_thinking:
+        body.pop("thinking", None)
+        return body
+    effort = str(extra_body.get("reasoning_effort") or "").strip().lower()
+    if effort and effort != "none" and "thinking" not in body:
+        budget = _ANTHROPIC_REASONING_BUDGETS.get(effort)
+        if budget is not None and max_tokens > 1024:
+            body["thinking"] = {
+                "type": "enabled",
+                "budget_tokens": min(budget, max_tokens - 1),
+            }
+    return body
+
+
+def _parse_anthropic_message(
+    payload: dict[str, Any],
+    usage: ProviderUsage | None,
+) -> LLMResponse:
+    blocks = payload.get("content")
+    if not isinstance(blocks, list):
+        raise WireProtocolError("Anthropic Messages 响应不包含 content 列表")
+    return _parse_anthropic_content(blocks, usage)
+
+
+def _parse_anthropic_content(
+    blocks: list[Any],
+    usage: ProviderUsage | None,
+) -> LLMResponse:
+    content_parts: list[str] = []
+    thinking_parts: list[str] = []
+    tool_calls: list[ToolCall] = []
+    normalized_blocks: list[dict[str, Any]] = []
+    for raw in blocks:
+        if not isinstance(raw, dict):
+            continue
+        block = dict(raw)
+        normalized_blocks.append(block)
+        block_type = str(block.get("type") or "")
+        if block_type == "text":
+            text = str(block.get("text") or "")
+            if text:
+                content_parts.append(text)
+        elif block_type == "thinking":
+            thinking = str(block.get("thinking") or "")
+            if thinking:
+                thinking_parts.append(thinking)
+        elif block_type == "tool_use":
+            tool_calls.append(ToolCall(
+                id=str(block.get("id") or ""),
+                name=str(block.get("name") or ""),
+                arguments=dict(block.get("input") or {}),
+            ))
+    content = "".join(content_parts).strip() or None
+    thinking = "".join(thinking_parts).strip() or None
+    return LLMResponse(
+        content=content,
+        tool_calls=tool_calls,
+        thinking=thinking,
+        cache_prompt_tokens=(usage.prompt_tokens_total if usage else None),
+        cache_hit_tokens=(usage.cache_read_tokens if usage else None),
+        usage=usage,
+        provider_fields={"anthropic_content": normalized_blocks},
+    )
+
+
+def _clean_anthropic_block(block: dict[str, Any]) -> dict[str, Any]:
+    cleaned = {key: value for key, value in block.items() if not key.startswith("_")}
+    if cleaned.get("type") == "thinking" and not cleaned.get("signature"):
+        cleaned.pop("signature", None)
+    return cleaned
+
+
+async def _anthropic_sse_events(response: Any) -> AsyncIterator[dict[str, Any]]:
+    data_lines: list[str] = []
+    async for line in response.aiter_lines():
+        if line == "":
+            if data_lines:
+                raw = "\n".join(data_lines)
+                data_lines = []
+                try:
+                    payload = json.loads(raw)
+                except ValueError as error:
+                    raise WireProtocolError("Anthropic Messages SSE data 不是有效 JSON") from error
+                if isinstance(payload, dict):
+                    yield payload
+            continue
+        if line.startswith("data:"):
+            data_lines.append(line[5:].lstrip())
+    if data_lines:
+        try:
+            payload = json.loads("\n".join(data_lines))
+        except ValueError as error:
+            raise WireProtocolError("Anthropic Messages SSE data 不是有效 JSON") from error
+        if isinstance(payload, dict):
+            yield payload
+
+
+
+
 _WIRE_ADAPTERS: dict[str, type[WireAPIAdapter]] = {
     ChatCompletionsWireAdapter.protocol: ChatCompletionsWireAdapter,
     ResponsesWireAdapter.protocol: ResponsesWireAdapter,
+    AnthropicMessagesWireAdapter.protocol: AnthropicMessagesWireAdapter,
 }
 
 
@@ -1440,6 +1942,8 @@ class LLMProvider:
         self._system_prompt = config.system_prompt
         self._extra_body = dict(config.extra_body)
         self._strategy = strategy
+        self._api_key = config.api_key
+        self._http_client: httpx.AsyncClient | None = None
         self._runtime_id_override = str(runtime_id or "")
         self._wire_api = str(wire_api or "").strip()
         adapter_type = _WIRE_ADAPTERS.get(self._wire_api)
@@ -1578,6 +2082,12 @@ class LLMProvider:
         adapter = self._wire_adapter
         if adapter is None:
             raise ValueError(f"不支持的 Wire API: {self._wire_api or '<empty>'}")
+        adapter_client: Any = self._client
+        if self._wire_api == AnthropicMessagesWireAdapter.protocol:
+            # Anthropic Messages 不是 OpenAI SDK 的请求形态，使用独立 HTTP 客户端保持协议边界。
+            if self._http_client is None:
+                self._http_client = httpx.AsyncClient()
+            adapter_client = self._http_client
         if (
             prompt_cache_policy is not None
             and prompt_cache_policy.protocol
@@ -1585,7 +2095,7 @@ class LLMProvider:
         ):
             raise ValueError("Provider Cache Policy 与 Wire API 不匹配")
         return await adapter.send(
-            client=self._client,
+            client=adapter_client,
             strategy=strategy,
             request=WireAPIRequest(
                 messages=list(messages),
@@ -1602,6 +2112,7 @@ class LLMProvider:
                 system_prompt=self._system_prompt,
                 prompt_cache_policy=prompt_cache_policy,
                 tool_schema_plan=tool_schema_plan,
+                api_key=self._api_key,
             ),
             runtime=WireRuntimeOptions(
                 base_url=self._base_url,
@@ -1656,6 +2167,8 @@ class LLMProvider:
         if self._closed:
             return
         await self._client.close()
+        if self._http_client is not None:
+            await self._http_client.aclose()
         self._closed = True
 
 def _merge_leading_system_messages(
@@ -1686,7 +2199,7 @@ def _normalize_openai_base_url(base_url: str | None) -> str | None:
         return None
     parsed = urlsplit(text)
     path = parsed.path.rstrip("/")
-    for suffix in ("/chat/completions", "/completions", "/responses"):
+    for suffix in ("/chat/completions", "/completions", "/responses", "/messages"):
         if path.endswith(suffix):
             path = path[: -len(suffix)].rstrip("/")
             break
@@ -1973,9 +2486,12 @@ def _extract_provider_usage(usage: Any) -> ProviderUsage | None:
         if _get_field(usage, "cache_read_input_tokens") is not None
         else _get_field(usage, "cache_read_tokens")
     )
+    # Anthropic 使用 cache_creation_input_tokens 表示写入缓存的输入 token。
     cache_write_tokens = _coerce_int(
         _get_field(usage, "cache_write_input_tokens")
         if _get_field(usage, "cache_write_input_tokens") is not None
+        else _get_field(usage, "cache_creation_input_tokens")
+        if _get_field(usage, "cache_creation_input_tokens") is not None
         else _get_field(usage, "cache_write_tokens")
     )
     output_tokens = _coerce_int(

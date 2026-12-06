@@ -240,7 +240,7 @@ it("直接打开设置路由时保留已存会话且不会改写 URL", async () 
 
   render(<App />);
 
-  expect(await screen.findByRole("heading", { name: "模型连接" })).toBeVisible();
+  expect(await screen.findByRole("heading", { name: "模型设置" })).toBeVisible();
   expect(window.location.pathname).toBe("/settings/models");
   expect(document.querySelector(".settings-app-shell")).toBeInTheDocument();
   expect(document.querySelector(".app-shell")).not.toBeInTheDocument();
@@ -268,7 +268,7 @@ it("响应浏览器历史事件在会话和独立设置页之间切换", async (
   render(<App />);
 
   fireEvent.click(await screen.findByRole("button", { name: "设置" }));
-  expect(await screen.findByRole("heading", { name: "模型连接" })).toBeVisible();
+  expect(await screen.findByRole("heading", { name: "模型设置" })).toBeVisible();
 
   act(() => {
     window.history.replaceState({}, "", "/chat/history-route");
@@ -280,7 +280,7 @@ it("响应浏览器历史事件在会话和独立设置页之间切换", async (
     window.history.replaceState({}, "", "/settings/models");
     window.dispatchEvent(new PopStateEvent("popstate"));
   });
-  expect(await screen.findByRole("heading", { name: "模型连接" })).toBeVisible();
+  expect(await screen.findByRole("heading", { name: "模型设置" })).toBeVisible();
   expect(screen.queryByRole("button", { name: "设置" })).not.toBeInTheDocument();
   expect(screen.queryByRole("navigation", { name: "会话列表" })).not.toBeInTheDocument();
 });

@@ -55,6 +55,15 @@ export const MODEL_CONNECTION_TEMPLATE_GROUPS: ReadonlyArray<{
         wireApi: "responses",
         description: "OpenAI Responses API 接入",
       },
+      {
+        id: "anthropic",
+        name: "Anthropic",
+        provider: "anthropic",
+        baseUrl: "https://api.anthropic.com",
+        defaultAdapter: "generic_openai",
+        wireApi: "anthropic_messages",
+        description: "Anthropic Messages 原生协议接入",
+      },
     ],
   },
   {

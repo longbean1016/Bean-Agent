@@ -45,7 +45,7 @@ function validateProtocols(value: Record<string, unknown>, label: string): void 
   const protocols = asObject(value.protocols, `${label}.protocols`);
   if (!protocols) return;
   for (const [protocol, capabilities] of Object.entries(protocols)) {
-    if (protocol !== "chat_completions" && protocol !== "responses") {
+    if (!["chat_completions", "responses", "anthropic_messages"].includes(protocol)) {
       throw new Error(`高级能力 ${label}.protocols 包含无效 Wire API`);
     }
     asObject(capabilities, `${label}.protocols.${protocol}`);

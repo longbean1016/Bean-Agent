@@ -310,3 +310,19 @@ def test_updating_model_reasoning_capabilities_normalizes_saved_routes(tmp_path:
     route = settings.get_route()
     assert route is not None
     assert route.reasoning_effort is None
+
+def test_connection_supports_anthropic_messages_and_model_inheritance(tmp_path: Path) -> None:
+    settings = service(tmp_path)
+    connection = settings.create_connection({
+        "name": "Anthropic",
+        "base_url": "https://api.anthropic.com/v1/messages",
+        "api_key": "top-secret",
+        "wire_api": "anthropic_messages",
+    })
+
+    assert connection["wire_api"] == "anthropic_messages"
+    assert connection["base_url"] == "https://api.anthropic.com/v1"
+    settings.save_manual_model(connection["id"], {"model_id": "claude-test"})
+    profile = settings.store.get_model(connection["id"], "claude-test")
+    assert profile is not None
+    assert profile.protocol == "anthropic_messages"
