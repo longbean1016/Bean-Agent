@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -1546,4 +1547,79 @@ async def test_anthropic_messages_retries_retryable_http_error() -> None:
 
     assert result.content == "成功"
     assert calls == 2
+    await client.aclose()
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_stream_retries_before_first_event() -> None:
+    calls = 0
+    sse = "".join([
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    ])
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(529, json={"error": {"message": "overloaded"}})
+        return httpx.Response(200, content=sse.encode("utf-8"), headers={"content-type": "text/event-stream"})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = LLMProvider(
+        LLMConfig(api_key="secret", base_url="https://anthropic.example/v1", model="claude-test"),
+        wire_api="anthropic_messages",
+        max_retries=1,
+    )
+    provider._http_client = client
+
+    async def on_delta(_delta: dict[str, str]) -> None:
+        return None
+
+    result = await provider.chat(
+        [{"role": "user", "content": "问题"}],
+        on_content_delta=on_delta,
+    )
+
+    assert result.content == "ok"
+    assert calls == 2
+    await client.aclose()
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_stream_idle_timeout_is_normalized() -> None:
+    class SlowStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            await asyncio.sleep(0.05)
+            yield b""
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            stream=SlowStream(),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = LLMProvider(
+        LLMConfig(api_key="secret", base_url="https://anthropic.example/v1", model="claude-test"),
+        wire_api="anthropic_messages",
+        stream_idle_timeout_s=0.005,
+        max_retries=0,
+    )
+    provider._http_client = client
+
+    async def on_delta(_delta: dict[str, str]) -> None:
+        return None
+
+    with pytest.raises(WireTransportError, match="超时"):
+        await provider.chat(
+            [{"role": "user", "content": "问题"}],
+            on_content_delta=on_delta,
+        )
+
     await client.aclose()

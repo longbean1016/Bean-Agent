@@ -302,6 +302,7 @@ async def test_reasoning_model_test_uses_requested_effort_instead_of_forcing_dis
     result = await manager.test_model(settings, ModelRoute("one", "reasoner", "high"))
 
     assert calls[0]["disable_thinking"] is False
+    assert calls[0]["max_tokens"] == 2048
     assert result["thinking_received"] is True
     updated = store.get_model("one", "reasoner")
     assert updated.capability_source == "probe"

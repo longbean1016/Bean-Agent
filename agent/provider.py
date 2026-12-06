@@ -60,7 +60,7 @@ _CONTEXT_LENGTH_KEYWORDS = (
 
 # 只重试“相同请求稍后可能成功”的错误：限流、服务端故障和网关故障。
 # 400/401/403 等请求或鉴权错误必须立即暴露，重试不会改变结果。
-_RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+_RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504, 529}
 _RETRYABLE_KEYWORDS = (
     "429",
     "timeout",
@@ -74,6 +74,9 @@ _RETRYABLE_KEYWORDS = (
     "504",
     "rate limit",
     "too many requests",
+    "超时",
+    "连接失败",
+    "无法连接",
 )
 
 _SAFETY_ERROR_CODES = {
@@ -1487,6 +1490,44 @@ class AnthropicMessagesWireAdapter:
         on_content_delta: StreamCallback,
         on_usage: UsageCallback | None,
     ) -> LLMResponse:
+        for attempt in range(runtime.max_retries + 1):
+            # 只有尚未收到任何 SSE 事件时才允许重试，避免重复输出或重复工具副作用。
+            state = {"committed": False}
+            try:
+                return await self._stream_once(
+                    client=client,
+                    url=url,
+                    headers=headers,
+                    body=body,
+                    runtime=runtime,
+                    on_content_delta=on_content_delta,
+                    on_usage=on_usage,
+                    state=state,
+                )
+            except WireTransportError as error:
+                if state["committed"] or not _is_retryable(error) or attempt >= runtime.max_retries:
+                    raise
+                wait_seconds = min(4.0, 0.5 * (2 ** attempt))
+                logger.warning(
+                    "Anthropic Messages 流式请求重试 attempt=%d error=%s",
+                    attempt + 1,
+                    error,
+                )
+                await asyncio.sleep(wait_seconds)
+        raise RuntimeError("Anthropic Messages 流式请求在未返回结果的情况下结束")
+
+    async def _stream_once(
+        self,
+        *,
+        client: Any,
+        url: str,
+        headers: dict[str, str],
+        body: dict[str, Any],
+        runtime: WireRuntimeOptions,
+        on_content_delta: StreamCallback,
+        on_usage: UsageCallback | None,
+        state: dict[str, bool],
+    ) -> LLMResponse:
         blocks: dict[int, dict[str, Any]] = {}
         usage_payload: dict[str, Any] = {}
         usage: ProviderUsage | None = None
@@ -1502,7 +1543,11 @@ class AnthropicMessagesWireAdapter:
                         f"Anthropic Messages 请求失败（HTTP {response.status_code}）",
                         status_code=int(response.status_code),
                     )
-                async for event in _anthropic_sse_events(response):
+                async for event in _anthropic_sse_events(
+                    response,
+                    idle_timeout_s=runtime.stream_idle_timeout_s,
+                ):
+                    state["committed"] = True
                     event_type = str(event.get("type") or "")
                     if event_type == "message_start":
                         message = event.get("message")
@@ -1572,6 +1617,8 @@ class AnthropicMessagesWireAdapter:
                         raise WireProtocolError(
                             f"Anthropic Messages 流式错误: {_get_field(error, 'message') or 'unknown'}"
                         )
+        except asyncio.TimeoutError as error:
+            raise WireTransportError("Anthropic Messages 流式请求超时") from error
         except httpx.TimeoutException as error:
             raise WireTransportError("Anthropic Messages 流式请求超时") from error
         except httpx.HTTPError as error:
@@ -1587,7 +1634,6 @@ class AnthropicMessagesWireAdapter:
         if result.content is None and result.thinking is None and not result.tool_calls:
             raise WireProtocolError("Anthropic Messages 流未返回可用输出")
         return result
-
 
 def _anthropic_messages_url(base_url: str) -> str:
     # 网关通常提供 /anthropic 根路径，Anthropic 兼容层再追加 /v1/messages；
@@ -1857,9 +1903,18 @@ def _clean_anthropic_block(block: dict[str, Any]) -> dict[str, Any]:
     return cleaned
 
 
-async def _anthropic_sse_events(response: Any) -> AsyncIterator[dict[str, Any]]:
+async def _anthropic_sse_events(
+    response: Any,
+    *,
+    idle_timeout_s: float,
+) -> AsyncIterator[dict[str, Any]]:
     data_lines: list[str] = []
-    async for line in response.aiter_lines():
+    lines = aiter(response.aiter_lines())
+    while True:
+        try:
+            line = await asyncio.wait_for(anext(lines), timeout=idle_timeout_s)
+        except StopAsyncIteration:
+            break
         if line == "":
             if data_lines:
                 raw = "\n".join(data_lines)

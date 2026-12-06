@@ -735,7 +735,7 @@ it("从 Anthropic Messages 模板创建连接", async () => {
   fireEvent.click(screen.getByRole("button", { name: "保存连接" }));
 
   await waitFor(() => expect(savedBody).toMatchObject({
-    name: "Anthropic",
+    name: "Anthropic Messages",
     base_url: "https://api.anthropic.com",
     wire_api: "anthropic_messages",
   }));
@@ -756,6 +756,7 @@ it("供应商工作区按内置和自定义供应商分组", async () => {
         id: "private",
         name: "私有网关",
         provider: "",
+        models: [],
       },
     ],
   };
@@ -769,5 +770,35 @@ it("供应商工作区按内置和自定义供应商分组", async () => {
   expect(await screen.findByRole("heading", { name: "内置供应商" })).toBeVisible();
   expect(screen.getByRole("heading", { name: "自定义供应商" })).toBeVisible();
   expect(screen.getByRole("button", { name: /DeepSeek/ })).toBeVisible();
-  expect(screen.getByRole("button", { name: /私有网关/ })).toBeVisible();
+  expect(screen.getByRole("button", { name: /私有网关无可用模型/ })).toBeVisible();
+});
+
+it("模型级 Anthropic Messages 覆盖不会被重置为 Chat Completions", async () => {
+  let savedBody: Record<string, unknown> | undefined;
+  const anthropicSettings: ModelSettingsPayload = {
+    ...settings,
+    connections: [{
+      ...settings.connections[0],
+      models: [{
+        ...settings.connections[0].models[0],
+        protocol: "anthropic_messages",
+        user_overrides: { protocol: "anthropic_messages" },
+      }],
+    }],
+  };
+  vi.stubGlobal("fetch", vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+    savedBody = JSON.parse(String(init?.body));
+    return { ok: true, json: async () => ({}) } as Response;
+  }));
+  render(<ModelSettingsPage
+    settings={anthropicSettings}
+    onBack={vi.fn()}
+    onRefresh={vi.fn(async () => anthropicSettings)}
+    onDefaultRoute={vi.fn()}
+  />);
+
+  fireEvent.click(screen.getByRole("button", { name: /Model Amodel-a/ }));
+  expect(screen.getByRole("button", { name: "模型 Wire API：Anthropic Messages" })).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "保存能力" }));
+  await waitFor(() => expect(savedBody).toMatchObject({ protocol: "anthropic_messages" }));
 });

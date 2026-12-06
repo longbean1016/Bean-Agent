@@ -3,7 +3,7 @@ import { useEffect, useId, useState } from "react";
 
 import { ModelAdapterSelect } from "./ModelAdapterSelect";
 import { REASONING_CHOICES, updateReasoningOptions } from "./reasoning";
-import type { ModelAdapterId, ModelProfile, ModelWireApi } from "./types";
+import { MODEL_WIRE_APIS, type ModelAdapterId, type ModelProfile, type ModelWireApi } from "./types";
 import { WireApiSelect } from "./WireApiSelect";
 
 export type ModelProfileUpdate = {
@@ -22,7 +22,9 @@ export type ModelProfileUpdate = {
 };
 
 function asWireApi(value: string | undefined): ModelWireApi {
-  return value === "responses" ? "responses" : "chat_completions";
+  return MODEL_WIRE_APIS.includes(value as ModelWireApi)
+    ? value as ModelWireApi
+    : "chat_completions";
 }
 
 function positiveInteger(value: string, label: string): number | null {
@@ -45,7 +47,7 @@ function validateProtocols(value: Record<string, unknown>, label: string): void 
   const protocols = asObject(value.protocols, `${label}.protocols`);
   if (!protocols) return;
   for (const [protocol, capabilities] of Object.entries(protocols)) {
-    if (!["chat_completions", "responses", "anthropic_messages"].includes(protocol)) {
+    if (!MODEL_WIRE_APIS.includes(protocol as ModelWireApi)) {
       throw new Error(`高级能力 ${label}.protocols 包含无效 Wire API`);
     }
     asObject(capabilities, `${label}.protocols.${protocol}`);

@@ -27,7 +27,9 @@ export function ConnectionTemplatePickerDialog(props: {
                 key={template.id}
                 onClick={() => props.onSelect(template)}
               >
-                <span className="connection-template-icon"><Bot size={18} aria-hidden="true" /></span>
+                <span className="connection-template-icon" data-provider={template.provider}>
+                  {template.provider === "deepseek" ? "DS" : template.provider === "qwen" ? "QW" : template.provider === "openai" ? "OA" : template.provider === "anthropic" ? "AN" : <Bot size={18} aria-hidden="true" />}
+                </span>
                 <span><strong>{template.name}</strong><small>{template.description}</small></span>
                 <ChevronRight size={16} aria-hidden="true" />
               </button>)}

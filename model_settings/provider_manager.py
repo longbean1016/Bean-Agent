@@ -236,7 +236,7 @@ class ProviderManager:
                         },
                     },
                 }] if kind == "tool_call" else None),
-                max_tokens=8,
+                max_tokens=2048 if kind == "reasoning" else 8,
                 disable_thinking=kind != "reasoning" or not bool(frozen.reasoning_effort),
             )
             thinking = getattr(response, "thinking", None)
