@@ -53,6 +53,18 @@ function capabilityMode(state: { mode?: CapabilityRouteMode | string | null; fol
   return "follow";
 }
 
+function routeForCapabilityMode(
+  state: { mode?: CapabilityRouteMode | string | null; follows_primary?: boolean; route?: ModelRoute | null; override_route?: ModelRoute | null } | null | undefined,
+  mode: "follow" | "independent",
+  defaultRoute: ModelRoute | null,
+): ModelRoute | null {
+  if (mode === "follow") return defaultRoute;
+  // UI 草稿切到独立模式时，持久化跟随态里的 route 仍是主模型；不能拿它冒充独立路由。
+  return capabilityMode(state) === "independent"
+    ? (state?.route ?? state?.override_route ?? null)
+    : null;
+}
+
 function capabilityIcon(capability: ModelCapability) {
   if (capability === "embedding") return <BrainCircuit size={16} aria-hidden="true" />;
   if (capability === "vision") return <Image size={16} aria-hidden="true" />;
@@ -104,9 +116,7 @@ export function ModelSettingsPage(props: {
     : (capabilityModeOverrides[activeCapability] ?? capabilityMode(activeCapabilityState));
   const effectiveCapabilityRoute = activeCapability === "primary"
     ? props.settings.default_route
-    : (activeCapabilityState?.route
-      ?? activeCapabilityState?.override_route
-      ?? (activeMode === "follow" ? props.settings.default_route : null));
+    : routeForCapabilityMode(activeCapabilityState, activeMode, props.settings.default_route);
   const activeCapabilityConnection = effectiveCapabilityRoute
     ? props.settings.connections.find((item) => item.id === effectiveCapabilityRoute.connection_id) ?? null
     : null;
@@ -189,6 +199,7 @@ export function ModelSettingsPage(props: {
 
   const renderConnectionItem = (connection: ModelConnection, custom = false) => {
     const modelCount = connection.models.filter((model) => model.available).length;
+    // 导航在线点跟随当前能力标签的真实路由，而不是永远读取全局主模型。
     const activeRoute = effectiveCapabilityRoute;
     const isActiveRouteConnection = activeRoute?.connection_id === connection.id;
     const routedModel = isActiveRouteConnection
@@ -219,11 +230,11 @@ export function ModelSettingsPage(props: {
     </button>;
   };
 
-  const currentModelLabel = (capability: ModelCapability): string => {
+  const currentModelLabel = (capability: ModelCapability, mode: "follow" | "independent"): string => {
     const state = capability === "primary" ? null : capabilityState(capability);
     const route = capability === "primary"
       ? props.settings.default_route
-      : (state?.route ?? state?.override_route ?? props.settings.default_route);
+      : routeForCapabilityMode(state, mode, props.settings.default_route);
     if (!route) return "未选择模型";
     const connection = props.settings.connections.find((item) => item.id === route.connection_id);
     return connection?.models.find((model) => model.model_id === route.model_id)?.display_name
@@ -271,7 +282,11 @@ export function ModelSettingsPage(props: {
       return;
     }
     const state = capabilityState(capability);
-    const route = state?.route ?? state?.override_route ?? props.settings.default_route;
+    const route = routeForCapabilityMode(
+      state,
+      capabilityMode(state),
+      props.settings.default_route,
+    );
     const connection = route
       ? props.settings.connections.find((item) => item.id === route.connection_id)
       : props.settings.connections[0];
@@ -400,7 +415,7 @@ export function ModelSettingsPage(props: {
         {CAPABILITY_TABS.map((tab) => {
           const state = tab.id === "primary" ? null : capabilityState(tab.id);
           const mode = tab.id === "primary" ? "primary" : (capabilityModeOverrides[tab.id] ?? capabilityMode(state));
-          const currentModel = currentModelLabel(tab.id);
+          const currentModel = currentModelLabel(tab.id, mode === "primary" ? "follow" : mode);
           return <button
             key={tab.id}
             type="button"
@@ -518,7 +533,7 @@ export function ModelSettingsPage(props: {
                 <div className="model-search-row">
                   <Search size={16} aria-hidden="true" />
                   <input type="search" aria-label="搜索当前连接的模型" value={modelQuery} onChange={(event) => setModelQuery(event.target.value)} placeholder="搜索模型名称或模型 ID" />
-                  <span>{filteredModels.length}/{availableModels.length}</span>
+                  <span>{filteredModels.length}/{selectableModels.length}</span>
                 </div>
                 <div className="model-profile-list">
                   {orderedModels.length ? orderedModels.map((model) => {
