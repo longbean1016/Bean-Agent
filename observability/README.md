@@ -84,5 +84,8 @@ latency_ms
 failure_type
 ```
 
+每个 Score 会附带中文 `comment`，说明该指标的含义；失败类型还会作为
+独立的 Categorical Score 写入。
+
 本地评测 JSON 始终是权威结果；Langfuse 上传是可选展示层，上传失败不会回滚
 本地评分。

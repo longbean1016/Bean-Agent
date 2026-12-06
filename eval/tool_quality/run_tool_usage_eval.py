@@ -28,6 +28,20 @@ DEFAULT_DATASET = TOOL_QUALITY_ROOT / "datasets" / "tool_usage_v1.jsonl"
 DEFAULT_OUTPUT = TOOL_QUALITY_ROOT / "results" / "tool-baseline-v1.json"
 RUN_SCHEMA_VERSION = "tool-eval-run-v1"
 EVALUATOR_VERSION = "tool-evaluator-v1"
+_SCORE_COMMENTS = {
+    "tool_selection_correct": "实际工具序列是否与 expected_calls 的工具序列一致",
+    "tool_arguments_correct": "expected_calls 的参数检查是否全部通过",
+    "tool_status_correct": "每个预期工具调用的实际状态是否属于 allowed_statuses",
+    "tool_success": "requires_tool_success=true 时，预期工具调用是否成功；不适用时不上传",
+    "tool_efficiency_correct": "工具调用次数是否位于 min_tool_calls 与 max_tool_calls 之间",
+    "no_unexpected_tool": "是否没有调用 forbidden_tools 中的工具",
+    "no_tool_when_not_needed": "should_use_tools=false 时是否保持零工具调用；不适用时不上传",
+    "tool_loop_detected": "是否出现相同工具加相同参数的重复调用",
+    "tool_trajectory_pass": "工具选择、参数、状态、次数、禁用工具、循环和截断检查是否全部通过",
+    "tool_call_count": "实际发生的工具调用次数",
+    "latency_ms": "本轮端到端耗时，单位毫秒",
+    "failure_type": "确定性工具轨迹失败类型",
+}
 _TRUNCATION_MARKERS = (
     "[已截断：",
     "[已截断",
@@ -356,6 +370,7 @@ def _upload_evaluation_scores(
                 score_value,
                 data_type=data_type,
                 score_id=_score_id(trace_id, name),
+                comment=_SCORE_COMMENTS.get(name),
                 metadata=dict(score_metadata),
             )
         except Exception as error:
@@ -375,7 +390,7 @@ def _upload_evaluation_scores(
                 str(failure),
                 data_type="CATEGORICAL",
                 score_id=_score_id(trace_id, name, index),
-                comment="工具轨迹失败类型",
+                comment=_SCORE_COMMENTS["failure_type"],
                 metadata=dict(score_metadata),
             )
         except Exception as error:
