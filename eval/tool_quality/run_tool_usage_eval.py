@@ -516,6 +516,8 @@ async def _run_live_case(
 
     try:
         _prepare_fixture(case, fixture_workspace)
+        # no_tool 案例没有 fixture，也必须有一个空的临时工作区才能绑定 Session。
+        fixture_workspace.mkdir(parents=True, exist_ok=True)
         config = config_override or Config.load(config_path)
         # 工具评测默认关闭长期记忆，并固定单 Turn 执行，避免跨案例污染。
         config.memory.enabled = False

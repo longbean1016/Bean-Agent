@@ -432,3 +432,48 @@ async def test_live_runner_uploads_scores_to_injected_observer(monkeypatch) -> N
     assert record["langfuse_upload"]["status"] == "ok"
     assert observer.trace_config["metadata"]["case_id"] == "tool-list-dir-notes"
     assert any(call["name"] == "tool_trajectory_pass" for call in observer.calls)
+
+
+class _NoToolProvider:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def complete(self, messages, tools=None, **kwargs):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(content="[]")
+
+    async def chat(self, messages, tools=None, on_content_delta=None, **kwargs):
+        from agent.provider import LLMResponse
+
+        self.calls += 1
+        content = "我是一个可以处理文件和命令行任务的 AI 助手。"
+        if on_content_delta is not None:
+            await on_content_delta({"content_delta": content})
+        return LLMResponse(content)
+
+    async def close(self) -> None:
+        return None
+
+
+@pytest.mark.asyncio
+async def test_live_runner_creates_empty_workspace_for_no_tool_case(monkeypatch) -> None:
+    from agent.config_models import Config
+
+    monkeypatch.delenv("LANGFUSE_ENABLED", raising=False)
+    case = _load_case("tool-none-self-intro")
+    provider = _NoToolProvider()
+    config = Config()
+    config.memory.enabled = False
+
+    record = await _run_live_case(
+        case,
+        timeout_s=30,
+        config_override=config,
+        provider_override=provider,
+    )
+
+    assert record["status"] == "ok"
+    assert record["evaluation"]["tool_trajectory_pass"] is True
+    assert record["evaluation"]["tool_call_count"] == 0
+    assert provider.calls == 1
