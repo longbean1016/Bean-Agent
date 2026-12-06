@@ -1291,7 +1291,7 @@ button, .icon-button, .send-button, .new-chat-button, .session-row, .session-men
 @media (max-width: 760px) {
   .model-settings-layout { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr); }
   .provider-navigation { border-right: 0; border-bottom: 1px solid var(--border); }
-  .provider-navigation-scroll { flex-direction: row; gap: 8px; overflow-x: auto; overflow-y: hidden; padding-bottom: 10px; }
+  .provider-navigation-scroll { flex-direction: row; gap: 8px; max-height: 152px; overflow-x: auto; overflow-y: auto; padding-bottom: 10px; }
   .provider-navigation-group { min-width: 176px; }
   .provider-navigation-group h3 { white-space: nowrap; }
   .provider-navigation .catalog-update { display: none; }
@@ -1303,6 +1303,8 @@ button, .icon-button, .send-button, .new-chat-button, .session-row, .session-men
 .model-list-heading { margin-top: 14px; padding: 14px 16px 10px; border: 1px solid var(--border); border-radius: 11px 11px 0 0; background: var(--surface); }
 .model-search-row, .model-profile-list { margin-inline: 0; padding-inline: 16px; background: var(--surface); border-inline: 1px solid var(--border); }
 .model-profile-list { border-bottom: 1px solid var(--border); border-radius: 0 0 11px 11px; }
+.model-profile-row.unavailable { background: color-mix(in srgb, var(--warning-soft) 40%, var(--surface)); }
+.model-profile-row.unavailable .model-profile-main { opacity: .72; }
 .model-list-empty { border: 1px solid var(--border); border-radius: 0 0 11px 11px; background: var(--surface); }
 .model-profile-row:last-child { border-bottom: 0; }
 

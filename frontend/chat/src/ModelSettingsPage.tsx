@@ -160,41 +160,36 @@ export function ModelSettingsPage(props: {
     () => props.settings.connections.filter((connection) => !builtinProviderIds.has(connection.provider)),
     [builtinProviderIds, props.settings.connections],
   );
+  const selectableModels = useMemo(() => selected?.models ?? [], [selected]);
   const availableModels = useMemo(
-    () => selected?.models.filter((model) => model.available) ?? [],
-    [selected],
+    () => selectableModels.filter((model) => model.available),
+    [selectableModels],
   );
   const filteredModels = useMemo(() => {
     const query = modelQuery.trim().toLocaleLowerCase();
-    if (!query) return availableModels;
-    return availableModels.filter((model) => (
+    if (!query) return selectableModels;
+    return selectableModels.filter((model) => (
       model.display_name.toLocaleLowerCase().includes(query)
       || model.model_id.toLocaleLowerCase().includes(query)
     ));
-  }, [availableModels, modelQuery]);
-  const capabilityRouteForSelection = activeCapability === "primary"
-    ? props.settings.default_route
-    : (activeCapabilityState?.route ?? activeCapabilityState?.override_route
-      ?? (activeMode === "follow" ? props.settings.default_route : null));
+  }, [modelQuery, selectableModels]);
   const orderedModels = useMemo(() => {
-    const pinnedModelId = capabilityRouteForSelection?.connection_id === selected?.id
-      ? capabilityRouteForSelection?.model_id ?? ""
+    const pinnedModelId = effectiveCapabilityRoute?.connection_id === selected?.id
+      ? effectiveCapabilityRoute?.model_id ?? ""
       : "";
     if (!pinnedModelId) return filteredModels;
     return [...filteredModels].sort((left, right) => (
       Number(right.model_id === pinnedModelId) - Number(left.model_id === pinnedModelId)
     ));
-  }, [capabilityRouteForSelection?.connection_id, capabilityRouteForSelection?.model_id, filteredModels, selected?.id]);
+  }, [effectiveCapabilityRoute?.connection_id, effectiveCapabilityRoute?.model_id, filteredModels, selected?.id]);
   const testModel = availableModels.find((model) => model.model_id === testModelId)
-    ?? availableModels.find((model) => capabilityRouteForSelection?.connection_id === selected?.id && capabilityRouteForSelection?.model_id === model.model_id)
+    ?? availableModels.find((model) => effectiveCapabilityRoute?.connection_id === selected?.id && effectiveCapabilityRoute?.model_id === model.model_id)
     ?? availableModels[0];
   const testEffort = testModel ? reasoningOptionsForModel(testModel).at(-1) ?? null : null;
 
   const renderConnectionItem = (connection: ModelConnection, custom = false) => {
     const modelCount = connection.models.filter((model) => model.available).length;
-    const activeRoute = activeCapability === "primary"
-      ? props.settings.default_route
-      : capabilityRouteForSelection;
+    const activeRoute = effectiveCapabilityRoute;
     const isActiveRouteConnection = activeRoute?.connection_id === connection.id;
     const routedModel = isActiveRouteConnection
       ? connection.models.find((model) => model.model_id === activeRoute?.model_id)
@@ -528,7 +523,7 @@ export function ModelSettingsPage(props: {
                 <div className="model-profile-list">
                   {orderedModels.length ? orderedModels.map((model) => {
                     const isDefault = effectiveCapabilityRoute?.connection_id === selected.id && effectiveCapabilityRoute?.model_id === model.model_id;
-                    return <div className={`model-profile-row ${testModel?.model_id === model.model_id ? "selected" : ""}`} key={model.model_id}>
+                    return <div className={`model-profile-row ${testModel?.model_id === model.model_id ? "selected" : ""} ${model.available ? "" : "unavailable"}`} key={model.model_id}>
                       <button className="model-profile-main" onClick={() => {
                         setTestModelId(model.model_id);
                         if (activeCapability === "primary") {
@@ -540,14 +535,16 @@ export function ModelSettingsPage(props: {
                         <strong>{model.display_name}</strong><small>{model.model_id}</small>
                       </button>
                       <span className="model-capacity">上下文 {formatCapacity(model.context_window)}</span>
-                      <span className="model-source" title={model.supports_reasoning == null || (model.supports_reasoning && model.capability_confidence !== "high")
-                        ? "模型资料标记支持思考，但尚未通过实际调用验证"
-                        : undefined}>{model.supports_reasoning
+                      <span className="model-source" title={!model.available
+                        ? "模型当前不可用，可编辑能力或重新获取模型列表"
+                        : model.supports_reasoning == null || (model.supports_reasoning && model.capability_confidence !== "high")
+                          ? "模型资料标记支持思考，但尚未通过实际调用验证"
+                          : undefined}>{!model.available ? "不可用" : model.supports_reasoning
                         ? reasoningStatusForModel(model)
                         : Object.prototype.hasOwnProperty.call(model.user_overrides, "context_window") ? "手动设置" : "思考关闭"}</span>
-                      <button className={isDefault ? "default-model active" : "default-model"} disabled={Boolean(busy) || !selected.enabled || (activeCapability !== "primary" && activeMode !== "independent")} title={!selected.enabled ? "连接已停用，请先启用并保存" : activeCapability !== "primary" && activeMode !== "independent" ? "跟随主模型时不能单独选择" : ""} onClick={() => void saveCapabilityModel(model)}>{isDefault ? (activeCapability === "primary" ? "默认" : "当前") : activeCapability === "primary" ? "设为默认" : "设为当前"}</button>
+                      <button className={isDefault ? "default-model active" : "default-model"} disabled={Boolean(busy) || !selected.enabled || !model.available || (activeCapability !== "primary" && activeMode !== "independent")} title={!selected.enabled ? "连接已停用，请先启用并保存" : !model.available ? "模型当前不可用，不能设为路由" : activeCapability !== "primary" && activeMode !== "independent" ? "跟随主模型时不能单独选择" : ""} onClick={() => void saveCapabilityModel(model)}>{isDefault ? (activeCapability === "primary" ? "默认" : "当前") : activeCapability === "primary" ? "设为默认" : "设为当前"}</button>
                     </div>;
-                  }) : <p className="model-list-empty">{availableModels.length ? "没有匹配的模型。" : "请先获取模型。"}</p>}
+                  }) : <p className="model-list-empty">{selectableModels.length ? "没有匹配的模型。" : "请先获取模型。"}</p>}
                 </div>
                 {addingModel && activeCapability === "primary" && selected ? <ModelProfileEditorDialog
                   mode="add"
