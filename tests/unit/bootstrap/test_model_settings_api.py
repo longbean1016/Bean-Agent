@@ -248,6 +248,10 @@ def test_settings_payload_exposes_versioned_provider_templates(tmp_path: Path) -
     assert response.status_code == 200
     provider_config = response.json()["provider_config"]
     assert provider_config["revision"] >= 1
+    assert any(
+        profile["profile_id"] == "deepseek_reasoning"
+        for profile in provider_config["request_profiles"]
+    )
     assert any(template["template_id"] == "deepseek" for template in provider_config["templates"])
 
 

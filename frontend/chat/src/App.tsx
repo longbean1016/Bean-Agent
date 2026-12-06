@@ -1872,7 +1872,7 @@ export const MessageView = memo(function MessageView({ message, navigationTurnId
       <div className="message-body">
         {isUser ? <div className="message-label user-message-label">你</div> : null}
         {!isUser && message.status === "error" && message.modelRoute ? (
-          <div className="message-model-route" title={`适配器：${message.modelRoute.adapter || "unknown"}`}>
+          <div className="message-model-route" title="当前模型请求配置">
             <PlugZap size={13} aria-hidden="true" />
             <span>{message.modelRoute.connection_name || message.modelRoute.connection_id} / {message.modelRoute.model_display_name || message.modelRoute.model_id}</span>
           </div>

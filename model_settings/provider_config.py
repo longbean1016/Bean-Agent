@@ -11,6 +11,10 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from model_settings.models import ADAPTER_IDS, REASONING_EFFORTS, WIRE_APIS
+from model_settings.request_profiles import (
+    BUILTIN_REQUEST_PROFILE_MAP,
+    RequestProfileDefinition,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -33,6 +37,7 @@ class BuiltinModelDefinition:
     supports_reasoning: bool | None = None
     reasoning_options: tuple[str, ...] = ()
     adapter: str | None = None
+    request_profile: str | None = None
     wire_api: str | None = None
     capabilities_json: dict[str, Any] = field(default_factory=dict)
 
@@ -63,6 +68,7 @@ class ProviderTemplate:
                     "display_name": model.display_name,
                     "aliases": list(model.aliases),
                     "enabled": model.enabled,
+                    "request_profile": model.request_profile,
                 }
                 for model in self.builtin_models
             ],
@@ -73,10 +79,28 @@ class ProviderTemplate:
 class ModelRuleDefinition:
     match: str
     values: dict[str, Any]
+    provider_match: str | None = None
+    template_match: str | None = None
+    wire_api: str | None = None
+    base_url_match: str | None = None
 
-    def applies_to(self, model_id: str) -> bool:
-        # 与 ZCode 的 modelMatch 语义一致：整个模型 ID 必须匹配规则。
-        return re.fullmatch(self.match, model_id) is not None
+    def applies_to(
+        self,
+        model_id: str,
+        *,
+        provider: str = "",
+        template_id: str = "",
+        wire_api: str = "",
+        base_url: str = "",
+    ) -> bool:
+        # 规则先匹配模型身份，再用连接事实过滤，避免同名模型跨厂商误命中。
+        return (
+            re.fullmatch(self.match, model_id) is not None
+            and _matches_optional(self.provider_match, provider)
+            and _matches_optional(self.template_match, template_id)
+            and (self.wire_api is None or self.wire_api == wire_api)
+            and _matches_optional(self.base_url_match, base_url.rstrip("/"))
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,6 +109,7 @@ class ProviderConfig:
     revision: int
     templates: tuple[ProviderTemplate, ...]
     model_rules: tuple[ModelRuleDefinition, ...] = ()
+    request_profiles: tuple[RequestProfileDefinition, ...] = ()
 
     def template(self, template_id: str) -> ProviderTemplate | None:
         return next(
@@ -92,10 +117,31 @@ class ProviderConfig:
             None,
         )
 
-    def model_rule_values(self, model_id: str) -> dict[str, Any]:
+    def request_profile(self, profile_id: str) -> RequestProfileDefinition | None:
+        configured = next(
+            (item for item in self.request_profiles if item.profile_id == profile_id),
+            None,
+        )
+        return configured or BUILTIN_REQUEST_PROFILE_MAP.get(profile_id)
+
+    def model_rule_values(
+        self,
+        model_id: str,
+        *,
+        provider: str = "",
+        template_id: str = "",
+        wire_api: str = "",
+        base_url: str = "",
+    ) -> dict[str, Any]:
         values: dict[str, Any] = {}
         for rule in self.model_rules:
-            if rule.applies_to(model_id):
+            if rule.applies_to(
+                model_id,
+                provider=provider,
+                template_id=template_id,
+                wire_api=wire_api,
+                base_url=base_url,
+            ):
                 values.update(rule.values)
         return values
 
@@ -103,6 +149,7 @@ class ProviderConfig:
         return {
             "schema_version": self.schema_version,
             "revision": self.revision,
+            "request_profiles": [profile.to_dict() for profile in self.request_profiles],
             "templates": [template.public_dict() for template in self.templates],
         }
 
@@ -149,22 +196,97 @@ def _parse_config(payload: Any) -> ProviderConfig:
     raw_templates = payload.get("templates")
     if not isinstance(raw_templates, list):
         raise ProviderConfigError("templates 必须是数组")
+    raw_profiles = payload.get("request_profiles", [])
+    if not isinstance(raw_profiles, list):
+        raise ProviderConfigError("request_profiles 必须是数组")
+    configured_profiles = tuple(_parse_request_profile(item) for item in raw_profiles)
+    configured_by_id = {profile.profile_id: profile for profile in configured_profiles}
+    if len(configured_by_id) != len(configured_profiles):
+        raise ProviderConfigError("request_profiles.profile_id 重复")
+    request_profiles = tuple(
+        configured_by_id.get(profile_id, definition)
+        for profile_id, definition in BUILTIN_REQUEST_PROFILE_MAP.items()
+    ) + tuple(
+        profile
+        for profile in configured_profiles
+        if profile.profile_id not in BUILTIN_REQUEST_PROFILE_MAP
+    )
+    allowed_profiles = set(configured_by_id) | set(BUILTIN_REQUEST_PROFILE_MAP)
     raw_model_rules = payload.get("model_rules", [])
     if not isinstance(raw_model_rules, list):
         raise ProviderConfigError("model_rules 必须是数组")
-    model_rules = tuple(_parse_model_rule(item) for item in raw_model_rules)
+    model_rules = tuple(
+        _parse_model_rule(item, allowed_profiles) for item in raw_model_rules
+    )
     templates: list[ProviderTemplate] = []
     seen_templates: set[str] = set()
     for raw in raw_templates:
-        template = _parse_template(raw)
+        template = _parse_template(raw, allowed_profiles)
         if template.template_id in seen_templates:
             raise ProviderConfigError(f"template_id 重复: {template.template_id}")
         seen_templates.add(template.template_id)
         templates.append(template)
-    return ProviderConfig(schema_version, revision, tuple(templates), model_rules)
+    return ProviderConfig(
+        schema_version, revision, tuple(templates), model_rules, request_profiles
+    )
 
 
-def _parse_model_rule(value: Any) -> ModelRuleDefinition:
+def _parse_request_profile(value: Any) -> RequestProfileDefinition:
+    if not isinstance(value, dict):
+        raise ProviderConfigError("request_profiles 项必须是对象")
+    profile_id = _required_text(value.get("profile_id"), "request_profiles.profile_id", 100)
+    strategy = _optional_text(value.get("strategy") or "generic_openai", "request_profiles.strategy", 80)
+    if strategy not in ADAPTER_IDS:
+        raise ProviderConfigError("request_profiles.strategy 无效")
+    extra_body = value.get("extra_body", {})
+    if not isinstance(extra_body, dict):
+        raise ProviderConfigError("request_profiles.extra_body 必须是对象")
+    raw_paths = value.get("response_reasoning_paths", [])
+    if not isinstance(raw_paths, list):
+        raise ProviderConfigError("request_profiles.response_reasoning_paths 必须是数组")
+    paths = tuple(
+        _required_text(item, "request_profiles.response_reasoning_paths", 200)
+        for item in raw_paths
+    )
+    raw_apis = value.get("allowed_wire_apis", sorted(WIRE_APIS))
+    if (
+        not isinstance(raw_apis, list)
+        or not raw_apis
+        or any(str(item) not in WIRE_APIS for item in raw_apis)
+    ):
+        raise ProviderConfigError("request_profiles.allowed_wire_apis 无效")
+    semantic_revision = _positive_int(
+        value.get("semantic_revision", 1), "request_profiles.semantic_revision"
+    )
+    thinking_parameter = value.get("thinking_parameter")
+    if thinking_parameter is not None:
+        thinking_parameter = _required_text(
+            thinking_parameter, "request_profiles.thinking_parameter", 200
+        )
+    effort_parameter = value.get("reasoning_effort_parameter")
+    if effort_parameter is not None:
+        effort_parameter = _required_text(
+            effort_parameter, "request_profiles.reasoning_effort_parameter", 200
+        )
+    effort_map = value.get("reasoning_effort_map", {})
+    if not isinstance(effort_map, dict):
+        raise ProviderConfigError("request_profiles.reasoning_effort_map 必须是对象")
+    return RequestProfileDefinition(
+        profile_id=profile_id,
+        strategy=strategy,
+        extra_body=dict(extra_body),
+        response_reasoning_paths=paths,
+        allowed_wire_apis=tuple(dict.fromkeys(str(item) for item in raw_apis)),
+        semantic_revision=semantic_revision,
+        thinking_parameter=thinking_parameter,
+        thinking_enabled_value=value.get("thinking_enabled_value"),
+        thinking_disabled_value=value.get("thinking_disabled_value"),
+        reasoning_effort_parameter=effort_parameter,
+        reasoning_effort_map=dict(effort_map),
+    )
+
+
+def _parse_model_rule(value: Any, allowed_profiles: set[str]) -> ModelRuleDefinition:
     if not isinstance(value, dict):
         raise ProviderConfigError("model_rules 项必须是对象")
     match = _required_text(value.get("match"), "model_rules.match", 500)
@@ -172,6 +294,12 @@ def _parse_model_rule(value: Any) -> ModelRuleDefinition:
         re.compile(match)
     except re.error as error:
         raise ProviderConfigError("model_rules.match 不是有效正则") from error
+    provider_match = _optional_match(value.get("provider_match"), "model_rules.provider_match")
+    template_match = _optional_match(value.get("template_match"), "model_rules.template_match")
+    base_url_match = _optional_match(value.get("base_url_match"), "model_rules.base_url_match")
+    wire_api_match = value.get("wire_api")
+    if wire_api_match is not None and str(wire_api_match) not in WIRE_APIS:
+        raise ProviderConfigError("model_rules.wire_api 无效")
     values: dict[str, Any] = {}
     if value.get("context_window") is not None:
         values["context_window"] = _positive_int(value["context_window"], "context_window")
@@ -195,6 +323,12 @@ def _parse_model_rule(value: Any) -> ModelRuleDefinition:
         if str(adapter) not in ADAPTER_IDS:
             raise ProviderConfigError("model_rules.adapter 无效")
         values["adapter"] = str(adapter)
+    request_profile = value.get("request_profile")
+    if request_profile is not None:
+        normalized_profile = str(request_profile)
+        if normalized_profile not in allowed_profiles:
+            raise ProviderConfigError("model_rules.request_profile 无效")
+        values["request_profile"] = normalized_profile
     wire_api = value.get("wire_api")
     if wire_api is not None:
         if str(wire_api) not in WIRE_APIS:
@@ -205,10 +339,17 @@ def _parse_model_rule(value: Any) -> ModelRuleDefinition:
         if not isinstance(capabilities, dict):
             raise ProviderConfigError("model_rules.capabilities_json 必须是对象")
         values["capabilities_json"] = dict(capabilities)
-    return ModelRuleDefinition(match, values)
+    return ModelRuleDefinition(
+        match,
+        values,
+        provider_match=provider_match,
+        template_match=template_match,
+        wire_api=str(wire_api_match) if wire_api_match is not None else None,
+        base_url_match=base_url_match,
+    )
 
 
-def _parse_template(value: Any) -> ProviderTemplate:
+def _parse_template(value: Any, allowed_profiles: set[str]) -> ProviderTemplate:
     if not isinstance(value, dict):
         raise ProviderConfigError("模板必须是对象")
     template_id = _required_text(value.get("template_id"), "template_id", 100)
@@ -237,7 +378,7 @@ def _parse_template(value: Any) -> ProviderTemplate:
     models: list[BuiltinModelDefinition] = []
     seen_models: set[str] = set()
     for raw_model in raw_models:
-        model = _parse_model(raw_model, template_id)
+        model = _parse_model(raw_model, template_id, allowed_profiles)
         identities = (model.model_id, *model.aliases)
         for identity in identities:
             if identity in seen_models:
@@ -256,7 +397,9 @@ def _parse_template(value: Any) -> ProviderTemplate:
     )
 
 
-def _parse_model(value: Any, template_id: str) -> BuiltinModelDefinition:
+def _parse_model(
+    value: Any, template_id: str, allowed_profiles: set[str]
+) -> BuiltinModelDefinition:
     if not isinstance(value, dict):
         raise ProviderConfigError(f"{template_id}.models 包含非对象")
     model_id = _required_text(value.get("model_id"), f"{template_id}.model_id", 300)
@@ -283,6 +426,9 @@ def _parse_model(value: Any, template_id: str) -> BuiltinModelDefinition:
     adapter = value.get("adapter")
     if adapter is not None and str(adapter) not in ADAPTER_IDS:
         raise ProviderConfigError(f"{template_id}.{model_id}.adapter 无效")
+    request_profile = value.get("request_profile")
+    if request_profile is not None and str(request_profile) not in allowed_profiles:
+        raise ProviderConfigError(f"{template_id}.{model_id}.request_profile 无效")
     wire_api = value.get("wire_api")
     if wire_api is not None and str(wire_api) not in WIRE_APIS:
         raise ProviderConfigError(f"{template_id}.{model_id}.wire_api 无效")
@@ -301,9 +447,25 @@ def _parse_model(value: Any, template_id: str) -> BuiltinModelDefinition:
         supports_reasoning=_optional_bool(value.get("supports_reasoning")),
         reasoning_options=tuple(str(item) for item in reasoning_options),
         adapter=str(adapter) if adapter is not None else None,
+        request_profile=str(request_profile) if request_profile is not None else None,
         wire_api=str(wire_api) if wire_api is not None else None,
         capabilities_json=dict(capabilities),
     )
+
+
+def _optional_match(value: Any, label: str) -> str | None:
+    if value is None:
+        return None
+    text = _required_text(value, label, 500)
+    try:
+        re.compile(text)
+    except re.error as error:
+        raise ProviderConfigError(f"{label} 不是有效正则") from error
+    return text
+
+
+def _matches_optional(pattern: str | None, value: str) -> bool:
+    return pattern is None or re.fullmatch(pattern, value) is not None
 
 
 def _required_text(value: Any, label: str, max_length: int) -> str:
@@ -353,4 +515,5 @@ __all__ = [
     "ProviderConfigError",
     "ProviderConfigService",
     "ProviderTemplate",
+    "RequestProfileDefinition",
 ]

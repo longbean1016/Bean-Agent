@@ -5,6 +5,22 @@ import pytest
 from agent.config_models import LLMConfig
 from agent.provider import LLMProvider
 from model_settings.adapters import AdapterRegistry
+from model_settings.models import ModelProfile
+from model_settings.request_profile_runtime import RequestProfileRegistry
+
+
+
+
+class ReasoningCompletions:
+    async def create(self, **kwargs):
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(
+                content="answer",
+                tool_calls=[],
+                reasoning=SimpleNamespace(summary="profile reasoning"),
+            ))],
+            usage=None,
+        )
 
 
 class Completions:
@@ -109,3 +125,155 @@ def test_adapter_normalizes_unified_effort_before_protocol_mapping() -> None:
     deepseek = AdapterRegistry().create("deepseek")
     assert deepseek.normalize_effort("deepseek-v4-flash", "medium") == "high"
     assert deepseek.normalize_effort("deepseek-v4-flash", "xhigh") == "max"
+
+@pytest.mark.asyncio
+async def test_request_profile_applies_extra_body_and_response_paths() -> None:
+    profile = ModelProfile(
+        "one",
+        "custom-reasoner",
+        "Custom Reasoner",
+        adapter="generic_openai",
+        request_profile="custom_reasoning",
+        capabilities_json={
+            "request_profile_definition": {
+                "profile_id": "custom_reasoning",
+                "strategy": "generic_openai",
+                "extra_body": {"vendor_mode": "think"},
+                "response_reasoning_paths": ["reasoning.summary"],
+                "allowed_wire_apis": ["chat_completions"],
+                "semantic_revision": 3,
+            }
+        },
+    )
+    provider = LLMProvider(
+        LLMConfig(model=profile.model_id, api_key="key", extra_body={"reasoning_effort": "high"}),
+        strategy=RequestProfileRegistry().create(profile),
+    )
+    completions = Completions()
+    provider._client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
+
+    await provider.chat([{"role": "user", "content": "hello"}])
+
+    assert completions.request["extra_body"] == {
+        "reasoning_effort": "high",
+        "vendor_mode": "think",
+    }
+
+    provider._client = SimpleNamespace(chat=SimpleNamespace(completions=ReasoningCompletions()))
+    response = await provider.chat([{"role": "user", "content": "hello"}])
+    assert response.content == "answer"
+    assert response.thinking == "profile reasoning"
+    assert response.provider_fields["reasoning_content"] == "profile reasoning"
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("effort", "expected_thinking", "expected_mapped_effort"),
+    [
+        (None, None, None),
+        ("high", "enabled", "deep"),
+        ("none", "disabled", None),
+    ],
+)
+async def test_request_profile_maps_declarative_thinking_fields(
+    effort: str | None, expected_thinking: str | None, expected_mapped_effort: str | None
+) -> None:
+    profile = ModelProfile(
+        "one",
+        "custom-reasoner",
+        "Custom Reasoner",
+        request_profile="custom_reasoning",
+        capabilities_json={
+            "request_profile_definition": {
+                "profile_id": "custom_reasoning",
+                "strategy": "generic_openai",
+                "extra_body": {},
+                "response_reasoning_paths": [],
+                "allowed_wire_apis": ["chat_completions"],
+                "semantic_revision": 1,
+                "thinking_parameter": "thinking.type",
+                "thinking_enabled_value": "enabled",
+                "thinking_disabled_value": "disabled",
+                "reasoning_effort_parameter": "reasoning.effort",
+                "reasoning_effort_map": {"high": "deep"},
+            }
+        },
+    )
+    extra_body = {} if effort is None else {"reasoning_effort": effort}
+    provider = LLMProvider(
+        LLMConfig(model=profile.model_id, api_key="key", extra_body=extra_body),
+        strategy=RequestProfileRegistry().create(profile),
+    )
+    completions = Completions()
+    provider._client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
+
+    await provider.chat([{"role": "user", "content": "hello"}])
+
+    request_body = completions.request.get("extra_body", {})
+    if expected_thinking is None:
+        assert "thinking" not in request_body
+    else:
+        assert request_body["thinking"] == {"type": expected_thinking}
+    if expected_mapped_effort is None:
+        assert "reasoning_effort" not in completions.request
+    else:
+        assert request_body["reasoning"] == {"effort": expected_mapped_effort}
+        assert "reasoning_effort" not in request_body
+
+@pytest.mark.parametrize("protocol", ["responses", "anthropic_messages"])
+def test_request_profile_applies_fields_to_non_chat_protocol_body(protocol: str) -> None:
+    profile = ModelProfile(
+        "one",
+        "custom-reasoner",
+        "Custom Reasoner",
+        request_profile="custom_reasoning",
+        capabilities_json={
+            "request_profile_definition": {
+                "profile_id": "custom_reasoning",
+                "strategy": "generic_openai",
+                "extra_body": {"vendor_flag": True},
+                "response_reasoning_paths": [],
+                "allowed_wire_apis": [protocol],
+                "semantic_revision": 1,
+                "thinking_parameter": "thinking.type",
+                "thinking_enabled_value": "enabled",
+                "thinking_disabled_value": "disabled",
+                "reasoning_effort_parameter": "reasoning.effort",
+                "reasoning_effort_map": {"high": "deep"},
+            }
+        },
+    )
+    strategy = RequestProfileRegistry().create(profile)
+
+    body = strategy.apply_protocol_body(
+        protocol,
+        {"reasoning": {"effort": "high"}},
+        source_extra_body={"reasoning_effort": "high"},
+        model_id=profile.model_id,
+        disable_thinking=False,
+    )
+
+    assert body["thinking"] == {"type": "enabled"}
+    assert body["reasoning"] == {"effort": "deep"}
+    assert body["vendor_flag"] is True
+
+@pytest.mark.parametrize("protocol", ["responses", "anthropic_messages"])
+def test_request_profile_extracts_non_chat_reasoning_path(protocol: str) -> None:
+    profile = ModelProfile(
+        "one",
+        "custom-reasoner",
+        "Custom Reasoner",
+        request_profile="custom_reasoning",
+        capabilities_json={
+            "request_profile_definition": {
+                "profile_id": "custom_reasoning",
+                "strategy": "generic_openai",
+                "response_reasoning_paths": ["response.reasoning.0.summary"],
+                "allowed_wire_apis": [protocol],
+            }
+        },
+    )
+    strategy = RequestProfileRegistry().create(profile)
+
+    assert strategy.extract_protocol_reasoning(
+        protocol, {"response": {"reasoning": [{"summary": "profile thinking"}]}}
+    ) == "profile thinking"

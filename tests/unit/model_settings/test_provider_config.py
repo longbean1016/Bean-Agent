@@ -166,7 +166,150 @@ def test_repository_provider_config_is_valid() -> None:
         "deepseek-flash", "deepseek-v4-pro",
     ]
     assert deepseek.wire_api == "chat_completions"
-    capabilities = config.model_rule_values("deepseek-v4-pro")
+    capabilities = config.model_rule_values(
+        "deepseek-v4-pro", provider="deepseek", wire_api="chat_completions"
+    )
     assert capabilities["supports_reasoning"] is True
     assert capabilities["reasoning_options"] == ("none", "low", "high", "max")
     assert capabilities["supports_tools"] is True
+
+def test_provider_config_loads_request_profiles_and_model_rule_selection(tmp_path: Path) -> None:
+    path = write_config(tmp_path / "providers.json", {
+        "schema_version": 1,
+        "revision": 4,
+        "request_profiles": [{
+            "profile_id": "deepseek_reasoning",
+            "strategy": "deepseek",
+            "extra_body": {"thinking_mode": "deep"},
+            "response_reasoning_paths": ["reasoning_content", "reasoning"],
+            "allowed_wire_apis": ["chat_completions"],
+            "semantic_revision": 2,
+        }],
+        "model_rules": [{
+            "match": "deepseek-.*",
+            "request_profile": "deepseek_reasoning",
+        }],
+        "templates": [{
+            "template_id": "deepseek",
+            "name": "DeepSeek",
+            "provider": "deepseek",
+            "base_url": "https://api.deepseek.com/v1",
+            "wire_api": "chat_completions",
+            "models": [{"model_id": "deepseek-flash", "display_name": "DeepSeek Flash"}],
+        }],
+    })
+
+    config = ProviderConfigService(path).load()
+
+    profile = config.request_profile("deepseek_reasoning")
+    assert profile is not None
+    assert profile.strategy == "deepseek"
+    assert profile.extra_body == {"thinking_mode": "deep"}
+    assert profile.response_reasoning_paths == ("reasoning_content", "reasoning")
+    assert profile.allowed_wire_apis == ("chat_completions",)
+    assert profile.semantic_revision == 2
+    assert config.model_rule_values("deepseek-flash")["request_profile"] == "deepseek_reasoning"
+
+def test_provider_config_matches_model_rules_by_connection_identity(tmp_path: Path) -> None:
+    path = write_config(tmp_path / "providers.json", {
+        "schema_version": 1,
+        "revision": 5,
+        "request_profiles": [
+            {"profile_id": "deepseek_reasoning", "strategy": "deepseek"},
+            {"profile_id": "qwen_thinking", "strategy": "qwen_dashscope"},
+        ],
+        "model_rules": [
+            {
+                "match": "same-model",
+                "provider_match": "deepseek",
+                "request_profile": "deepseek_reasoning",
+            },
+            {
+                "match": "same-model",
+                "provider_match": "qwen",
+                "wire_api": "chat_completions",
+                "request_profile": "qwen_thinking",
+            },
+        ],
+        "templates": [{
+            "template_id": "one",
+            "name": "One",
+            "provider": "one",
+            "base_url": "https://one.example/v1",
+            "wire_api": "chat_completions",
+            "models": [{"model_id": "same-model", "display_name": "Same"}],
+        }],
+    })
+
+    config = ProviderConfigService(path).load()
+
+    assert config.model_rule_values(
+        "same-model", provider="deepseek", template_id="one",
+        wire_api="chat_completions", base_url="https://one.example/v1",
+    )["request_profile"] == "deepseek_reasoning"
+    assert config.model_rule_values(
+        "same-model", provider="qwen", template_id="one",
+        wire_api="chat_completions", base_url="https://one.example/v1",
+    )["request_profile"] == "qwen_thinking"
+    assert "request_profile" not in config.model_rule_values(
+        "same-model", provider="qwen", template_id="one",
+        wire_api="anthropic_messages", base_url="https://one.example/v1",
+    )
+
+def test_template_model_can_reference_configured_request_profile(tmp_path: Path) -> None:
+    path = write_config(tmp_path / "providers.json", {
+        "schema_version": 1,
+        "revision": 6,
+        "request_profiles": [{
+            "profile_id": "custom_reasoning",
+            "strategy": "generic_openai",
+            "thinking_parameter": "thinking.type",
+            "thinking_enabled_value": "enabled",
+            "thinking_disabled_value": "disabled",
+            "reasoning_effort_parameter": "reasoning.effort",
+            "reasoning_effort_map": {"high": "deep"},
+        }],
+        "templates": [{
+            "template_id": "custom",
+            "name": "Custom",
+            "provider": "custom",
+            "base_url": "https://custom.example/v1",
+            "wire_api": "chat_completions",
+            "models": [{
+                "model_id": "custom-reasoner",
+                "display_name": "Custom Reasoner",
+                "request_profile": "custom_reasoning",
+            }],
+        }],
+    })
+
+    config = ProviderConfigService(path).load()
+
+    template = config.template("custom")
+    assert template is not None
+    assert template.builtin_models[0].request_profile == "custom_reasoning"
+    profile = config.request_profile("custom_reasoning")
+    assert profile is not None
+    assert profile.thinking_parameter == "thinking.type"
+    assert profile.reasoning_effort_map == {"high": "deep"}
+
+def test_request_profile_rejects_empty_protocol_allow_list(tmp_path: Path) -> None:
+    path = write_config(tmp_path / "providers.json", {
+        "schema_version": 1,
+        "revision": 7,
+        "request_profiles": [{
+            "profile_id": "blocked",
+            "allowed_wire_apis": [],
+        }],
+        "templates": [{
+            "template_id": "one",
+            "name": "One",
+            "provider": "one",
+            "base_url": "https://one.example/v1",
+            "wire_api": "chat_completions",
+            "models": [{"model_id": "m1", "display_name": "M1"}],
+        }],
+    })
+
+    with pytest.raises(ProviderConfigError, match="allowed_wire_apis"):
+        ProviderConfigService(path).load()

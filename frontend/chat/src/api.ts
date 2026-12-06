@@ -541,7 +541,12 @@ export async function fetchModelSettings(): Promise<ModelSettingsPayload> {
   const payload = await settingsRequest<Partial<ModelSettingsPayload>>("/api/settings");
   return {
     connections: payload.connections ?? [],
-    provider_config: payload.provider_config ?? { schema_version: 1, revision: 0, templates: [] },
+    provider_config: payload.provider_config ?? {
+      schema_version: 1,
+      revision: 0,
+      request_profiles: [],
+      templates: [],
+    },
     default_route: payload.default_route ?? null,
     catalog: payload.catalog ?? {},
     routing_required: payload.routing_required ?? false,

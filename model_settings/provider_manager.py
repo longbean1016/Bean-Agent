@@ -18,7 +18,7 @@ from agent.provider_cache import (
     resolve_provider_cache_policy,
 )
 from agent.tool_schema_plan import ToolSchemaPolicy, resolve_tool_schema_policy
-from model_settings.adapters import AdapterRegistry
+from model_settings.request_profile_runtime import RequestProfileRegistry
 from model_settings.models import CapabilityProbe, ModelConnection, ModelProfile, ModelRoute
 from model_settings.secrets import SecretStore
 from model_settings.service import ModelSettingsService, ModelSettingsValidationError
@@ -59,6 +59,7 @@ class FrozenModelRoute:
     model_id: str
     model_revision: int
     adapter: str
+    request_profile: str
     reasoning_effort: str | None
     effective_reasoning_effort: str | None
     runtime_id: str
@@ -78,6 +79,7 @@ class FrozenModelRoute:
             "model_id": self.model_id,
             "model_revision": self.model_revision,
             "adapter": self.adapter,
+            "request_profile": self.request_profile,
             "reasoning_effort": self.reasoning_effort,
             "effective_reasoning_effort": self.effective_reasoning_effort,
             "model_runtime_id": self.runtime_id,
@@ -112,12 +114,12 @@ class ProviderManager:
         self,
         store: ModelSettingsStore,
         secrets: SecretStore,
-        adapters: AdapterRegistry,
+        request_profiles: RequestProfileRegistry,
         legacy_config: LLMConfig,
     ) -> None:
         self._store = store
         self._secrets = secrets
-        self._adapters = adapters
+        self._request_profiles = request_profiles
         self._legacy_config = legacy_config
         self._providers: dict[str, Any] = {}
         self._routes: dict[str, FrozenModelRoute] = {}
@@ -137,11 +139,14 @@ class ProviderManager:
             raise ModelSettingsValidationError("尚未配置默认模型")
         # 冻结前统一走 Service 校验，但消息发送不改变已保存的默认路由。
         connection, profile = self._validated(route)
-        adapter = self._adapters.create(profile.adapter)
-        effective_effort = adapter.normalize_effort(profile.model_id, route.reasoning_effort)
+        strategy = self._request_profiles.create(profile)
+        effective_effort = strategy.normalize_effort(profile.model_id, route.reasoning_effort)
+        # Profile 语义 revision 必须进入 Provider 和 lease 身份：参数映射变化后，
+        # 旧 Provider 缓存与未完成请求不能继续复用旧请求语义。
         key = ":".join((
             connection.id, str(connection.revision), profile.model_id,
-            str(profile.revision), route.reasoning_effort or "",
+            str(profile.revision), profile.request_profile,
+            str(strategy.definition.semantic_revision), route.reasoning_effort or "",
         ))
         runtime_id = f"{connection.id}:{connection.revision}:{profile.model_id}:{profile.revision}"
         # Provider 客户端可跨会话复用，但缓存策略和 lease 必须按会话冻结；
@@ -164,7 +169,8 @@ class ProviderManager:
             connection_revision=connection.revision,
             model_id=profile.model_id,
             model_revision=profile.revision,
-            adapter=profile.adapter,
+            adapter=strategy.definition.strategy,
+            request_profile=profile.request_profile,
             reasoning_effort=route.reasoning_effort,
             effective_reasoning_effort=effective_effort,
             runtime_id=runtime_id,
@@ -336,6 +342,7 @@ class ProviderManager:
             "model_id": frozen.model_id,
             "model_display_name": frozen.model_display_name,
             "adapter": frozen.adapter,
+            "request_profile": frozen.request_profile,
             "requested_effort": frozen.reasoning_effort,
             "effective_effort": effective,
             "thinking_received": bool(thinking),
@@ -431,9 +438,15 @@ class ProviderManager:
             multimodal=bool(profile.supports_vision),
             extra_body=extra_body,
         )
+        strategy = self._request_profiles.create(profile)
+        allowed_apis = strategy.definition.allowed_wire_apis
+        if protocol not in allowed_apis:
+            raise ModelSettingsValidationError(
+                f"模型请求 Profile {profile.request_profile} 不支持 Wire API {protocol}"
+            )
         return LLMProvider(
             config,
-            strategy=self._adapters.create(profile.adapter),
+            strategy=strategy,
             runtime_id=runtime_id,
             wire_api=protocol,
             provider_label=provider_label,

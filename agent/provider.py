@@ -200,6 +200,19 @@ class ProviderStrategy:
         value = str(requested_effort or "").strip().lower()
         return value or None
 
+    def apply_protocol_body(
+        self,
+        protocol: str,
+        body: dict[str, Any],
+        *,
+        source_extra_body: dict[str, Any],
+        model_id: str,
+        disable_thinking: bool,
+    ) -> dict[str, Any]:
+        """允许模型 Profile 在协议主体构造后应用声明式参数映射。"""
+
+        return body
+
     def build_request(
         self,
         request: dict[str, Any],
@@ -246,6 +259,11 @@ class ProviderStrategy:
         """统一响应提取入口，保留旧 extract_message 兼容性。"""
 
         return self.extract_message(message, content)
+
+    def extract_protocol_reasoning(self, protocol: str, payload: Any) -> str | None:
+        """按模型 Profile 从非 Chat 协议的原始响应中提取思考文本。"""
+
+        return None
 
     def probe(self, model_id: str, requested_effort: str | None = None) -> dict[str, Any]:
         """返回协议静态能力，真实支持情况由 capability probe 覆盖。"""
@@ -889,6 +907,13 @@ class ResponsesWireAdapter:
         if converted_tools:
             body["tools"] = converted_tools
             body["tool_choice"] = _responses_tool_choice(request.tool_choice)
+        body = strategy.apply_protocol_body(
+            self.protocol,
+            body,
+            source_extra_body=request.extra_body,
+            model_id=request.model,
+            disable_thinking=request.disable_thinking,
+        )
         if request.prompt_cache_policy is not None:
             body.update(request.prompt_cache_policy.safe_request_fields)
         if (
@@ -933,6 +958,7 @@ class ResponsesWireAdapter:
         if on_content_delta is not None:
             return await self._stream(
                 client=client,
+                strategy=strategy,
                 body=final_body,
                 runtime=runtime,
                 on_content_delta=on_content_delta,
@@ -953,12 +979,16 @@ class ResponsesWireAdapter:
         output = _get_field(response, "output")
         if not isinstance(output, list):
             raise WireProtocolError("Responses 响应不包含 output 列表")
-        return _parse_responses_output(output, usage)
+        parsed = _parse_responses_output(output, usage)
+        return _apply_protocol_reasoning(
+            parsed, strategy, self.protocol, response
+        )
 
     async def _stream(
         self,
         *,
         client: Any,
+        strategy: ProviderStrategy,
         body: dict[str, Any],
         runtime: WireRuntimeOptions,
         on_content_delta: StreamCallback,
@@ -1044,7 +1074,9 @@ class ResponsesWireAdapter:
             parsed = _parse_responses_output(completed_output, usage)
             if not parsed.content and content_parts:
                 parsed.content = "".join(content_parts).strip() or None
-            return parsed
+            return _apply_protocol_reasoning(
+                parsed, strategy, self.protocol, {"output": completed_output}
+            )
 
         tool_calls: list[ToolCall] = []
         for item in completed_items:
@@ -1060,13 +1092,16 @@ class ResponsesWireAdapter:
         thinking = "".join(thinking_parts).strip() or None
         if content is None and thinking is None and not tool_calls:
             raise WireProtocolError("Responses 流未返回可用输出")
-        return LLMResponse(
+        result = LLMResponse(
             content=content,
             tool_calls=tool_calls,
             thinking=thinking,
             cache_prompt_tokens=(usage.prompt_tokens_total if usage else None),
             cache_hit_tokens=(usage.cache_read_tokens if usage else None),
             usage=usage,
+        )
+        return _apply_protocol_reasoning(
+            result, strategy, self.protocol, {"output": completed_items}
         )
 
 
@@ -1460,6 +1495,13 @@ class AnthropicMessagesWireAdapter:
             max_tokens=request.max_tokens,
             disable_thinking=request.disable_thinking,
         ))
+        body = strategy.apply_protocol_body(
+            self.protocol,
+            body,
+            source_extra_body=request.extra_body,
+            model_id=request.model,
+            disable_thinking=request.disable_thinking,
+        )
         if on_request is not None:
             try:
                 observed_messages = (
@@ -1489,6 +1531,7 @@ class AnthropicMessagesWireAdapter:
         if on_content_delta is not None:
             return await self._stream(
                 client=client,
+                strategy=strategy,
                 url=url,
                 headers=headers,
                 body={**body, "stream": True},
@@ -1504,12 +1547,14 @@ class AnthropicMessagesWireAdapter:
         payload = _anthropic_json(response)
         usage = _extract_provider_usage(_get_field(payload, "usage"))
         await ChatCompletionsWireAdapter._notify_usage(on_usage, usage)
-        return _parse_anthropic_message(payload, usage)
+        result = _parse_anthropic_message(payload, usage)
+        return _apply_protocol_reasoning(result, strategy, self.protocol, payload)
 
     async def _stream(
         self,
         *,
         client: Any,
+        strategy: ProviderStrategy,
         url: str,
         headers: dict[str, str],
         body: dict[str, Any],
@@ -1523,6 +1568,7 @@ class AnthropicMessagesWireAdapter:
             try:
                 return await self._stream_once(
                     client=client,
+                    strategy=strategy,
                     url=url,
                     headers=headers,
                     body=body,
@@ -1547,6 +1593,7 @@ class AnthropicMessagesWireAdapter:
         self,
         *,
         client: Any,
+        strategy: ProviderStrategy,
         url: str,
         headers: dict[str, str],
         body: dict[str, Any],
@@ -1662,7 +1709,9 @@ class AnthropicMessagesWireAdapter:
         result = _parse_anthropic_content(content_blocks, usage)
         if result.content is None and result.thinking is None and not result.tool_calls:
             raise WireProtocolError("Anthropic Messages 流未返回可用输出")
-        return result
+        return _apply_protocol_reasoning(
+            result, strategy, self.protocol, {"content": content_blocks}
+        )
 
 def _anthropic_messages_url(base_url: str) -> str:
     # 网关通常提供 /anthropic 根路径，Anthropic 兼容层再追加 /v1/messages；
@@ -2487,6 +2536,24 @@ def _strip_image_url_blocks(
             item["content"] = "\n".join(text_parts)
         normalized.append(item)
     return normalized
+
+
+def _apply_protocol_reasoning(
+    response: LLMResponse,
+    strategy: ProviderStrategy,
+    protocol: str,
+    payload: Any,
+) -> LLMResponse:
+    if response.thinking:
+        return response
+    thinking = strategy.extract_protocol_reasoning(protocol, payload)
+    if thinking:
+        response.thinking = thinking
+        response.provider_fields = {
+            **response.provider_fields,
+            "reasoning_content": thinking,
+        }
+    return response
 
 
 def _get_field(value: Any, name: str) -> Any:
