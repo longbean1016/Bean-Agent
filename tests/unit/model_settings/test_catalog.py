@@ -124,6 +124,26 @@ def test_catalog_maps_toggle_only_reasoning_to_off_and_on(tmp_path: Path) -> Non
     assert result.reasoning_options == ("none", "enabled")
 
 
+def test_catalog_defaults_missing_toggle_options_to_off_and_on(tmp_path: Path) -> None:
+    path = tmp_path / "catalog.json"
+    path.write_text(json.dumps({
+        "providers": {"deepseek": {"models": {"toggle-model": {
+            "reasoning": True,
+            "tool_call": True,
+        }}}},
+    }), encoding="utf-8")
+
+    result = ModelCatalogService(path).enrich(
+        ModelProfile("c", "toggle-model", "Toggle Model"),
+        provider="deepseek",
+        default_adapter="generic_openai",
+    )
+
+    assert result.supports_reasoning is True
+    assert result.reasoning_options == ("none", "enabled")
+    assert result.capabilities_json["reasoning"]["mode"] == "toggle"
+
+
 def test_catalog_matches_unique_canonical_base_model_for_gateway_id(tmp_path: Path) -> None:
     path = tmp_path / "catalog.json"
     path.write_text(json.dumps({

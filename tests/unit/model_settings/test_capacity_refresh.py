@@ -75,6 +75,26 @@ async def test_manual_capacity_and_output_survive_refresh(tmp_path, capacity):
     await manager.close()
 
 
+def test_refresh_backfills_toggle_reasoning_for_existing_model(tmp_path):
+    store, settings, _, _, profile = setup(tmp_path)
+    store.save_model(replace(
+        profile,
+        supports_reasoning=True,
+        reasoning_options=(),
+        capability_source="catalog",
+        capabilities_json={"reasoning": {"mode": "toggle", "native": []}},
+    ))
+    settings._catalog._catalog = {"providers": {"deepseek": {"models": {
+        "reasoner": {"reasoning": True},
+    }}}}
+
+    settings.refresh_cached_profiles()
+
+    updated = store.get_model("one", "reasoner")
+    assert updated.reasoning_options == ("none", "enabled")
+    assert updated.capabilities_json["reasoning"]["mode"] == "toggle"
+
+
 def test_provider_edit_reenriches_and_clears_unmatched_old_capacity(tmp_path):
     store, settings, _, _, _ = setup(tmp_path)
     settings._catalog._catalog = catalog_payload()
