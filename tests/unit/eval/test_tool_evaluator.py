@@ -343,31 +343,46 @@ def test_upload_evaluation_scores_writes_bool_numeric_and_failures() -> None:
         turn_id="turn-1",
         trace_id="a" * 32,
         evaluation={
-            "tool_selection_correct": True,
+            "tool_selection_correct": False,
             "tool_arguments_correct": False,
-            "tool_status_correct": True,
-            "tool_success": True,
-            "tool_efficiency_correct": True,
-            "no_unexpected_tool": True,
+            "tool_status_correct": False,
+            "tool_success": False,
+            "tool_efficiency_correct": False,
+            "no_unexpected_tool": False,
             "no_tool_when_not_needed": None,
             "tool_loop_detected": False,
             "tool_trajectory_pass": False,
             "tool_call_count": 2,
-            "failure_types": ["wrong_arguments"],
+            "expected_tools": ["list_dir"],
+            "actual_tools": ["shell"],
+            "argument_failures": ["call[0].path"],
+            "status_failures": ["call[0].status:error"],
+            "failure_types": ["wrong_tool", "wrong_arguments"],
         },
         score_metadata={"case_id": "case-1"},
         latency_ms=123,
+        case={
+            "metadata": {
+                "min_tool_calls": 1,
+                "max_tool_calls": 1,
+                "forbidden_tools": ["shell"],
+            }
+        },
     )
 
     assert result["status"] == "ok"
     by_name = {call["name"]: call for call in observer.calls}
     assert by_name["tool_selection_correct"]["data_type"] == "BOOLEAN"
-    assert "expected_calls" in by_name["tool_selection_correct"]["comment"]
+    assert "期望：list_dir；实际：shell" in by_name["tool_selection_correct"]["comment"]
+    assert "call[0].path" in by_name["tool_arguments_correct"]["comment"]
+    assert "调用了禁止工具：shell" in by_name["no_unexpected_tool"]["comment"]
     assert by_name["tool_call_count"]["data_type"] == "NUMERIC"
-    assert by_name["tool_call_count"]["comment"] == "实际发生的工具调用次数"
-    assert by_name["failure_type"]["value"] == "wrong_arguments"
-    assert by_name["failure_type"]["data_type"] == "CATEGORICAL"
-    assert by_name["failure_type"]["comment"] == "确定性工具轨迹失败类型"
+    assert by_name["tool_call_count"]["comment"].endswith("期望 1 次；实际 2 次")
+    failure_scores = [call for call in observer.calls if call["name"] == "failure_type"]
+    assert [call["value"] for call in failure_scores] == ["wrong_tool", "wrong_arguments"]
+    assert all(call["data_type"] == "CATEGORICAL" for call in failure_scores)
+    assert failure_scores[0]["comment"] == "确定性工具轨迹失败类型：wrong_tool"
+    assert "失败类型：wrong_tool, wrong_arguments" in by_name["tool_trajectory_pass"]["comment"]
     assert "tool_trajectory_pass" in result["uploaded"]
     assert result["errors"] == []
 
@@ -380,6 +395,7 @@ def test_upload_evaluation_scores_reports_disabled_observer() -> None:
         evaluation={},
         score_metadata={},
         latency_ms=None,
+        case={},
     )
     assert result["status"] == "disabled"
 
