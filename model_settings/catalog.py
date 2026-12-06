@@ -249,8 +249,10 @@ def _known_reasoning_options(provider: str, model_id: str) -> tuple[str, ...]:
         return ()
     normalized = str(model_id or "").strip().casefold().rsplit("/", 1)[-1]
     if (
-        normalized.startswith("deepseek-v4.1-flash")
+        normalized == "deepseek-flash"
+        or normalized.startswith("deepseek-v4.1-flash")
         or normalized.startswith("deepseek-v4-1-flash")
+        or normalized.startswith("deepseek-v4-pro")
     ):
         return ("none", "low", "high", "max")
     return ()
