@@ -1,7 +1,9 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it } from "vitest";
 import { MessageImageGallery } from "./MessageImageGallery";
 import { MarkdownImage, MarkdownImageParagraph } from "./MarkdownImage";
+
+afterEach(cleanup);
 
 describe("MessageImageGallery", () => {
   it("opens a preview and supports zoom, navigation and escape", async () => {
@@ -38,6 +40,14 @@ describe("MessageImageGallery", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "预览 markdown image" }));
     expect(screen.getByRole("dialog", { name: "markdown image" })).toBeInTheDocument();
+  });
+
+  it("shows a readable placeholder when a markdown image fails to load", () => {
+    render(<MarkdownImage src="/uploads/markdown-broken.png" alt="markdown broken" />);
+
+    fireEvent.error(screen.getByRole("img", { name: "markdown broken" }));
+    expect(screen.getByText("图片加载失败")).toBeVisible();
+    expect(screen.getByRole("button", { name: "预览 markdown broken" })).toBeDisabled();
   });
 
   it("groups consecutive markdown images into one preview sequence", () => {

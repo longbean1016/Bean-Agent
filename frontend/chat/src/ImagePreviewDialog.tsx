@@ -1,5 +1,5 @@
 import * as Dialog from "@radix-ui/react-dialog";
-import { ChevronLeft, ChevronRight, Download, Minus, Plus, RotateCcw, X } from "lucide-react";
+import { ChevronLeft, ChevronRight, Download, Minus, Plus, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 export type ImagePreviewItem = {
@@ -140,7 +140,6 @@ export function ImagePreviewDialog({ open, items, initialIndex, onOpenChange }: 
             {item ? (
               <a className="image-preview-icon" aria-label="下载图片" href={item.src} download={item.filename || item.alt}><Download size={18} /></a>
             ) : null}
-            <button type="button" className="image-preview-icon image-preview-reset" aria-label="重置视图" onClick={resetView}><RotateCcw size={18} /></button>
           </div>
         </Dialog.Content>
       </Dialog.Portal>

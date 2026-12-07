@@ -197,7 +197,7 @@ it("模型能力编辑器不再暴露适配器选择", async () => {
   expect(screen.getByText("连接 Wire API")).toBeVisible();
 });
 
-it("Embedding 与视觉入口默认跟随主模型，独立模式隐藏手动适配器并支持能力测试", async () => {
+it("Embedding 入口默认跟随主模型，独立模式隐藏手动适配器并支持能力测试", async () => {
   const capabilitySettings: ModelSettingsPayload = {
     ...settings,
     capability_routes: {
@@ -287,7 +287,7 @@ it("切换能力标签后保留独立连接草稿，不回落主模型", () => {
 
   fireEvent.click(screen.getByRole("button", { name: /Embedding 模型/ }));
   fireEvent.click(screen.getByRole("radio", { name: "独立连接" }));
-  fireEvent.click(screen.getByRole("button", { name: /视觉模型/ }));
+  fireEvent.click(screen.getByRole("button", { name: /主模型/ }));
   fireEvent.click(screen.getByRole("button", { name: /Embedding 模型/ }));
 
   expect(screen.getByRole("button", { name: /Embedding 模型当前：未选择模型独立/ })).toBeVisible();
@@ -376,7 +376,7 @@ it("按名称或 ID 搜索当前连接已获取的模型", async () => {
   expect(screen.getByText("没有匹配的模型。")).toBeVisible();
 });
 
-it("设置页三个能力入口显示当前模型，当前模型在列表中置顶", async () => {
+it("设置页能力入口显示当前模型，当前模型在列表中置顶", async () => {
   const modelB = {
     ...settings.connections[0].models[0],
     model_id: "model-b",
@@ -396,7 +396,7 @@ it("设置页三个能力入口显示当前模型，当前模型在列表中置�
 
   expect(screen.getByRole("button", { name: /主模型当前：Model B/ })).toBeVisible();
   expect(screen.getByRole("button", { name: /Embedding 模型.*跟随主模型.*Model B/ })).toBeVisible();
-  expect(screen.getByRole("button", { name: /视觉模型.*跟随主模型.*Model B/ })).toBeVisible();
+  expect(screen.queryByRole("button", { name: /视觉模型/ })).not.toBeInTheDocument();
   const rows = screen.getAllByRole("button", { name: /Model [AB]model-/ });
   expect(rows[0]).toHaveAccessibleName("Model Bmodel-b");
 });
@@ -652,7 +652,8 @@ it("模型能力编辑器保存完整能力配置", async () => {
   fireEvent.change(screen.getByRole("spinbutton", { name: "最大输出 token" }), {
     target: { value: "8000" },
   });
-  fireEvent.click(screen.getByRole("checkbox", { name: "支持视觉" }));
+  expect(screen.getByText("已声明不支持")).toBeVisible();
+  fireEvent.click(screen.getByRole("checkbox", { name: /支持视觉/ }));
   fireEvent.click(screen.getByRole("checkbox", { name: "覆盖连接 Wire API" }));
   fireEvent.click(screen.getByRole("button", { name: "模型 Wire API：Chat Completions" }));
   fireEvent.click(screen.getByRole("option", { name: "Responses (/responses)" }));
@@ -1032,45 +1033,16 @@ it("模型级 Anthropic Messages 覆盖不会被重置为 Chat Completions", asy
   await waitFor(() => expect(savedBody).toMatchObject({ protocol: "anthropic_messages" }));
 });
 
-it("供应商导航反映当前视觉能力路由", async () => {
-  const privateModel = {
-    ...settings.connections[0].models[0],
-    connection_id: "private",
-    model_id: "vision-model",
-    display_name: "Vision Model",
-  };
-  const routedSettings: ModelSettingsPayload = {
-    ...settings,
-    connections: [
-      settings.connections[0],
-      {
-        ...settings.connections[0],
-        id: "private",
-        name: "私有视觉网关",
-        provider: "openai",
-        models: [privateModel],
-      },
-    ],
-    capability_routes: {
-      vision: {
-        capability: "vision",
-        mode: "independent",
-        follows_primary: false,
-        route: { connection_id: "private", model_id: "vision-model" },
-      },
-    },
-  };
+it("设置页不再暴露独立视觉能力路由入口", () => {
   render(<ModelSettingsPage
-    settings={routedSettings}
+    settings={settings}
     onBack={vi.fn()}
-    onRefresh={vi.fn(async () => routedSettings)}
+    onRefresh={vi.fn(async () => settings)}
     onDefaultRoute={vi.fn()}
   />);
 
-  fireEvent.click(await screen.findByRole("button", { name: /视觉模型/ }));
-  expect(screen.getByRole("button", { name: /私有视觉网关当前视觉路由 · 1 个模型/ })).toBeVisible();
+  expect(screen.queryByRole("button", { name: /视觉模型/ })).not.toBeInTheDocument();
 });
-
 
 it("显示供应商配置刷新错误而不破坏设置页", async () => {
   render(<ModelSettingsPage

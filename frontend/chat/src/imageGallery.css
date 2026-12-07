@@ -10,7 +10,6 @@
 .image-preview-nav.previous { left: 18px; }
 .image-preview-nav.next { right: 18px; }
 .image-preview-toolbar { display: flex; justify-content: center; gap: 6px; padding-top: 12px; }
-.image-preview-reset { margin-left: 8px; }
 @media (max-width: 640px) {
   .image-preview-dialog { padding: 12px; }
   .image-preview-title { left: 56px; }

@@ -44,7 +44,6 @@ type ConfigurableCapability = Exclude<ModelCapability, "primary">;
 const CAPABILITY_TABS: Array<{ id: ModelCapability; label: string; description: string }> = [
   { id: "primary", label: "主模型", description: "对话、推理与工具调用" },
   { id: "embedding", label: "Embedding 模型", description: "记忆检索与向量化" },
-  { id: "vision", label: "视觉模型", description: "图片理解与识别" },
 ];
 
 function capabilityMode(state: { mode?: CapabilityRouteMode | string | null; follows_primary?: boolean } | null | undefined): "follow" | "independent" {
