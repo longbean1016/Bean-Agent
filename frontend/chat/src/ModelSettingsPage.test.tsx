@@ -108,7 +108,11 @@ it("模型列表只在模型支持视觉时显示视觉能力徽标", () => {
     ...settings,
     connections: [{
       ...settings.connections[0],
-      models: [{ ...settings.connections[0].models[0], supports_vision: true }],
+      models: [
+        { ...settings.connections[0].models[0], model_id: "vision", display_name: "Vision", supports_vision: true },
+        { ...settings.connections[0].models[0], model_id: "text", display_name: "Text", supports_vision: false },
+        { ...settings.connections[0].models[0], model_id: "unknown", display_name: "Unknown", supports_vision: null },
+      ],
     }],
   };
   render(<ModelSettingsPage
@@ -118,9 +122,10 @@ it("模型列表只在模型支持视觉时显示视觉能力徽标", () => {
     onDefaultRoute={vi.fn()}
   />);
 
-  const badge = screen.getByText("视觉", { selector: '[data-model-capability="vision"]' });
-  expect(badge).toBeVisible();
-  expect(badge).toHaveAccessibleName("支持视觉输入");
+  const badges = screen.getAllByText("视觉", { selector: '[data-model-capability="vision"]' });
+  expect(badges).toHaveLength(1);
+  expect(badges[0]).toBeVisible();
+  expect(badges[0]).toHaveAccessibleName("支持视觉输入");
 });
 
 it("明确显示密钥状态并反馈模型列表和所选模型测试结果", async () => {
@@ -208,6 +213,25 @@ it("连接启停开关立即持久化并保留服务端状态", async () => {
   await waitFor(() => expect(savedBody).toEqual({ enabled: false }));
   await waitFor(() => expect(screen.getByRole("switch", { name: "启用连接" })).not.toBeChecked());
   expect(refresh).toHaveBeenCalled();
+});
+
+it("连接启停已保存但刷新失败时不回滚服务端结果", async () => {
+  const disabledConnection = { ...settings.connections[0], enabled: false };
+  vi.stubGlobal("fetch", vi.fn(async () => ({
+    ok: true,
+    json: async () => disabledConnection,
+  }) as Response));
+  render(<ModelSettingsPage
+    settings={settings}
+    onBack={vi.fn()}
+    onRefresh={vi.fn(async () => { throw new Error("刷新失败"); })}
+    onDefaultRoute={vi.fn()}
+  />);
+
+  fireEvent.click(screen.getByRole("switch", { name: "启用连接" }));
+
+  await waitFor(() => expect(screen.getByRole("switch", { name: "启用连接" })).not.toBeChecked());
+  expect(await screen.findByText("刷新失败")).toBeVisible();
 });
 
 it("连接启停持久化失败时回滚开关", async () => {
@@ -709,6 +733,21 @@ it("配置连接级 Wire API 并在保存时提交", async () => {
   await waitFor(() => expect(savedBody?.wire_api).toBe("responses"));
 });
 
+
+it("模型搜索区域包含图标、输入框和结果计数", async () => {
+  render(<ModelSettingsPage
+    settings={settings}
+    onBack={vi.fn()}
+    onRefresh={vi.fn(async () => settings)}
+    onDefaultRoute={vi.fn()}
+  />);
+
+  const search = await screen.findByRole("searchbox", { name: "搜索当前连接的模型" });
+  const row = search.closest(".model-search-row");
+  expect(row).not.toBeNull();
+  expect(row?.querySelector("svg")).not.toBeNull();
+  expect(within(row as HTMLElement).getByText("1/1")).toBeVisible();
+});
 
 it("模型能力编辑器保存完整能力配置", async () => {
   let savedBody: Record<string, unknown> | undefined;

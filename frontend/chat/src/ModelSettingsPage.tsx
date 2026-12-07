@@ -368,17 +368,19 @@ export function ModelSettingsPage(props: {
     const previous = draft.enabled;
     setDraft((current) => ({ ...current, enabled }));
     void run("toggle-connection", async () => {
+      let saved;
       try {
-        await updateModelConnection(selected.id, { enabled });
-        const nextSettings = await props.onRefresh();
-        const refreshed = nextSettings.connections.find((item) => item.id === selected.id);
-        setDraft((current) => ({ ...current, enabled: refreshed?.enabled ?? enabled }));
-        setNotice(enabled ? "连接已启用" : "连接已停用");
+        saved = await updateModelConnection(selected.id, { enabled });
       } catch (error) {
-        // 开关采用乐观更新；持久化失败必须回到服务端最后确认的状态。
+        // 只有持久化失败才回滚；刷新失败时服务端已经保存，不能把开关改回旧值。
         setDraft((current) => ({ ...current, enabled: previous }));
         throw error;
       }
+      setDraft((current) => ({ ...current, enabled: saved.enabled }));
+      const nextSettings = await props.onRefresh();
+      const refreshed = nextSettings.connections.find((item) => item.id === selected.id);
+      setDraft((current) => ({ ...current, enabled: refreshed?.enabled ?? saved.enabled }));
+      setNotice(enabled ? "连接已启用" : "连接已停用");
     });
   };
 
@@ -386,6 +388,7 @@ export function ModelSettingsPage(props: {
     if (!selected || busy) return;
     void run(`toggle-model-${model.model_id}`, async () => {
       await updateModelProfile(selected.id, model.model_id, { enabled });
+      // 模型状态已经落库后再刷新列表；刷新失败只提示错误，不回写旧的启用状态。
       await props.onRefresh();
       setNotice(enabled ? `已启用模型 ${model.display_name}` : `已停用模型 ${model.display_name}`);
     });
