@@ -400,8 +400,14 @@ export function ModelSettingsPage(props: {
       }
       const savedEnabled = saved.enabled !== false;
       setModelEnabledOverrides((current) => ({ ...current, [model.model_id]: savedEnabled }));
-      // 服务端已经保存后再刷新；刷新失败只提示错误，不把开关回滚到旧值。
+      // 服务端已经保存后再刷新；刷新成功即交还服务端事实，刷新失败则保留
+      // 本次已确认的本地覆盖，避免把开关错误地回滚到旧值。
       await props.onRefresh();
+      setModelEnabledOverrides((current) => {
+        const next = { ...current };
+        delete next[model.model_id];
+        return next;
+      });
       setNotice(savedEnabled ? `已启用模型 ${model.display_name}` : `已停用模型 ${model.display_name}`);
     });
   };

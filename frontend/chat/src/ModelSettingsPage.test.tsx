@@ -585,6 +585,14 @@ it("模型行启停开关立即持久化并在刷新后保留", async () => {
   const refreshedRow = screen.getByRole("button", { name: /Model Amodel-a/ }).closest<HTMLElement>(".model-profile-row")!;
   expect(within(refreshedRow).getByRole("switch", { name: "启用模型 Model A" })).not.toBeChecked();
   expect(within(refreshedRow).getByText("已停用")).toBeVisible();
+
+  view.rerender(<ModelSettingsPage
+    settings={settings}
+    onBack={vi.fn()}
+    onRefresh={vi.fn(async () => settings)}
+    onDefaultRoute={vi.fn()}
+  />);
+  expect(screen.getByRole("switch", { name: "停用模型 Model A" })).toBeChecked();
 });
 
 it("模型启停已保存但刷新失败时保留服务端结果", async () => {
