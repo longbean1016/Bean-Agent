@@ -7,13 +7,17 @@ from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
 
+from wire_api import WIRE_APIS
 
-ADAPTER_IDS = frozenset({
-    "generic_openai",
-    "deepseek",
-    "qwen_dashscope",
-    "openai_reasoning",
-})
+
+# 旧 adapter 标识只用于读取既有数据和配置，不再参与运行时策略选择。
+LEGACY_ADAPTER_TO_REQUEST_PROFILE = {
+    "generic_openai": "generic",
+    "deepseek": "deepseek_reasoning",
+    "qwen_dashscope": "qwen_thinking",
+    "openai_reasoning": "openai_reasoning",
+}
+ADAPTER_IDS = frozenset(LEGACY_ADAPTER_TO_REQUEST_PROFILE)
 # 能力路由复用 ``model_routes.scope``，不为每种能力增加重复的关系型列。
 # primary 是主对话模型；其余能力没有独立覆盖时自动回退到 primary。
 MODEL_CAPABILITIES = ("primary", "embedding", "vision")
@@ -37,6 +41,9 @@ class ModelConnection:
     secret_ref: str
     enabled: bool = True
     default_adapter: str = "generic_openai"
+    wire_api: str = "chat_completions"
+    template_id: str = ""
+    provider_config_revision: int = 0
     revision: int = 1
     created_at: str = field(default_factory=utc_now)
     updated_at: str = field(default_factory=utc_now)
@@ -53,6 +60,9 @@ class ModelConnection:
             "api_key_preview": api_key_preview,
             "enabled": self.enabled,
             "default_adapter": self.default_adapter,
+            "wire_api": self.wire_api,
+            "template_id": self.template_id,
+            "provider_config_revision": self.provider_config_revision,
             "revision": self.revision,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
@@ -71,6 +81,7 @@ class ModelProfile:
     supports_reasoning: bool | None = None
     reasoning_options: tuple[str, ...] = ()
     adapter: str = "generic_openai"
+    request_profile: str = "generic"
     metadata_source: str = "unknown"
     metadata_updated_at: str | None = None
     user_overrides: dict[str, Any] = field(default_factory=dict)
@@ -81,6 +92,8 @@ class ModelProfile:
     capability_source: str = "unknown"
     capability_confidence: str = "low"
     capabilities_json: dict[str, Any] = field(default_factory=dict)
+    source: str = "personal"
+    enabled: bool = True
 
     @property
     def route_key(self) -> str:
@@ -90,7 +103,7 @@ class ModelProfile:
         allowed = {
             "display_name", "context_window", "max_output_tokens",
             "supports_tools", "supports_vision", "supports_reasoning",
-            "reasoning_options", "adapter",
+            "reasoning_options", "adapter", "enabled",
             "protocol", "capabilities_json", "prompt_cache",
         }
         values = {key: value for key, value in overrides.items() if key in allowed}
@@ -99,7 +112,8 @@ class ModelProfile:
         capabilities = dict(self.capabilities_json)
         raw_capabilities = values.pop("capabilities_json", None)
         if isinstance(raw_capabilities, dict):
-            capabilities.update(raw_capabilities)
+            # 编辑器提交的是完整高级能力对象，替换而不是增量合并，删除的键才会真正失效。
+            capabilities = dict(raw_capabilities)
         prompt_cache = values.pop("prompt_cache", None)
         if isinstance(prompt_cache, dict):
             capabilities["prompt_cache"] = dict(prompt_cache)
@@ -119,6 +133,7 @@ class ModelProfile:
             "supports_reasoning": self.supports_reasoning,
             "reasoning_options": list(self.reasoning_options),
             "adapter": self.adapter,
+            "request_profile": self.request_profile,
             "metadata_source": self.metadata_source,
             "metadata_updated_at": self.metadata_updated_at,
             "user_overrides": dict(self.user_overrides),
@@ -129,6 +144,8 @@ class ModelProfile:
             "capability_source": self.capability_source,
             "capability_confidence": self.capability_confidence,
             "capabilities_json": dict(self.capabilities_json),
+            "source": self.source,
+            "enabled": self.enabled,
         }
 
 
@@ -202,6 +219,8 @@ class ModelRoute:
 
 __all__ = [
     "ADAPTER_IDS",
+    "LEGACY_ADAPTER_TO_REQUEST_PROFILE",
+    "WIRE_APIS",
     "MODEL_CAPABILITIES",
     "INDEPENDENT_MODEL_CAPABILITIES",
     "REASONING_EFFORT_ORDER",

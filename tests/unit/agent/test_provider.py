@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -9,9 +10,12 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
 from agent.config_models import LLMConfig, VisionConfig
+from model_settings.models import ModelProfile
+from model_settings.request_profile_runtime import RequestProfileRegistry
 import agent.provider as provider_module
 from agent.provider import (
     ContentSafetyError,
@@ -19,6 +23,7 @@ from agent.provider import (
     LLMProvider,
     RequestPrefixGuardRejected,
     WireProtocolError,
+    WireTransportError,
     create_vision_provider,
 )
 from agent.provider_cache import ProviderCachePolicy
@@ -76,9 +81,36 @@ class _Stream:
             raise StopAsyncIteration from exc
 
 
+async def _collect_delta(target: list[dict[str, str]], delta: dict[str, str]) -> None:
+    target.append(delta)
+
+
 def _provider(client: _Client, **config_overrides: Any) -> LLMProvider:
     config = LLMConfig(api_key="test-key", **config_overrides)
     provider = LLMProvider(config)
+    provider._client = client
+    return provider
+
+
+def _profile_provider(
+    client: _Client,
+    profile_id: str,
+    *,
+    force_disable_thinking: bool = False,
+    **config_overrides: Any,
+) -> LLMProvider:
+    config = LLMConfig(api_key="test-key", **config_overrides)
+    profile = ModelProfile(
+        "profile-connection",
+        config.model,
+        config.model,
+        request_profile=profile_id,
+    )
+    provider = LLMProvider(
+        config,
+        strategy=RequestProfileRegistry().create(profile),
+        force_disable_thinking=force_disable_thinking,
+    )
     provider._client = client
     return provider
 
@@ -352,6 +384,30 @@ async def test_generic_strategy_does_not_send_deepseek_reasoning_fields() -> Non
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("provider_name", ["openai", "deepseek"])
+async def test_chat_protocols_strip_anthropic_private_history(
+    provider_name: str,
+) -> None:
+    response = _ns(
+        choices=[_ns(message=_ns(content="完成", tool_calls=[]))],
+        usage=None,
+    )
+    client = _Client(response)
+    provider = _provider(client, provider=provider_name, model="chat-model")
+    messages = [{
+        "role": "assistant",
+        "content": "完成",
+        "anthropic_content": [{"type": "thinking", "thinking": "私有历史"}],
+    }]
+
+    await provider.complete(messages)
+
+    sent = client.completions.calls[-1]["messages"][0]
+    assert "anthropic_content" not in sent
+    assert messages[0]["anthropic_content"][0]["type"] == "thinking"
+
+
+@pytest.mark.asyncio
 async def test_generic_strategy_extracts_think_tags() -> None:
     response = _ns(
         choices=[
@@ -375,14 +431,15 @@ async def test_generic_strategy_extracts_think_tags() -> None:
 
 
 @pytest.mark.asyncio
-async def test_dashscope_strategy_keeps_enabled_thinking_config() -> None:
+async def test_qwen_profile_keeps_enabled_thinking_config() -> None:
     response = _ns(
         choices=[_ns(message=_ns(content="完成", tool_calls=[]))],
         usage=None,
     )
     client = _Client(response)
-    provider = _provider(
+    provider = _profile_provider(
         client,
+        "qwen_thinking",
         provider="qwen",
         model="qwen-plus",
         base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
@@ -398,14 +455,15 @@ async def test_dashscope_strategy_keeps_enabled_thinking_config() -> None:
 
 
 @pytest.mark.asyncio
-async def test_dashscope_strategy_disables_thinking_for_one_call() -> None:
+async def test_qwen_profile_disables_thinking_for_one_call() -> None:
     response = _ns(
         choices=[_ns(message=_ns(content="完成", tool_calls=[]))],
         usage=None,
     )
     client = _Client(response)
-    provider = _provider(
+    provider = _profile_provider(
         client,
+        "qwen_thinking",
         provider="qwen",
         model="qwen-plus",
         base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
@@ -428,54 +486,10 @@ async def test_dashscope_strategy_disables_thinking_for_one_call() -> None:
     }
 
 
-@pytest.mark.asyncio
-async def test_mimo_base_url_uses_dashscope_thinking_behavior() -> None:
-    response = _ns(
-        choices=[_ns(message=_ns(content="完成", tool_calls=[]))],
-        usage=None,
-    )
-    client = _Client(response)
-    provider = _provider(
-        client,
-        provider="",
-        model="mimo-v2.5",
-        base_url="https://token-plan-cn.xiaomimimo.com/v1",
-        extra_body={"enable_thinking": True},
-    )
-
-    await provider.complete(
-        [{"role": "user", "content": "问题"}],
-        disable_thinking=True,
-    )
-
-    assert client.completions.calls[-1]["extra_body"] == {
-        "enable_thinking": False
-    }
 
 
-@pytest.mark.asyncio
-async def test_chat_selects_strategy_from_each_call_model() -> None:
-    response = _ns(
-        choices=[_ns(message=_ns(content="完成", reasoning_content=None, tool_calls=[]))],
-        usage=None,
-    )
-    client = _Client(response)
-    provider = _provider(
-        client,
-        provider="",
-        model="generic-model",
-        base_url="https://gateway.example/v1",
-        extra_body={"enable_thinking": True},
-    )
 
-    await provider.complete(
-        [{"role": "assistant", "content": "旧回复"}],
-        model="deepseek-v4-flash",
-    )
 
-    request = client.completions.calls[-1]
-    assert request["extra_body"] == {"thinking": {"type": "enabled"}}
-    assert request["messages"][0]["reasoning_content"] == ""
 
 
 @pytest.mark.asyncio
@@ -622,7 +636,7 @@ async def test_request_observer_sees_final_chat_stream_payload() -> None:
         _ns(choices=[], usage=None),
     )
     client = _Client(stream)
-    provider = _provider(client)
+    provider = _profile_provider(client, "deepseek_reasoning")
     observed: list[object] = []
 
     async def collect(_delta: dict[str, str]) -> None:
@@ -670,14 +684,14 @@ async def test_force_disable_thinking_overrides_every_call() -> None:
         usage=None,
     )
     client = _Client(response)
-    config = LLMConfig(
+    provider = _profile_provider(
+        client,
+        "deepseek_reasoning",
+        force_disable_thinking=True,
         provider="deepseek",
         model="deepseek-v4-flash",
-        api_key="test",
         extra_body={"enable_thinking": True},
     )
-    provider = LLMProvider(config, force_disable_thinking=True)
-    provider._client = client
 
     await provider.complete([{"role": "user", "content": "问题"}])
 
@@ -756,8 +770,9 @@ async def test_complete_builds_request_and_parses_tool_call_and_cache() -> None:
         ),
     )
     client = _Client(response)
-    provider = _provider(
+    provider = _profile_provider(
         client,
+        "deepseek_reasoning",
         model="deepseek-test",
         max_tokens=2048,
         system_prompt="你是测试助手",
@@ -842,7 +857,7 @@ async def test_chat_streams_deltas_and_assembles_fragmented_tool_calls() -> None
         ),
     )
     client = _Client(stream)
-    provider = _provider(client)
+    provider = _profile_provider(client, "deepseek_reasoning")
     deltas: list[dict[str, str]] = []
     usages: list[tuple[int, int]] = []
 
@@ -977,14 +992,15 @@ async def test_close_is_idempotent() -> None:
 
 
 @pytest.mark.asyncio
-async def test_deepseek_strategy_maps_thinking_config_and_effort() -> None:
+async def test_deepseek_profile_maps_thinking_config_and_effort() -> None:
     response = _ns(
         choices=[_ns(message=_ns(content="完成", reasoning_content=None, tool_calls=[]))],
         usage=None,
     )
     client = _Client(response)
-    provider = _provider(
+    provider = _profile_provider(
         client,
+        "deepseek_reasoning",
         extra_body={"enable_thinking": True, "reasoning_effort": "xhigh"},
     )
 
@@ -996,14 +1012,15 @@ async def test_deepseek_strategy_maps_thinking_config_and_effort() -> None:
 
 
 @pytest.mark.asyncio
-async def test_deepseek_strategy_disables_thinking_for_one_call() -> None:
+async def test_deepseek_profile_disables_thinking_for_one_call() -> None:
     response = _ns(
         choices=[_ns(message=_ns(content="完成", reasoning_content=None, tool_calls=[]))],
         usage=None,
     )
     client = _Client(response)
-    provider = _provider(
+    provider = _profile_provider(
         client,
+        "deepseek_reasoning",
         extra_body={
             "enable_thinking": True,
             "thinking": {"type": "enabled"},
@@ -1022,13 +1039,13 @@ async def test_deepseek_strategy_disables_thinking_for_one_call() -> None:
 
 
 @pytest.mark.asyncio
-async def test_deepseek_strategy_patches_dirty_assistant_history() -> None:
+async def test_deepseek_profile_patches_dirty_assistant_history() -> None:
     response = _ns(
         choices=[_ns(message=_ns(content="完成", reasoning_content=None, tool_calls=[]))],
         usage=None,
     )
     client = _Client(response)
-    provider = _provider(client, extra_body={"enable_thinking": True})
+    provider = _profile_provider(client, "deepseek_reasoning", extra_body={"enable_thinking": True})
     messages = [
         {"role": "user", "content": "第一次"},
         {"role": "assistant", "content": "旧回复"},
@@ -1045,13 +1062,13 @@ async def test_deepseek_strategy_patches_dirty_assistant_history() -> None:
 
 
 @pytest.mark.asyncio
-async def test_deepseek_strategy_strips_image_blocks_but_keeps_text() -> None:
+async def test_deepseek_profile_strips_image_blocks_but_keeps_text() -> None:
     response = _ns(
         choices=[_ns(message=_ns(content="完成", reasoning_content=None, tool_calls=[]))],
         usage=None,
     )
     client = _Client(response)
-    provider = _provider(client)
+    provider = _profile_provider(client, "deepseek_reasoning")
 
     await provider.complete(
         [
@@ -1094,7 +1111,7 @@ async def test_deepseek_tool_call_preserves_reasoning_in_provider_fields() -> No
         ],
         usage=None,
     )
-    provider = _provider(_Client(response))
+    provider = _profile_provider(_Client(response), "deepseek_reasoning")
 
     result = await provider.complete(
         [{"role": "user", "content": "查询"}],
@@ -1124,7 +1141,7 @@ async def test_deepseek_tool_call_fills_empty_reasoning_when_not_disabled() -> N
         ],
         usage=None,
     )
-    provider = _provider(_Client(response))
+    provider = _profile_provider(_Client(response), "deepseek_reasoning")
 
     result = await provider.complete(
         [{"role": "user", "content": "查询"}],
@@ -1143,8 +1160,10 @@ async def test_native_deepseek_thinking_config_patches_history() -> None:
         usage=None,
     )
     client = _Client(response)
-    provider = _provider(
-        client, extra_body={"thinking": {"type": "enabled"}}
+    provider = _profile_provider(
+        client,
+        "deepseek_reasoning",
+        extra_body={"thinking": {"type": "enabled"}},
     )
 
     await provider.complete([{"role": "assistant", "content": "旧回复"}])
@@ -1171,8 +1190,10 @@ async def test_disabled_thinking_tool_call_does_not_fill_reasoning() -> None:
         ],
         usage=None,
     )
-    provider = _provider(
-        _Client(response), extra_body={"thinking": {"type": "disabled"}}
+    provider = _profile_provider(
+        _Client(response),
+        "deepseek_reasoning",
+        extra_body={"thinking": {"type": "disabled"}},
     )
 
     result = await provider.complete(
@@ -1181,6 +1202,52 @@ async def test_disabled_thinking_tool_call_does_not_fill_reasoning() -> None:
     )
 
     assert result.provider_fields == {}
+
+
+@pytest.mark.asyncio
+async def test_non_stream_reasoning_details_summary_is_visible() -> None:
+    response = _ns(
+        choices=[_ns(message=_ns(
+            content="391",
+            reasoning_details=[
+                {"type": "reasoning.summary", "summary": "先计算 17*23。"},
+                {"type": "reasoning.encrypted", "data": "opaque"},
+            ],
+            tool_calls=[],
+        ))],
+        usage=None,
+    )
+    provider = _profile_provider(_Client(response), "deepseek_reasoning", model="reasoner")
+
+    result = await provider.complete([{"role": "user", "content": "17*23"}])
+
+    assert result.thinking == "先计算 17*23。"
+    assert result.provider_fields == {"reasoning_content": "先计算 17*23。"}
+
+
+@pytest.mark.asyncio
+async def test_stream_accepts_reasoning_alias_delta() -> None:
+    stream = _Stream(
+        _ns(
+            choices=[_ns(delta=_ns(reasoning="先分析", content=None, tool_calls=[]))],
+            usage=None,
+        ),
+        _ns(
+            choices=[_ns(delta=_ns(reasoning=None, content="完成", tool_calls=[]))],
+            usage=None,
+        ),
+    )
+    provider = _profile_provider(_Client(stream), "deepseek_reasoning", model="reasoner")
+    deltas: list[dict[str, str]] = []
+
+    result = await provider.chat(
+        [{"role": "user", "content": "问题"}],
+        on_content_delta=lambda delta: _collect_delta(deltas, delta),
+    )
+
+    assert deltas == [{"thinking_delta": "先分析"}, {"content_delta": "完成"}]
+    assert result.thinking == "先分析"
+    assert result.content == "完成"
 
 
 @pytest.mark.asyncio
@@ -1221,7 +1288,7 @@ async def test_stream_stops_forwarding_temporary_deltas_after_tool_call() -> Non
             usage=None,
         ),
     )
-    provider = _provider(_Client(stream))
+    provider = _profile_provider(_Client(stream), "deepseek_reasoning")
     deltas: list[dict[str, str]] = []
 
     async def receive_delta(delta: dict[str, str]) -> None:
@@ -1266,3 +1333,450 @@ def test_extract_provider_usage_normalizes_openai_cached_details() -> None:
     assert usage.uncached_input_tokens == 300
     assert usage.cache_read_tokens == 600
     assert usage.output_tokens == 18
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_non_streaming_converts_request_and_response() -> None:
+    captured: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["url"] = str(request.url)
+        captured["headers"] = dict(request.headers)
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(200, json={
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "先分析", "signature": "sig-1"},
+                {"type": "text", "text": "完成"},
+                {"type": "tool_use", "id": "tool-1", "name": "read_file", "input": {"path": "a.txt"}},
+            ],
+            "stop_reason": "tool_use",
+            "usage": {
+                "input_tokens": 10,
+                "cache_creation_input_tokens": 3,
+                "cache_read_input_tokens": 2,
+                "output_tokens": 4,
+            },
+        })
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = LLMProvider(
+        LLMConfig(api_key="anthropic-secret", base_url="https://anthropic.example", model="claude-test"),
+        wire_api="anthropic_messages",
+    )
+    provider._http_client = client
+
+    result = await provider.complete(
+        [
+            {"role": "system", "content": "系统一"},
+            {"role": "system", "content": "系统二"},
+            {"role": "user", "content": "读取文件"},
+        ],
+        tools=[{
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "读取文件",
+                "parameters": {"type": "object", "properties": {"path": {"type": "string"}}},
+            },
+        }],
+        max_tokens=128,
+    )
+
+    assert captured["url"] == "https://anthropic.example/v1/messages"
+    assert captured["headers"]["x-api-key"] == "anthropic-secret"
+    assert captured["headers"]["anthropic-version"] == "2023-06-01"
+    assert captured["body"]["system"] == "系统一\n\n系统二"
+    assert captured["body"]["messages"] == [{"role": "user", "content": [{"type": "text", "text": "读取文件"}]}]
+    assert captured["body"]["tools"] == [{
+        "name": "read_file",
+        "description": "读取文件",
+        "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}},
+    }]
+    assert result.content == "完成"
+    assert result.thinking == "先分析"
+    assert [call.name for call in result.tool_calls] == ["read_file"]
+    assert result.tool_calls[0].arguments == {"path": "a.txt"}
+    assert result.provider_fields["anthropic_content"][0]["type"] == "thinking"
+    assert result.usage is not None
+    assert result.usage.uncached_input_tokens == 10
+    assert result.usage.cache_write_tokens == 3
+    assert result.usage.cache_read_tokens == 2
+    assert result.usage.output_tokens == 4
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_anthropic_thinking_omits_sampling_parameters() -> None:
+    captured: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(200, json={
+            "type": "message",
+            "content": [{"type": "text", "text": "完成"}],
+            "usage": {"input_tokens": 2, "output_tokens": 1},
+        })
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = LLMProvider(
+        LLMConfig(
+            api_key="anthropic-secret",
+            base_url="https://anthropic.example",
+            model="claude-test",
+            extra_body={
+                "reasoning_effort": "high",
+                "temperature": 0.2,
+                "top_p": 0.8,
+                "top_k": 20,
+            },
+        ),
+        wire_api="anthropic_messages",
+    )
+    provider._http_client = client
+
+    await provider.complete(
+        [{"role": "user", "content": "问题"}],
+        max_tokens=4096,
+    )
+
+    body = captured["body"]
+    assert body["thinking"] == {"type": "enabled", "budget_tokens": 4095}
+    assert "temperature" not in body
+    assert "top_p" not in body
+    assert "top_k" not in body
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_streaming_emits_text_and_assembles_tool_input() -> None:
+    sse = "".join([
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":8,\"cache_read_input_tokens\":2,\"output_tokens\":0}}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"你好\"}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tool-1\",\"name\":\"read_file\",\"input\":{}}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"a.txt\\\"}\"}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":5}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    ])
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=sse.encode("utf-8"), headers={"content-type": "text/event-stream"})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = LLMProvider(
+        LLMConfig(api_key="anthropic-secret", base_url="https://anthropic.example/v1", model="claude-test"),
+        wire_api="anthropic_messages",
+    )
+    provider._http_client = client
+    deltas: list[dict[str, str]] = []
+
+    async def on_delta(delta: dict[str, str]) -> None:
+        deltas.append(delta)
+
+    result = await provider.chat(
+        [{"role": "user", "content": "读取 a.txt"}],
+        tools=[{"type": "function", "function": {"name": "read_file", "parameters": {"type": "object"}}}],
+        on_content_delta=on_delta,
+    )
+
+    assert deltas == [{"content_delta": "你好"}]
+    assert result.content == "你好"
+    assert [call.name for call in result.tool_calls] == ["read_file"]
+    assert result.tool_calls[0].arguments == {"path": "a.txt"}
+    assert result.usage is not None
+    assert result.usage.uncached_input_tokens == 8
+    assert result.usage.cache_read_tokens == 2
+    assert result.usage.output_tokens == 5
+    await client.aclose()
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_replays_assistant_tool_blocks_without_duplication() -> None:
+    captured: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(200, json={
+            "type": "message",
+            "content": [{"type": "text", "text": "继续"}],
+            "usage": {"input_tokens": 2, "output_tokens": 1},
+        })
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = LLMProvider(
+        LLMConfig(api_key="anthropic-secret", base_url="https://anthropic.example/v1", model="claude-test"),
+        wire_api="anthropic_messages",
+    )
+    provider._http_client = client
+
+    await provider.complete([
+        {"role": "user", "content": "读取 a.txt"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "tool-1",
+                "type": "function",
+                "function": {"name": "read_file", "arguments": "{\"path\":\"a.txt\"}"},
+            }],
+            "anthropic_content": [
+                {"type": "thinking", "thinking": "需要读取", "signature": "sig-1"},
+                {"type": "tool_use", "id": "tool-1", "name": "read_file", "input": {"path": "a.txt"}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "tool-1", "content": "文件内容"},
+    ])
+
+    messages = captured["body"]["messages"]
+    assert messages[1] == {
+        "role": "assistant",
+        "content": [
+            {"type": "thinking", "thinking": "需要读取", "signature": "sig-1"},
+            {"type": "tool_use", "id": "tool-1", "name": "read_file", "input": {"path": "a.txt"}},
+        ],
+    }
+    assert messages[2] == {
+        "role": "user",
+        "content": [{"type": "tool_result", "tool_use_id": "tool-1", "content": "文件内容"}],
+    }
+    await client.aclose()
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_streaming_preserves_thinking_signature() -> None:
+    sse = "".join([
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":4,\"output_tokens\":0}}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"推理\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig-stream\"}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    ])
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=sse.encode("utf-8"), headers={"content-type": "text/event-stream"})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = LLMProvider(
+        LLMConfig(api_key="anthropic-secret", base_url="https://anthropic.example/v1", model="claude-test"),
+        wire_api="anthropic_messages",
+    )
+    provider._http_client = client
+    deltas: list[dict[str, str]] = []
+
+    async def on_delta(delta: dict[str, str]) -> None:
+        deltas.append(delta)
+
+    result = await provider.chat(
+        [{"role": "user", "content": "思考"}],
+        on_content_delta=on_delta,
+    )
+
+    assert deltas == [{"thinking_delta": "推理"}]
+    assert result.thinking == "推理"
+    assert result.provider_fields["anthropic_content"] == [{
+        "type": "thinking",
+        "thinking": "推理",
+        "signature": "sig-stream",
+    }]
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_http_error_is_normalized_and_not_retried() -> None:
+    calls = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(401, json={"error": {"message": "invalid key"}})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = LLMProvider(
+        LLMConfig(api_key="bad", base_url="https://anthropic.example/v1", model="claude-test"),
+        wire_api="anthropic_messages",
+        max_retries=2,
+    )
+    provider._http_client = client
+
+    with pytest.raises(WireTransportError, match="HTTP 401") as error:
+        await provider.complete([{"role": "user", "content": "问题"}])
+
+    assert error.value.status_code == 401
+    assert calls == 1
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_retries_retryable_http_error() -> None:
+    calls = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(429, json={"error": {"message": "rate limited"}})
+        return httpx.Response(200, json={
+            "type": "message",
+            "content": [{"type": "text", "text": "成功"}],
+            "usage": {"input_tokens": 3, "output_tokens": 1},
+        })
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = LLMProvider(
+        LLMConfig(api_key="secret", base_url="https://anthropic.example/v1", model="claude-test"),
+        wire_api="anthropic_messages",
+        max_retries=1,
+    )
+    provider._http_client = client
+
+    result = await provider.complete([{"role": "user", "content": "问题"}])
+
+    assert result.content == "成功"
+    assert calls == 2
+    await client.aclose()
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [429, 529])
+async def test_anthropic_messages_stream_retries_before_first_event(status_code: int) -> None:
+    calls = 0
+    sse = "".join([
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    ])
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(status_code, json={"error": {"message": "overloaded"}})
+        return httpx.Response(200, content=sse.encode("utf-8"), headers={"content-type": "text/event-stream"})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = LLMProvider(
+        LLMConfig(api_key="secret", base_url="https://anthropic.example/v1", model="claude-test"),
+        wire_api="anthropic_messages",
+        max_retries=1,
+    )
+    provider._http_client = client
+
+    async def on_delta(_delta: dict[str, str]) -> None:
+        return None
+
+    result = await provider.chat(
+        [{"role": "user", "content": "问题"}],
+        on_content_delta=on_delta,
+    )
+
+    assert result.content == "ok"
+    assert calls == 2
+    await client.aclose()
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_stream_idle_timeout_is_normalized() -> None:
+    class SlowStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            await asyncio.sleep(0.05)
+            yield b""
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            stream=SlowStream(),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = LLMProvider(
+        LLMConfig(api_key="secret", base_url="https://anthropic.example/v1", model="claude-test"),
+        wire_api="anthropic_messages",
+        stream_idle_timeout_s=0.005,
+        max_retries=0,
+    )
+    provider._http_client = client
+
+    async def on_delta(_delta: dict[str, str]) -> None:
+        return None
+
+    with pytest.raises(WireTransportError, match="超时"):
+        await provider.chat(
+            [{"role": "user", "content": "问题"}],
+            on_content_delta=on_delta,
+        )
+
+    await client.aclose()
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_stream_error_event_is_not_retried() -> None:
+    calls = 0
+    sse = "".join([
+        "event: error\n",
+        "data: {\"type\":\"error\",\"error\":{\"message\":\"bad stream\"}}\n\n",
+    ])
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(200, content=sse.encode("utf-8"), headers={"content-type": "text/event-stream"})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = LLMProvider(
+        LLMConfig(api_key="secret", base_url="https://anthropic.example/v1", model="claude-test"),
+        wire_api="anthropic_messages",
+        max_retries=2,
+    )
+    provider._http_client = client
+
+    async def on_delta(_delta: dict[str, str]) -> None:
+        return None
+
+    with pytest.raises(WireProtocolError, match="bad stream"):
+        await provider.chat(
+            [{"role": "user", "content": "问题"}],
+            on_content_delta=on_delta,
+        )
+
+    assert calls == 1
+    await client.aclose()
+
+def test_anthropic_provider_does_not_create_openai_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = 0
+
+    def create_client(**_kwargs: Any) -> _Client:
+        nonlocal calls
+        calls += 1
+        return _Client()
+
+    monkeypatch.setattr("agent.provider.AsyncOpenAI", create_client)
+    provider = LLMProvider(
+        LLMConfig(api_key="secret", base_url="https://anthropic.example/v1", model="claude-test"),
+        wire_api="anthropic_messages",
+    )
+
+    assert calls == 0
+    assert provider._client is None

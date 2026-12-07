@@ -12,6 +12,11 @@ import httpx
 
 from agent.model_capabilities import normalize_provider_id
 from model_settings.models import REASONING_EFFORT_ORDER, REASONING_EFFORTS, ModelProfile, utc_now
+from model_settings.request_profiles import (
+    BUILTIN_REQUEST_PROFILE_MAP,
+    apply_request_profile_definition,
+    normalize_request_profile,
+)
 
 
 CATALOG_URL = "https://models.dev/catalog.json"
@@ -47,30 +52,47 @@ class ModelCatalogService:
         if match is None:
             # 供应商变化或目录删除时，不能沿用旧目录容量；手动覆盖由应用服务重放。
             profile = replace(profile, context_window=None, max_output_tokens=None, metadata_updated_at=None)
+            request_profile = _profile_id_for_adapter(profile, default_adapter)
             if profile.capability_source == "probe":
-                return replace(profile, adapter=default_adapter, metadata_source="unknown")
-            return replace(
+                return _with_request_profile_snapshot(replace(
+                    profile,
+                    adapter=default_adapter,
+                    request_profile=request_profile,
+                    metadata_source="unknown",
+                ))
+            return _with_request_profile_snapshot(replace(
                 profile,
                 adapter=default_adapter,
+                request_profile=request_profile,
                 metadata_source="unknown",
                 capability_source="unknown",
                 capability_confidence="low",
                 capabilities_json={},
-            )
+            ))
         catalog_provider, model = match
         limit = model.get("limit") if isinstance(model.get("limit"), dict) else {}
         modalities = model.get("modalities") if isinstance(model.get("modalities"), dict) else {}
         input_modes = modalities.get("input") if isinstance(modalities.get("input"), list) else []
-        reasoning_options = _reasoning_values(model.get("reasoning_options"))
         supports_reasoning = bool(model.get("reasoning"))
-        adapter = _suggest_adapter(catalog_provider, profile.model_id, supports_reasoning, default_adapter)
+        # 已知协议规则优先于公共目录：目录可能滞后为 toggle 或缺失档位，
+        # 但 DeepSeek 4.1 Flash 等模型实际支持明确的 effort 等级。
+        reasoning_options = (
+            _known_reasoning_options(catalog_provider, profile.model_id)
+            or _reasoning_values(model.get("reasoning_options"))
+        )
+        if supports_reasoning and not reasoning_options:
+            # 目录只声明“支持思考”但未给出档位时，按开关型能力处理；
+            # 否则前端会因空选项完全隐藏思考入口，用户无法显式开启。
+            reasoning_options = ("none", "enabled")
+        has_effort_levels = bool(set(reasoning_options) - {"none", "enabled"})
+        adapter = default_adapter
         catalog_capabilities = {
             "reasoning": {
-                "mode": "effort" if reasoning_options else "toggle",
+                "mode": "effort" if has_effort_levels else "toggle",
                 "native": list(reasoning_options),
             }
         } if supports_reasoning else {}
-        return replace(
+        return _with_request_profile_snapshot(replace(
             profile,
             display_name=str(model.get("name") or profile.display_name),
             context_window=_positive_int(limit.get("context")),
@@ -80,12 +102,13 @@ class ModelCatalogService:
             supports_reasoning=supports_reasoning,
             reasoning_options=reasoning_options,
             adapter=adapter,
+            request_profile=_profile_id_for_adapter(profile, adapter),
             metadata_source=f"models.dev:{catalog_provider}",
             metadata_updated_at=str(model.get("last_updated") or utc_now()),
             capability_source=("probe" if profile.capability_source == "probe" else "catalog"),
             capability_confidence=(profile.capability_confidence if profile.capability_source == "probe" else "low"),
             capabilities_json=(profile.capabilities_json if profile.capability_source == "probe" else catalog_capabilities),
-        )
+        ))
 
     def has_data(self) -> bool:
         """返回本地缓存是否已经包含可用于匹配的模型资料。"""
@@ -232,17 +255,37 @@ def _reasoning_values(value: Any) -> tuple[str, ...]:
     return tuple(item for item in REASONING_EFFORT_ORDER if item in values)
 
 
-def _suggest_adapter(
-    provider: str, model_id: str, reasoning: bool, fallback: str
-) -> str:
-    text = f"{provider} {model_id}".lower()
-    if "deepseek" in text:
-        return "deepseek"
-    if "qwen" in text or "dashscope" in text or "alibaba" in text:
-        return "qwen_dashscope"
-    if provider == "openai" and reasoning:
-        return "openai_reasoning"
-    return fallback
+def _known_reasoning_options(provider: str, model_id: str) -> tuple[str, ...]:
+    """补齐目录缺失、但供应商协议已明确存在的推理档位。"""
+
+    if normalize_provider_id(provider) != "deepseek":
+        return ()
+    normalized = str(model_id or "").strip().casefold().rsplit("/", 1)[-1]
+    if (
+        normalized == "deepseek-flash"
+        or normalized.startswith("deepseek-v4.1-flash")
+        or normalized.startswith("deepseek-v4-1-flash")
+        or normalized.startswith("deepseek-v4-pro")
+    ):
+        return ("none", "low", "high", "max")
+    return ()
+
+
+def _profile_id_for_adapter(profile: ModelProfile, adapter: str) -> str:
+    return (
+        profile.request_profile
+        if profile.request_profile != "generic"
+        else normalize_request_profile(None, adapter)
+    )
+
+
+def _with_request_profile_snapshot(profile: ModelProfile) -> ModelProfile:
+    definition = BUILTIN_REQUEST_PROFILE_MAP.get(profile.request_profile)
+    if definition is None:
+        return profile
+    if "request_profile_definition" in profile.capabilities_json:
+        return profile
+    return apply_request_profile_definition(profile, definition)
 
 
 def _positive_int(value: Any) -> int | None:

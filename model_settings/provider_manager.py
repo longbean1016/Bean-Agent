@@ -18,7 +18,7 @@ from agent.provider_cache import (
     resolve_provider_cache_policy,
 )
 from agent.tool_schema_plan import ToolSchemaPolicy, resolve_tool_schema_policy
-from model_settings.adapters import AdapterRegistry
+from model_settings.request_profile_runtime import RequestProfileRegistry
 from model_settings.models import CapabilityProbe, ModelConnection, ModelProfile, ModelRoute
 from model_settings.secrets import SecretStore
 from model_settings.service import ModelSettingsService, ModelSettingsValidationError
@@ -59,6 +59,7 @@ class FrozenModelRoute:
     model_id: str
     model_revision: int
     adapter: str
+    request_profile: str
     reasoning_effort: str | None
     effective_reasoning_effort: str | None
     runtime_id: str
@@ -78,6 +79,7 @@ class FrozenModelRoute:
             "model_id": self.model_id,
             "model_revision": self.model_revision,
             "adapter": self.adapter,
+            "request_profile": self.request_profile,
             "reasoning_effort": self.reasoning_effort,
             "effective_reasoning_effort": self.effective_reasoning_effort,
             "model_runtime_id": self.runtime_id,
@@ -112,12 +114,12 @@ class ProviderManager:
         self,
         store: ModelSettingsStore,
         secrets: SecretStore,
-        adapters: AdapterRegistry,
+        request_profiles: RequestProfileRegistry,
         legacy_config: LLMConfig,
     ) -> None:
         self._store = store
         self._secrets = secrets
-        self._adapters = adapters
+        self._request_profiles = request_profiles
         self._legacy_config = legacy_config
         self._providers: dict[str, Any] = {}
         self._routes: dict[str, FrozenModelRoute] = {}
@@ -137,11 +139,14 @@ class ProviderManager:
             raise ModelSettingsValidationError("尚未配置默认模型")
         # 冻结前统一走 Service 校验，但消息发送不改变已保存的默认路由。
         connection, profile = self._validated(route)
-        adapter = self._adapters.create(profile.adapter)
-        effective_effort = adapter.normalize_effort(profile.model_id, route.reasoning_effort)
+        strategy = self._request_profiles.create(profile)
+        effective_effort = strategy.normalize_effort(profile.model_id, route.reasoning_effort)
+        # Profile 语义 revision 必须进入 Provider 和 lease 身份：参数映射变化后，
+        # 旧 Provider 缓存与未完成请求不能继续复用旧请求语义。
         key = ":".join((
             connection.id, str(connection.revision), profile.model_id,
-            str(profile.revision), route.reasoning_effort or "",
+            str(profile.revision), profile.request_profile,
+            str(strategy.definition.semantic_revision), route.reasoning_effort or "",
         ))
         runtime_id = f"{connection.id}:{connection.revision}:{profile.model_id}:{profile.revision}"
         # Provider 客户端可跨会话复用，但缓存策略和 lease 必须按会话冻结；
@@ -165,6 +170,7 @@ class ProviderManager:
             model_id=profile.model_id,
             model_revision=profile.revision,
             adapter=profile.adapter,
+            request_profile=profile.request_profile,
             reasoning_effort=route.reasoning_effort,
             effective_reasoning_effort=effective_effort,
             runtime_id=runtime_id,
@@ -221,23 +227,57 @@ class ProviderManager:
         lease = await self.acquire(frozen.metadata())
         started = perf_counter()
         profile = self._store.get_model(frozen.connection_id, frozen.model_id)
+        probe_messages = [{"role": "user", "content": "Reply OK."}]
+        probe_tools = ([{
+            "type": "function",
+            "function": {
+                "name": "probe_echo",
+                "description": "Return the supplied probe text",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"text": {"type": "string"}},
+                    "required": ["text"],
+                },
+            },
+        }] if kind == "tool_call" else None)
+        probe_max_tokens = 2048 if kind == "reasoning" else 8
+        provider_max_tokens = getattr(lease.provider, "max_tokens", None)
+        if isinstance(provider_max_tokens, int) and provider_max_tokens > 0:
+            probe_max_tokens = min(probe_max_tokens, provider_max_tokens)
+        # 上下文预算包含输入；探测请求也必须为固定测试消息预留空间，
+        # 否则 context_window - 1 仍可能在真实输入后越过供应商上限。
+        context_window = getattr(lease.provider, "context_window", None)
+        estimate_context = getattr(lease.provider, "estimate_context_tokens", None)
+        if (
+            isinstance(context_window, int)
+            and context_window > 0
+            and callable(estimate_context)
+        ):
+            system_prompt = str(getattr(lease.provider, "system_prompt", "") or "")
+            estimate_messages = (
+                [{"role": "system", "content": system_prompt}, *probe_messages]
+                if system_prompt else probe_messages
+            )
+            input_tokens = max(
+                0,
+                int(estimate_context(estimate_messages, probe_tools) or 0),
+            )
+            remaining_tokens = context_window - input_tokens
+            if remaining_tokens <= 0:
+                raise ModelSettingsValidationError("模型上下文窗口不足以执行测试")
+            probe_max_tokens = min(probe_max_tokens, remaining_tokens)
+        disable_thinking = kind != "reasoning" or not bool(frozen.reasoning_effort)
+        if kind == "reasoning" and profile and profile.max_output_tokens:
+            probe_max_tokens = min(probe_max_tokens, profile.max_output_tokens)
+        # 所有预算来源收口后统一判断，避免仅有上下文上限时漏关 thinking。
+        if kind == "reasoning" and probe_max_tokens <= 1024:
+            disable_thinking = True
         try:
             response = await lease.provider.chat(
-                [{"role": "user", "content": "Reply OK."}],
-                tools=([{
-                    "type": "function",
-                    "function": {
-                        "name": "probe_echo",
-                        "description": "Return the supplied probe text",
-                        "parameters": {
-                            "type": "object",
-                            "properties": {"text": {"type": "string"}},
-                            "required": ["text"],
-                        },
-                    },
-                }] if kind == "tool_call" else None),
-                max_tokens=8,
-                disable_thinking=kind != "reasoning" or not bool(frozen.reasoning_effort),
+                probe_messages,
+                tools=probe_tools,
+                max_tokens=probe_max_tokens,
+                disable_thinking=disable_thinking,
             )
             thinking = getattr(response, "thinking", None)
             tool_calls = getattr(response, "tool_calls", None)
@@ -302,6 +342,7 @@ class ProviderManager:
             "model_id": frozen.model_id,
             "model_display_name": frozen.model_display_name,
             "adapter": frozen.adapter,
+            "request_profile": frozen.request_profile,
             "requested_effort": frozen.reasoning_effort,
             "effective_effort": effective,
             "thinking_received": bool(thinking),
@@ -328,7 +369,13 @@ class ProviderManager:
     def _validated(self, route: ModelRoute) -> tuple[ModelConnection, ModelProfile]:
         connection = self._store.get_connection(route.connection_id)
         profile = self._store.get_model(route.connection_id, route.model_id)
-        if connection is None or profile is None or not connection.enabled or not profile.available:
+        if (
+            connection is None
+            or profile is None
+            or not connection.enabled
+            or not profile.available
+            or not profile.enabled
+        ):
             raise ModelSettingsValidationError("所选连接或模型当前不可用")
         if route.reasoning_effort and (
             not profile.supports_reasoning
@@ -349,11 +396,11 @@ class ProviderManager:
         if not api_key:
             raise ModelSettingsValidationError("连接尚未配置 API Key")
         extra_body = dict(self._legacy_config.extra_body)
-        # 页面路由是主模型推理设置的唯一事实源，不能让旧 TOML 中的推理字段
-        # 在用户选择“默认”时继续生效；其他兼容扩展参数仍可沿用。
-        for key in ("enable_thinking", "thinking", "reasoning_effort"):
-            extra_body.pop(key, None)
+        # 显式页面路由优先于旧 TOML；没有路由档位时保留原扩展字段，由统一
+        # Profile 执行器决定哪些字段可被当前模型安全消费。
         if route.reasoning_effort:
+            for key in ("enable_thinking", "thinking", "reasoning_effort"):
+                extra_body.pop(key, None)
             extra_body["reasoning_effort"] = route.reasoning_effort
         context_source = (
             "user_override" if "context_window" in profile.user_overrides
@@ -391,9 +438,15 @@ class ProviderManager:
             multimodal=bool(profile.supports_vision),
             extra_body=extra_body,
         )
+        strategy = self._request_profiles.create(profile)
+        allowed_apis = strategy.definition.allowed_wire_apis
+        if protocol not in allowed_apis:
+            raise ModelSettingsValidationError(
+                f"模型请求 Profile {profile.request_profile} 不支持 Wire API {protocol}"
+            )
         return LLMProvider(
             config,
-            strategy=self._adapters.create(profile.adapter),
+            strategy=strategy,
             runtime_id=runtime_id,
             wire_api=protocol,
             provider_label=provider_label,

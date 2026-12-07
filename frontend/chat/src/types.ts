@@ -211,6 +211,7 @@ export interface ModelRouteMetadata {
   connection_name?: string;
   model_display_name?: string;
   adapter?: ModelAdapterId;
+  request_profile?: string;
 }
 
 export interface ChatState {
@@ -403,12 +404,65 @@ export interface ProactiveNotificationRow {
 }
 
 export type ModelAdapterId = "generic_openai" | "deepseek" | "qwen_dashscope" | "openai_reasoning";
+export const MODEL_WIRE_APIS = ["chat_completions", "responses", "anthropic_messages"] as const;
+export type ModelWireApi = typeof MODEL_WIRE_APIS[number];
 
 /** 模型能力配置入口；primary 复用现有默认路由，另外两项可独立指定模型。 */
 export type ModelCapability = "primary" | "embedding" | "vision";
 
 /** 能力路由模式。后端可能返回 inherit/follow/follow_main，前端统一按 follow 处理。 */
 export type CapabilityRouteMode = "follow" | "inherit" | "follow_main" | "independent";
+
+export interface ProviderModelTemplate {
+  model_id: string;
+  display_name: string;
+  aliases: string[];
+  enabled: boolean;
+  request_profile?: string | null;
+}
+
+export interface ProviderTemplate {
+  template_id: string;
+  name: string;
+  provider: string;
+  base_url: string;
+  default_adapter: ModelAdapterId;
+  wire_api: ModelWireApi;
+  description: string;
+  models: ProviderModelTemplate[];
+}
+
+export interface ProviderRequestProfile {
+  profile_id: string;
+  strategy: string;
+  extra_body: Record<string, unknown>;
+  response_reasoning_paths: string[];
+  allowed_wire_apis: ModelWireApi[];
+  semantic_revision: number;
+  thinking_parameter?: string | null;
+  thinking_enabled_value?: unknown;
+  thinking_disabled_value?: unknown;
+  reasoning_effort_parameter?: string | null;
+  reasoning_effort_map: Record<string, unknown>;
+}
+
+export interface ProviderConfigPayload {
+  schema_version: number;
+  revision: number;
+  request_profiles: ProviderRequestProfile[];
+  templates: ProviderTemplate[];
+}
+export interface ProviderConfigRuntimeStatus {
+  revision: number;
+  source: string;
+  active_path: string;
+  remote_url: string;
+  checked_at: string | null;
+  error: string | null;
+  etag: string | null;
+  last_modified: string | null;
+}
+
 
 export interface ModelProfile {
   connection_id: string;
@@ -421,6 +475,7 @@ export interface ModelProfile {
   supports_reasoning: boolean | null;
   reasoning_options: string[];
   adapter: ModelAdapterId;
+  request_profile?: string;
   metadata_source: string;
   metadata_updated_at: string | null;
   user_overrides: Record<string, unknown>;
@@ -430,6 +485,8 @@ export interface ModelProfile {
   protocol?: "chat_completions" | "responses" | string;
   capability_source?: "catalog" | "probe" | "manual" | "unknown" | string;
   capability_confidence?: "high" | "medium" | "low" | string;
+  source?: "builtin" | "personal" | "discovered" | string;
+  enabled?: boolean;
   capabilities_json?: {
     reasoning?: {
       mode?: "toggle" | "effort" | string;
@@ -450,6 +507,9 @@ export interface ModelConnection {
   api_key_preview?: string | null;
   enabled: boolean;
   default_adapter: ModelAdapterId;
+  wire_api?: ModelWireApi;
+  template_id?: string;
+  provider_config_revision?: number;
   revision: number;
   created_at: string;
   updated_at: string;
@@ -478,6 +538,8 @@ export interface CapabilityRouteState {
 
 export interface ModelSettingsPayload {
   connections: ModelConnection[];
+  provider_config?: ProviderConfigPayload;
+  provider_config_sync?: ProviderConfigRuntimeStatus | null;
   default_route: ModelRoute | null;
   catalog: { updated_at?: string | null };
   routing_required: boolean;

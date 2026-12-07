@@ -121,6 +121,7 @@ it("按连接选择同名模型并把路由加入发送帧", async () => {
         ] },
         { id: "second", name: "连接二", provider: "", base_url: "https://two.example/v1", has_api_key: true, enabled: true, default_adapter: "generic_openai", revision: 1, created_at: "", updated_at: "", models: [
           { connection_id: "second", model_id: "same", display_name: "同名模型", context_window: 128000, max_output_tokens: 8000, supports_tools: true, supports_vision: false, supports_reasoning: true, reasoning_options: ["none", "low", "high", "max"], adapter: "deepseek", metadata_source: "models.dev:deepseek", metadata_updated_at: null, user_overrides: {}, available: true, revision: 1, discovered_at: "" },
+          { connection_id: "second", model_id: "limited", display_name: "限制模型", context_window: 64000, max_output_tokens: 4000, supports_tools: true, supports_vision: false, supports_reasoning: true, reasoning_options: ["none", "low"], adapter: "deepseek", metadata_source: "models.dev:deepseek", metadata_updated_at: null, user_overrides: {}, available: true, revision: 1, discovered_at: "" },
         ] },
       ],
     }) } as Response;
@@ -130,18 +131,34 @@ it("按连接选择同名模型并把路由加入发送帧", async () => {
 
   await screen.findByRole("button", { name: "上下文容量 32K" });
   fireEvent.click(screen.getByRole("button", { name: "模型与推理：同名模型" }));
-  expect(screen.queryByRole("menuitem", { name: /选择推理等级/ })).not.toBeInTheDocument();
-  fireEvent.click(screen.getByRole("menuitem", { name: "选择模型，当前 同名模型" }));
+  expect(screen.getByPlaceholderText("搜索模型")).toBeVisible();
+  expect(screen.queryByRole("button", { name: /选择推理等级/ })).not.toBeInTheDocument();
   fireEvent.change(screen.getByPlaceholderText("搜索模型"), { target: { value: "连接二" } });
   expect(screen.queryByRole("button", { name: "连接一 / 同名模型 · 32K" })).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "连接二 / 同名模型 · 128K" }));
   expect(await screen.findByRole("button", { name: "上下文容量 128K" })).toBeVisible();
-  fireEvent.click(screen.getByRole("button", { name: "模型与推理：同名模型" }));
-  fireEvent.click(screen.getByRole("menuitem", { name: "选择推理等级，当前 未选择" }));
-  expect(screen.getByRole("button", { name: "max" })).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "模型与推理：同名模型 模型默认" }));
+  fireEvent.click(screen.getByRole("button", { name: "选择推理等级，当前 模型默认" }));
+  expect(screen.getByRole("button", { name: "模型默认" })).toBeVisible();
+  expect(screen.getByRole("button", { name: "最高" })).toBeVisible();
   expect(screen.queryByRole("button", { name: "默认" })).not.toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", { name: "high" }));
-  expect(screen.getByRole("button", { name: "模型与推理：同名模型 high" })).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "高" }));
+  expect(screen.getByRole("button", { name: "模型与推理：同名模型 高" })).toBeVisible();
+fireEvent.click(screen.getByRole("button", { name: "模型与推理：同名模型 高" }));
+  fireEvent.click(screen.getByRole("button", { name: "选择推理等级，当前 高" }));
+  fireEvent.click(screen.getByRole("button", { name: "模型默认" }));
+  expect(screen.getByRole("button", { name: "模型与推理：同名模型 模型默认" })).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "模型与推理：同名模型 模型默认" }));
+  fireEvent.click(screen.getByRole("button", { name: "选择推理等级，当前 模型默认" }));
+  fireEvent.click(screen.getByRole("button", { name: "高" }));
+  fireEvent.click(screen.getByRole("button", { name: "模型与推理：同名模型 高" }));
+  fireEvent.click(screen.getByRole("button", { name: "连接二 / 限制模型 · 64K" }));
+  expect(screen.getByRole("button", { name: "模型与推理：限制模型 模型默认" })).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "模型与推理：限制模型 模型默认" }));
+  fireEvent.click(screen.getByRole("button", { name: "连接二 / 同名模型 · 128K" }));
+  fireEvent.click(screen.getByRole("button", { name: "模型与推理：同名模型 模型默认" }));
+  fireEvent.click(screen.getByRole("button", { name: "选择推理等级，当前 模型默认" }));
+  fireEvent.click(screen.getByRole("button", { name: "高" }));
   fireEvent.change(screen.getByPlaceholderText("输入消息，或附加文本与图片"), { target: { value: "route test" } });
   fireEvent.click(screen.getByRole("button", { name: "发送" }));
 
@@ -150,6 +167,60 @@ it("按连接选择同名模型并把路由加入发送帧", async () => {
     expect(frame?.model_route).toEqual({ connection_id: "second", model_id: "same", reasoning_effort: "high" });
   });
   expect(screen.getByRole("button", { name: "设置" })).toBeVisible();
+});
+
+it("开关型思考模型会直接提供开启入口", async () => {
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url === "/api/settings") return { ok: true, json: async () => ({
+      routing_required: true,
+      default_route: { connection_id: "toggle-connection", model_id: "toggle-model" },
+      catalog: {},
+      connections: [{
+        id: "toggle-connection",
+        name: "DeepSeek",
+        provider: "deepseek",
+        base_url: "https://api.deepseek.com/v1",
+        has_api_key: true,
+        enabled: true,
+        default_adapter: "deepseek",
+        revision: 1,
+        created_at: "",
+        updated_at: "",
+        models: [{
+          connection_id: "toggle-connection",
+          model_id: "toggle-model",
+          display_name: "DeepSeek V4.1 Flash",
+          context_window: 1_000_000,
+          max_output_tokens: 384_000,
+          supports_tools: true,
+          supports_vision: true,
+          supports_reasoning: true,
+          reasoning_options: ["none", "enabled"],
+          adapter: "deepseek",
+          metadata_source: "models.dev:deepseek",
+          metadata_updated_at: null,
+          user_overrides: {},
+          available: true,
+          revision: 1,
+          discovered_at: "",
+          capabilities_json: { reasoning: { mode: "toggle", native: ["none", "enabled"] } },
+        }],
+      }],
+    }) } as Response;
+    return { ok: true, json: async () => ({ items: [], total: 0 }) } as Response;
+  }));
+  render(<App />);
+
+  await screen.findByRole("button", { name: "上下文容量 1M" });
+  fireEvent.click(screen.getByRole("button", { name: "模型与推理：DeepSeek V4.1 Flash 模型默认" }));
+  expect(screen.getByPlaceholderText("搜索模型")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "选择推理等级，当前 模型默认" }));
+  expect(screen.getByText(/该模型只提供思考开关/)).toBeVisible();
+  expect(screen.getByRole("button", { name: "关闭" })).toBeVisible();
+  expect(screen.getByRole("button", { name: "开启" })).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "开启" }));
+  expect(screen.getByRole("button", { name: "模型与推理：DeepSeek V4.1 Flash 开启" })).toBeVisible();
 });
 
 it("从设置页设为默认时同步切换当前会话模型", async () => {
@@ -195,8 +266,7 @@ it("从设置页设为默认时同步切换当前会话模型", async () => {
   expect(screen.queryByRole("button", { name: "设置" })).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "新建会话" })).not.toBeInTheDocument();
   expect(screen.queryByRole("navigation", { name: "会话列表" })).not.toBeInTheDocument();
-  fireEvent.click(await screen.findByRole("button", { name: /Model Bmodel-b/ }));
-  fireEvent.click(screen.getByRole("button", { name: "设为默认" }));
+  fireEvent.click(await screen.findByRole("button", { name: "设为默认" }));
 
   await waitFor(() => expect(sessionRouteWrites).toContainEqual(routeB));
   fireEvent.click(screen.getByRole("button", { name: "返回会话" }));
@@ -222,7 +292,7 @@ it("直接打开设置路由时保留已存会话且不会改写 URL", async () 
 
   render(<App />);
 
-  expect(await screen.findByRole("heading", { name: "模型连接" })).toBeVisible();
+  expect(await screen.findByRole("heading", { name: "模型设置" })).toBeVisible();
   expect(window.location.pathname).toBe("/settings/models");
   expect(document.querySelector(".settings-app-shell")).toBeInTheDocument();
   expect(document.querySelector(".app-shell")).not.toBeInTheDocument();
@@ -250,7 +320,7 @@ it("响应浏览器历史事件在会话和独立设置页之间切换", async (
   render(<App />);
 
   fireEvent.click(await screen.findByRole("button", { name: "设置" }));
-  expect(await screen.findByRole("heading", { name: "模型连接" })).toBeVisible();
+  expect(await screen.findByRole("heading", { name: "模型设置" })).toBeVisible();
 
   act(() => {
     window.history.replaceState({}, "", "/chat/history-route");
@@ -262,7 +332,7 @@ it("响应浏览器历史事件在会话和独立设置页之间切换", async (
     window.history.replaceState({}, "", "/settings/models");
     window.dispatchEvent(new PopStateEvent("popstate"));
   });
-  expect(await screen.findByRole("heading", { name: "模型连接" })).toBeVisible();
+  expect(await screen.findByRole("heading", { name: "模型设置" })).toBeVisible();
   expect(screen.queryByRole("button", { name: "设置" })).not.toBeInTheDocument();
   expect(screen.queryByRole("navigation", { name: "会话列表" })).not.toBeInTheDocument();
 });
@@ -658,6 +728,7 @@ it("工具行审批链按 call 关联且允许本次后保留输入区", async (
     },
   }) } as MessageEvent));
 
+  fireEvent.click(screen.getByRole("button", { name: /工作中/ }));
   expect(screen.getByRole("button", { name: /write_file.*等待授权/ })).toBeVisible();
   expect(screen.getByText("原因：超出范围")).toBeVisible();
   expect(screen.getAllByLabelText("待处理权限审批")).toHaveLength(1);
@@ -773,6 +844,8 @@ it("收起工具组和工具行后审批保持可操作但不强制展开", asyn
   }) } as MessageEvent));
 
   const groupTrigger = screen.getByRole("button", { name: /工作中/ });
+  expect(groupTrigger).toHaveAttribute("aria-expanded", "false");
+  fireEvent.click(groupTrigger);
   const toolTrigger = screen.getByRole("button", { name: /write_file.*执行中/ });
   expect(groupTrigger).toHaveAttribute("aria-expanded", "true");
   expect(toolTrigger).toHaveAttribute("aria-expanded", "false");
@@ -1662,6 +1735,7 @@ it("切回后台运行会话时恢复用户问题流式内容和工具状态", a
   fireEvent.click(screen.getByRole("button", { name: "打开会话“新对话”" }));
   expect(await screen.findByText("分析当前项目", { selector: ".user-text" })).toBeVisible();
   expect(screen.getByText("阶段结果")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: /工作中/ }));
   const completedTools = screen.getByRole("button", { name: /list_dir.*完成/ });
   expect(completedTools).toHaveAttribute("aria-expanded", "false");
   fireEvent.click(completedTools);
@@ -2374,4 +2448,35 @@ it("ignores a stale session history response after navigating elsewhere", async 
   expect(window.location.pathname).toBe("/chat/second");
   expect(screen.getByText("second history", { selector: ".user-text" })).toBeVisible();
   expect(screen.queryByText("stale first history", { selector: ".user-text" })).not.toBeInTheDocument();
+});
+
+it("失效默认路由会阻止发送", async () => {
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    if (String(input) === "/api/settings") return {
+      ok: true,
+      json: async () => ({
+        routing_required: true,
+        default_route: { connection_id: "disabled", model_id: "model-a" },
+        catalog: {},
+        connections: [{
+          id: "disabled", name: "停用连接", provider: "", base_url: "https://example.com/v1",
+          has_api_key: true, enabled: false, default_adapter: "generic_openai", revision: 1,
+          created_at: "", updated_at: "", models: [{
+            connection_id: "disabled", model_id: "model-a", display_name: "Model A",
+            context_window: 32000, max_output_tokens: 4000, supports_tools: true,
+            supports_vision: false, supports_reasoning: false, reasoning_options: [],
+            adapter: "generic_openai", metadata_source: "unknown", metadata_updated_at: null,
+            user_overrides: {}, available: true, revision: 1, discovered_at: "",
+          }],
+        }],
+      }),
+    } as Response;
+    return { ok: true, json: async () => ({ items: [], total: 0 }) } as Response;
+  }));
+  render(<App />);
+
+  fireEvent.change(await screen.findByPlaceholderText("请先在设置中配置模型"), {
+    target: { value: "这条消息不应发送" },
+  });
+  await waitFor(() => expect(screen.getByRole("button", { name: "发送" })).toBeDisabled());
 });

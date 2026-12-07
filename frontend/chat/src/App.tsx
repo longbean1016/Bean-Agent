@@ -26,6 +26,7 @@ import {
   Search,
   SendHorizontal,
   Settings,
+  SlidersHorizontal,
   Sun,
   Wrench,
   X,
@@ -37,7 +38,8 @@ import { Streamdown } from "streamdown";
 import { StickToBottom, useStickToBottomContext } from "use-stick-to-bottom";
 import type { StickToBottomContext } from "use-stick-to-bottom";
 
-import { ApiRequestError, deleteSession, deleteWorkspace, fetchMessagePage, fetchMessagesAroundPage, fetchModelSettings, fetchNotifications, fetchOlderMessages, fetchSessionModelRoute, fetchSessions, fetchTurns, fetchWorkspaces, mediaUrl, openWorkspaceDirectory, registerWorkspace, renameSession, saveSessionModelRoute, setSessionPinned, updateWorkspace, uploadAttachment } from "./api";
+import { ApiRequestError, deleteSession, deleteWorkspace, fetchMessagePage, fetchMessagesAroundPage, fetchModelSettings, fetchNotifications, fetchOlderMessages, fetchProviderConfigStatus, fetchSessionModelRoute, fetchSessions, fetchTurns, fetchWorkspaces, mediaUrl, openWorkspaceDirectory, registerWorkspace, renameSession, saveSessionModelRoute, setSessionPinned, updateWorkspace, uploadAttachment } from "./api";
+import { isSelectableModel } from "./modelAvailability";
 import { idleTurnState, initialChatState, notificationRowsToMessages, reduceChatFrame, rowsToMessages } from "./chatReducer";
 import { composeTimeline, reconcileMessages } from "./timeline";
 import { parseMemoryCitations } from "./citations";
@@ -56,7 +58,7 @@ import { extensionKindFromPath, EXTENSION_PATHS, isModelSettingsPath, MODEL_SETT
 import type { ExtensionKind } from "./chatRoute";
 import { groupMessagesIntoNavigationTurns, TurnNavigator, turnsFromMessages } from "./TurnNavigator";
 import { BeanWebSocketClient } from "./websocketClient";
-import { reasoningOptionsForModel, reasoningStatusForModel } from "./reasoning";
+import { normalizeReasoningEffortForModel, reasoningEffortLabel, reasoningOptionsForModel } from "./reasoning";
 
 const SESSION_STORAGE_KEY = "beanagent.session_id";
 const THEME_STORAGE_KEY = "beanagent.theme";
@@ -344,7 +346,7 @@ export function App() {
   const refreshModelSettings = useCallback(async () => {
     const loaded = await fetchModelSettings();
     setModelSettings(loaded);
-    setSelectedModelRoute((current) => current ?? loaded.default_route);
+    setSelectedModelRoute((current) => normalizeModelRoute(current ?? loaded.default_route, loaded.connections));
     return loaded;
   }, []);
 
@@ -353,19 +355,61 @@ export function App() {
   }, [refreshModelSettings]);
 
   useEffect(() => {
+    let cancelled = false;
+    let inFlight = false;
+    const check = async () => {
+      if (inFlight) return;
+      inFlight = true;
+      try {
+        const status = await fetchProviderConfigStatus();
+        if (
+          !cancelled
+          && status
+          && (
+            status.revision !== (modelSettings.provider_config_sync?.revision ?? 0)
+            || (status.error ?? null) !== (modelSettings.provider_config_sync?.error ?? null)
+          )
+        ) {
+          await refreshModelSettings();
+        }
+      } catch {
+        // 后台检查失败不打断对话，下一次轮询会继续重试。
+      } finally {
+        inFlight = false;
+      }
+    };
+    const timer = window.setInterval(() => { void check(); }, 30_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [modelSettings.provider_config_sync?.revision, refreshModelSettings]);
+
+  useEffect(() => {
     if (!chat.sessionId || !modelSettings.routing_required) return;
     void fetchSessionModelRoute(chat.sessionId)
-      .then((route) => setSelectedModelRoute(route ?? modelSettings.default_route))
+      .then((route) => setSelectedModelRoute(normalizeModelRoute(route ?? modelSettings.default_route, modelSettings.connections)))
       .catch((error) => dispatch(errorFrame(error)));
-  }, [chat.sessionId, modelSettings.default_route, modelSettings.routing_required]);
+  }, [chat.sessionId, modelSettings.connections, modelSettings.default_route, modelSettings.routing_required]);
 
-  const selectModelRoute = useCallback((route: ModelRoute) => {
-    setSelectedModelRoute(route);
+  const selectModelRoute = useCallback(async (route: ModelRoute) => {
+    const normalizedRoute = normalizeModelRoute(route, modelSettings.connections);
+    if (!normalizedRoute) {
+      const error = new Error("所选模型或连接当前不可用");
+      dispatch(errorFrame(error));
+      throw error;
+    }
+    setSelectedModelRoute(normalizedRoute);
     if (chat.sessionId) dispatch({ type: "context.usage.reset", session_id: chat.sessionId });
     if (chat.sessionId && modelSettings.routing_required) {
-      void saveSessionModelRoute(chat.sessionId, route).catch((error) => dispatch(errorFrame(error)));
+      try {
+        await saveSessionModelRoute(chat.sessionId, normalizedRoute);
+      } catch (error) {
+        dispatch(errorFrame(error));
+        throw error;
+      }
     }
-  }, [chat.sessionId, modelSettings.routing_required]);
+  }, [chat.sessionId, modelSettings.connections, modelSettings.routing_required]);
 
   useEffect(() => {
     if (initialPage === "chat" && !initialRouteSession && initialSession) {
@@ -1859,7 +1903,7 @@ export const MessageView = memo(function MessageView({ message, navigationTurnId
       <div className="message-body">
         {isUser ? <div className="message-label user-message-label">你</div> : null}
         {!isUser && message.status === "error" && message.modelRoute ? (
-          <div className="message-model-route" title={`适配器：${message.modelRoute.adapter || "unknown"}`}>
+          <div className="message-model-route" title="当前模型请求配置">
             <PlugZap size={13} aria-hidden="true" />
             <span>{message.modelRoute.connection_name || message.modelRoute.connection_id} / {message.modelRoute.model_display_name || message.modelRoute.model_id}</span>
           </div>
@@ -2415,15 +2459,27 @@ function SessionUsageStats({ usage }: { usage?: SessionUsage }) {
   );
 }
 
+function normalizeModelRoute(route: ModelRoute | null, connections: ModelConnection[]): ModelRoute | null {
+  if (!route) return null;
+  const connection = connections.find((item) => item.id === route.connection_id);
+  if (!connection?.enabled) return null;
+  const profile = connection.models.find((model) => model.model_id === route.model_id);
+  if (!profile || !isSelectableModel(profile)) return null;
+  const reasoningEffort = normalizeReasoningEffortForModel(profile, route.reasoning_effort);
+  return reasoningEffort === (route.reasoning_effort ?? null)
+    ? route
+    : { ...route, reasoning_effort: reasoningEffort };
+}
+
 function ModelRouteControl(props: {
   connections: ModelConnection[];
   route: ModelRoute | null;
   profile?: ModelProfile;
   disabled: boolean;
-  onChange: (route: ModelRoute) => void;
+  onChange: (route: ModelRoute) => void | Promise<void>;
 }) {
   const [open, setOpen] = useState(false);
-  const [view, setView] = useState<"overview" | "models" | "reasoning">("overview");
+  const [view, setView] = useState<"models" | "reasoning">("models");
   const [query, setQuery] = useState("");
   const rootRef = useRef<HTMLDivElement>(null);
   const enabled = useMemo(
@@ -2432,15 +2488,17 @@ function ModelRouteControl(props: {
   );
   const available = useMemo(() => enabled.map((connection) => ({
     connection,
-    models: connection.models.filter((model) => model.available),
+    models: connection.models.filter(isSelectableModel),
   })).filter((group) => group.models.length), [enabled]);
   const currentProfile = props.profile ?? available
     .find((group) => group.connection.id === props.route?.connection_id)
     ?.models.find((model) => model.model_id === props.route?.model_id);
-  const efforts = currentProfile?.supports_reasoning ? reasoningOptionsForModel(currentProfile) : [];
-  const selectedEffort = efforts.includes(props.route?.reasoning_effort ?? "")
-    ? props.route?.reasoning_effort ?? ""
-    : "";
+  const efforts = currentProfile ? reasoningOptionsForModel(currentProfile) : [];
+  const selectedEffort = normalizeReasoningEffortForModel(
+    currentProfile ?? { supports_reasoning: false, reasoning_options: [] },
+    props.route?.reasoning_effort,
+  ) ?? "";
+  const selectedEffortLabel = reasoningEffortLabel(selectedEffort);
   const normalizedQuery = query.trim().toLocaleLowerCase();
   const filtered = available.map((group) => ({
     ...group,
@@ -2458,7 +2516,7 @@ function ModelRouteControl(props: {
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
-        if (view !== "overview") setView("overview");
+        if (view === "reasoning") setView("models");
         else setOpen(false);
       }
     };
@@ -2473,50 +2531,57 @@ function ModelRouteControl(props: {
   useEffect(() => {
     if (!props.disabled) return;
     setOpen(false);
-    setView("overview");
+    setView("models");
   }, [props.disabled]);
 
   if (!available.length) return null;
   const modelLabel = currentProfile?.display_name ?? props.route?.model_id ?? "选择模型";
   const close = () => {
     setOpen(false);
-    setView("overview");
+    setView("models");
     setQuery("");
   };
-  const openView = (next: "models" | "reasoning") => {
-    setQuery("");
-    setView(next);
+  const commitRoute = (route: ModelRoute) => {
+    // 路由持久化失败由上层展示；这里吞掉拒绝，避免 UI 事件产生未处理 Promise。
+    void Promise.resolve(props.onChange(route)).catch(() => undefined);
   };
-
   return <div className={`model-route-control${open ? " open" : ""}`} ref={rootRef}>
     <button
       type="button"
       className="model-route-trigger"
-      aria-label={`模型与推理：${modelLabel}${selectedEffort ? ` ${selectedEffort}` : ""}`}
+      aria-label={`模型与推理：${modelLabel}${efforts.length ? ` ${selectedEffortLabel}` : ""}`}
       aria-expanded={open}
       disabled={props.disabled}
       onClick={() => {
-        setOpen((current) => !current);
-        setView("overview");
-        setQuery("");
+        setOpen((current) => {
+          if (!current) {
+            setView("models");
+            setQuery("");
+          }
+          return !current;
+        });
       }}
     >
       <strong>{modelLabel}</strong>
-      {currentProfile?.supports_reasoning ? <span>{selectedEffort || reasoningStatusForModel(currentProfile)}</span> : null}
+      {efforts.length ? <span>{selectedEffortLabel}</span> : null}
       <ChevronDown size={17} aria-hidden="true" />
     </button>
     {open ? <div className="model-route-popover" role="menu" aria-label="模型与推理设置">
-      {view === "overview" ? <div className="model-route-overview">
-        <button type="button" role="menuitem" aria-label={`选择模型，当前 ${modelLabel}`} onClick={() => openView("models")}>
-          <strong>模型</strong><span>{modelLabel}</span><ChevronRight size={18} aria-hidden="true" />
-        </button>
-        {efforts.length ? <button type="button" role="menuitem" aria-label={`选择推理等级，当前 ${selectedEffort || "未选择"}`} onClick={() => openView("reasoning")}>
-          <strong>推理等级</strong><span>{selectedEffort || "未选择"}</span><ChevronRight size={18} aria-hidden="true" />
-        </button> : null}
-      </div> : null}
       {view === "models" ? <div className="model-route-subview">
-        <header><button type="button" className="icon-button" aria-label="返回模型与推理设置" onClick={() => setView("overview")}><ChevronLeft size={18} /></button><strong>选择模型</strong></header>
-        <label className="model-route-search"><Search size={15} aria-hidden="true" /><span className="sr-only">搜索模型</span><input autoFocus type="search" placeholder="搜索模型" value={query} onChange={(event) => setQuery(event.target.value)} /></label>
+        <header className="model-route-panel-header">
+          <div><strong>选择模型</strong><small>{available.reduce((count, group) => count + group.models.length, 0)} 个可用模型</small></div>
+          <button type="button" className="icon-button" aria-label="关闭模型选择" onClick={close}><X size={18} /></button>
+        </header>
+        {efforts.length ? <button
+          type="button"
+          className="model-route-reasoning-shortcut"
+          aria-label={`选择推理等级，当前 ${selectedEffortLabel}`}
+          onClick={() => setView("reasoning")}
+        >
+          <span><SlidersHorizontal size={16} aria-hidden="true" /><strong>思考强度</strong></span>
+          <span>{selectedEffortLabel}<ChevronRight size={17} aria-hidden="true" /></span>
+        </button> : null}
+        <label className="model-route-search"><Search size={17} aria-hidden="true" /><span className="sr-only">搜索模型</span><input autoFocus type="search" placeholder="搜索模型" value={query} onChange={(event) => setQuery(event.target.value)} /></label>
         <div className="model-route-options">
           {filtered.map(({ connection, models }) => <section key={connection.id}>
             <h3>{connection.name}</h3>
@@ -2529,9 +2594,11 @@ function ModelRouteControl(props: {
                 aria-pressed={selected}
                 key={model.model_id}
                 onClick={() => {
-                  const keepEffort = reasoningOptionsForModel(model).includes(props.route?.reasoning_effort ?? "")
-                    ? props.route?.reasoning_effort : null;
-                  props.onChange({ connection_id: connection.id, model_id: model.model_id, reasoning_effort: keepEffort });
+                  const keepEffort = normalizeReasoningEffortForModel(
+                    model,
+                    props.route?.reasoning_effort,
+                  );
+                  commitRoute({ connection_id: connection.id, model_id: model.model_id, reasoning_effort: keepEffort });
                   close();
                 }}
               ><span><strong>{model.display_name}</strong><small>{model.model_id}</small></span><small>{model.context_window ? formatTokenCount(model.context_window) : "--"}</small>{selected ? <Check size={15} aria-hidden="true" /> : null}</button>;
@@ -2541,18 +2608,26 @@ function ModelRouteControl(props: {
         </div>
       </div> : null}
       {view === "reasoning" ? <div className="model-route-subview">
-        <header><button type="button" className="icon-button" aria-label="返回模型与推理设置" onClick={() => setView("overview")}><ChevronLeft size={18} /></button><strong>选择推理等级</strong></header>
+        <header className="model-route-panel-header">
+          <div className="model-route-back-title"><button type="button" className="icon-button" aria-label="返回模型列表" onClick={() => setView("models")}><ChevronLeft size={18} /></button><div><strong>思考强度</strong><small>{modelLabel}</small></div></div>
+          <button type="button" className="icon-button" aria-label="关闭模型选择" onClick={close}><X size={18} /></button>
+        </header>
+        {efforts.includes("enabled") && !efforts.some((effort) => !["none", "enabled"].includes(effort)) ? <p className="model-route-reasoning-hint">该模型只提供思考开关。选择“开启”会显式发送 thinking 参数。</p> : null}
         <div className="model-route-options reasoning-options">
-          {efforts.map((effort) => <button
-            type="button"
-            className={selectedEffort === effort ? "selected" : ""}
-            aria-pressed={selectedEffort === effort}
-            key={effort}
-            onClick={() => {
-              if (props.route) props.onChange({ ...props.route, reasoning_effort: effort });
-              close();
-            }}
-          ><span><strong>{effort}</strong></span>{selectedEffort === effort ? <Check size={15} aria-hidden="true" /> : null}</button>)}
+          {([null, ...efforts] as Array<string | null>).map((effort) => {
+            const selected = effort === null ? !selectedEffort : selectedEffort === effort;
+            const label = reasoningEffortLabel(effort);
+            return <button
+              type="button"
+              className={selected ? "selected" : ""}
+              aria-pressed={selected}
+              key={effort ?? "model-default"}
+              onClick={() => {
+                if (props.route) commitRoute({ ...props.route, reasoning_effort: effort });
+                close();
+              }}
+            ><span><strong>{label}</strong></span>{selected ? <Check size={15} aria-hidden="true" /> : null}</button>;
+          })}
         </div>
       </div> : null}
     </div> : null}

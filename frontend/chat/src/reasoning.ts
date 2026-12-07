@@ -2,12 +2,51 @@ export const REASONING_CHOICES = [
   "none", "enabled", "minimal", "low", "medium", "high", "xhigh", "max",
 ] as const;
 
-export function reasoningOptionsForModel(model: {
+// 空值表示由模型决定默认档位，不能在前端合成具体强度，避免改变 Provider 默认行为。
+export function reasoningEffortLabel(value: string | null | undefined): string {
+  switch (value) {
+    case null:
+    case undefined:
+    case "":
+      return "模型默认";
+    case "none":
+      return "关闭";
+    case "enabled":
+      return "开启";
+    case "minimal":
+      return "极低";
+    case "low":
+      return "低";
+    case "medium":
+      return "中";
+    case "high":
+      return "高";
+    case "xhigh":
+      return "极高";
+    case "max":
+      return "最高";
+    default:
+      return value;
+  }
+}
+
+export interface ReasoningCapableModel {
+  supports_reasoning?: boolean | null;
   reasoning_options: string[];
-  capabilities_json?: { reasoning?: { native?: string[] } };
-}): string[] {
-  const native = model.capabilities_json?.reasoning?.native;
-  return native?.length ? native : model.reasoning_options;
+}
+
+export function reasoningOptionsForModel(model: ReasoningCapableModel): string[] {
+  // 后端只接受明确支持推理且出现在 reasoning_options 中的档位，前端不能从目录提示另造可选值。
+  if (model.supports_reasoning !== true) return [];
+  return [...new Set(model.reasoning_options)];
+}
+export function normalizeReasoningEffortForModel(
+  model: ReasoningCapableModel,
+  requested: string | null | undefined,
+): string | null {
+  const value = String(requested ?? "").trim();
+  if (!value) return null;
+  return reasoningOptionsForModel(model).includes(value) ? value : null;
 }
 
 export function reasoningStatusForModel(model: {

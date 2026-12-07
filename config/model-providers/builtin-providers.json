@@ -1,0 +1,2576 @@
+{
+  "schema_version": 1,
+  "revision": 4,
+  "model_rules": [
+    {
+      "match": ".*",
+      "context_window": 1000000,
+      "max_output_tokens": 128000,
+      "supports_tools": true,
+      "supports_vision": false,
+      "supports_reasoning": true,
+      "reasoning_options": [
+        "none",
+        "enabled"
+      ]
+    },
+    {
+      "match": ".*glm-5.*",
+      "context_window": 200000,
+      "max_output_tokens": 64000,
+      "supports_vision": false,
+      "supports_reasoning": true,
+      "reasoning_options": [
+        "none",
+        "enabled"
+      ]
+    },
+    {
+      "match": ".*GLM-5\\.2.*",
+      "context_window": 1000000,
+      "max_output_tokens": 128000,
+      "supports_vision": false,
+      "supports_reasoning": true,
+      "reasoning_options": [
+        "none",
+        "high",
+        "max"
+      ]
+    },
+    {
+      "match": ".*GLM-5-Turbo.*",
+      "context_window": 200000,
+      "max_output_tokens": 64000,
+      "supports_vision": false,
+      "supports_reasoning": true,
+      "reasoning_options": [
+        "none",
+        "enabled"
+      ]
+    },
+    {
+      "match": ".*glm-5\\.3.*",
+      "context_window": 1000000,
+      "max_output_tokens": 128000,
+      "supports_vision": false,
+      "supports_reasoning": true,
+      "reasoning_options": [
+        "low",
+        "high",
+        "max"
+      ]
+    },
+    {
+      "match": ".*glm-5\\.3-flash.*",
+      "supports_vision": true
+    },
+    {
+      "match": ".*glm-5\\.1.*",
+      "context_window": 200000,
+      "max_output_tokens": 64000,
+      "supports_vision": false,
+      "supports_reasoning": true,
+      "reasoning_options": [
+        "none",
+        "enabled"
+      ]
+    },
+    {
+      "match": ".*glm-5\\.1-highspeed.*",
+      "context_window": 200000,
+      "max_output_tokens": 64000,
+      "supports_vision": false,
+      "supports_reasoning": true,
+      "reasoning_options": [
+        "none",
+        "enabled"
+      ]
+    },
+    {
+      "match": ".*glm-5v-turbo.*",
+      "context_window": 200000,
+      "max_output_tokens": 131072,
+      "supports_vision": true,
+      "supports_reasoning": true,
+      "reasoning_options": [
+        "none",
+        "enabled"
+      ]
+    },
+    {
+      "match": ".*glm-4\\.7.*",
+      "context_window": 200000,
+      "max_output_tokens": 131072,
+      "supports_vision": false,
+      "supports_reasoning": true,
+      "reasoning_options": [
+        "none",
+        "enabled"
+      ]
+    },
+    {
+      "match": ".*glm-4\\.7-flash.*",
+      "context_window": 200000,
+      "max_output_tokens": 131072,
+      "supports_vision": false,
+      "supports_reasoning": true,
+      "reasoning_options": [
+        "none",
+        "enabled"
+      ]
+    },
+    {
+      "match": ".*glm-4\\.7-flashx.*",
+      "context_window": 200000,
+      "max_output_tokens": 131072,
+      "supports_vision": false,
+      "supports_reasoning": true,
+      "reasoning_options": [
+        "none",
+        "enabled"
+      ]
+    },
+    {
+      "match": ".*glm-4\\.6.*",
+      "context_window": 200000,
+      "max_output_tokens": 131072,
+      "supports_vision": false,
+      "supports_reasoning": true,
+      "reasoning_options": [
+        "none",
+        "enabled"
+      ]
+    },
+    {
+      "match": ".*glm-4\\.5.*",
+      "context_window": 131072,
+      "max_output_tokens": 98304,
+      "supports_vision": false,
+      "supports_reasoning": true,
+      "reasoning_options": [
+        "none",
+        "enabled"
+      ]
+    },
+    {
+      "match": ".*glm-4\\.5-air.*",
+      "context_window": 131072,
+      "max_output_tokens": 98304,
+      "supports_vision": false,
+      "supports_reasoning": true,
+      "reasoning_options": [
+        "none",
+        "enabled"
+      ]
+    },
+    {
+      "match": ".*glm-4\\.6v.*",
+      "context_window": 131072,
+      "max_output_tokens": 32768,
+      "supports_vision": true
+    },
+    {
+      "match": ".*glm-4\\.6v-flash.*",
+      "context_window": 131072,
+      "max_output_tokens": 32768,
+      "supports_vision": true
+    },
+    {
+      "match": ".*glm-4\\.6v-flashx.*",
+      "context_window": 131072,
+      "max_output_tokens": 32768,
+      "supports_vision": true
+    },
+    {
+      "match": ".*glm-4\\.1v-thinking-flash.*",
+      "context_window": 65536,
+      "max_output_tokens": 32768,
+      "supports_vision": true
+    },
+    {
+      "match": ".*glm-4\\.1v-thinking-flashx.*",
+      "context_window": 65536,
+      "max_output_tokens": 32768,
+      "supports_vision": true
+    },
+    {
+      "match": ".*glm-4-flashx-250414.*",
+      "context_window": 131072,
+      "max_output_tokens": 16384,
+      "supports_vision": false
+    },
+    {
+      "match": ".*glm-4-flash-250414.*",
+      "context_window": 131072,
+      "max_output_tokens": 16384,
+      "supports_vision": false
+    },
+    {
+      "match": ".*glm-4v-flash.*",
+      "context_window": 16384,
+      "max_output_tokens": 1024,
+      "supports_vision": true
+    },
+    {
+      "match": ".*codegeex-4.*",
+      "context_window": 131072,
+      "max_output_tokens": 32768,
+      "supports_vision": false
+    },
+    {
+      "match": ".*charglm-4.*",
+      "context_window": 8192,
+      "max_output_tokens": 4096,
+      "supports_vision": false
+    },
+    {
+      "match": ".*emohaa.*",
+      "context_window": 8192,
+      "max_output_tokens": 4096,
+      "supports_vision": false
+    },
+    {
+      "match": ".*gpt-5\\.6.*",
+      "context_window": 1050000,
+      "supports_vision": true,
+      "supports_reasoning": true,
+      "reasoning_options": [
+        "none",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "request_profile": "openai_reasoning"
+    },
+    {
+      "match": ".*gpt-5\\.3-codex.*",
+      "context_window": 400000,
+      "supports_vision": true,
+      "supports_reasoning": true,
+      "reasoning_options": [
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ],
+      "request_profile": "openai_reasoning"
+    },
+    {
+      "match": ".*gpt-6-astra.*",
+      "context_window": 1050000,
+      "supports_vision": true,
+      "supports_reasoning": true,
+      "reasoning_options": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "request_profile": "openai_reasoning"
+    },
+    {
+      "match": ".*gpt-5\\.4.*",
+      "context_window": 1050000,
+      "supports_vision": true,
+      "supports_reasoning": true,
+      "reasoning_options": [
+        "none",
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ],
+      "request_profile": "openai_reasoning"
+    },
+    {
+      "match": ".*gpt-5\\.4-pro.*",
+      "context_window": 1050000,
+      "supports_vision": true,
+      "supports_reasoning": true,
+      "reasoning_options": [
+        "medium",
+        "high",
+        "xhigh"
+      ],
+      "request_profile": "openai_reasoning"
+    },
+    {
+      "match": ".*gpt-5\\.4-mini.*",
+      "context_window": 400000,
+      "supports_vision": true,
+      "supports_reasoning": true,
+      "reasoning_options": [
+        "none",
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ],
+      "request_profile": "openai_reasoning"
+    },
+    {
+      "match": ".*gpt-5\\.4-nano.*",
+      "context_window": 400000,
+      "supports_vision": true,
+      "supports_reasoning": true,
+      "reasoning_options": [
+        "none",
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ],
+      "request_profile": "openai_reasoning"
+    },
+    {
+      "match": ".*claude-(?:fable|opus|sonnet)-5.*",
+      "supports_vision": true,
+      "supports_reasoning": true,
+      "reasoning_options": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ]
+    },
+    {
+      "match": ".*claude-haiku-4[.-]5.*",
+      "context_window": 200000,
+      "max_output_tokens": 64000,
+      "supports_vision": true
+    },
+    {
+      "match": ".*claude-(?:fable|mythos)-5[.-]1.*",
+      "supports_vision": true,
+      "supports_reasoning": true,
+      "reasoning_options": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ]
+    },
+    {
+      "match": ".*grok-4\\.6.*",
+      "context_window": 500000,
+      "supports_vision": true,
+      "supports_reasoning": true,
+      "reasoning_options": [
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ]
+    },
+    {
+      "match": ".*grok-build-0\\.1.*",
+      "context_window": 256000,
+      "supports_vision": true
+    },
+    {
+      "match": ".*grok-4\\.3.*",
+      "supports_vision": true
+    },
+    {
+      "match": ".*kimi-k3.*",
+      "context_window": 1048576,
+      "max_output_tokens": 131072,
+      "supports_vision": true,
+      "supports_reasoning": true,
+      "reasoning_options": [
+        "low",
+        "high",
+        "max"
+      ]
+    },
+    {
+      "match": ".*k3.*",
+      "context_window": 1048576,
+      "max_output_tokens": 131072,
+      "supports_vision": true,
+      "supports_reasoning": true,
+      "reasoning_options": [
+        "low",
+        "high",
+        "max"
+      ]
+    },
+    {
+      "match": ".*k3-256k.*",
+      "context_window": 262144,
+      "max_output_tokens": 131072,
+      "supports_vision": true,
+      "supports_reasoning": true,
+      "reasoning_options": [
+        "low",
+        "high",
+        "max"
+      ]
+    },
+    {
+      "match": ".*kimi-k2\\.7-code.*",
+      "context_window": 262144,
+      "max_output_tokens": 98304,
+      "supports_vision": true,
+      "supports_reasoning": true,
+      "reasoning_options": [
+        "enabled"
+      ]
+    },
+    {
+      "match": ".*kimi-k2\\.6.*",
+      "context_window": 262144,
+      "max_output_tokens": 98304,
+      "supports_vision": true,
+      "supports_reasoning": true,
+      "reasoning_options": [
+        "none",
+        "enabled"
+      ]
+    },
+    {
+      "match": ".*kimi-k2\\.5.*",
+      "context_window": 262144,
+      "max_output_tokens": 98304,
+      "supports_vision": true,
+      "supports_reasoning": true,
+      "reasoning_options": [
+        "none",
+        "enabled"
+      ]
+    },
+    {
+      "match": ".*moonshot-v1-8k.*",
+      "context_window": 8192,
+      "max_output_tokens": 32000,
+      "supports_vision": false
+    },
+    {
+      "match": ".*moonshot-v1-32k.*",
+      "context_window": 32768,
+      "max_output_tokens": 32000,
+      "supports_vision": false
+    },
+    {
+      "match": ".*moonshot-v1-128k.*",
+      "context_window": 131072,
+      "max_output_tokens": 32000,
+      "supports_vision": false
+    },
+    {
+      "match": ".*moonshot-v1-8k-vision-preview.*",
+      "context_window": 8192,
+      "max_output_tokens": 32000,
+      "supports_vision": true
+    },
+    {
+      "match": ".*moonshot-v1-32k-vision-preview.*",
+      "context_window": 32768,
+      "max_output_tokens": 32000,
+      "supports_vision": true
+    },
+    {
+      "match": ".*moonshot-v1-128k-vision-preview.*",
+      "context_window": 131072,
+      "max_output_tokens": 32000,
+      "supports_vision": true
+    },
+    {
+      "match": ".*MiniMax-M3.*",
+      "max_output_tokens": 32000,
+      "supports_vision": true
+    },
+    {
+      "match": ".*MiniMax-M2.*",
+      "context_window": 204800,
+      "max_output_tokens": 131072,
+      "supports_vision": false
+    },
+    {
+      "match": ".*MiniMax-M2\\.7.*",
+      "context_window": 204800,
+      "max_output_tokens": 32000,
+      "supports_vision": false
+    },
+    {
+      "match": ".*MiniMax-M2\\.7-highspeed.*",
+      "context_window": 204800,
+      "max_output_tokens": 32000,
+      "supports_vision": false
+    },
+    {
+      "match": ".*MiniMax-M2\\.5.*",
+      "context_window": 204800,
+      "max_output_tokens": 32000,
+      "supports_vision": false
+    },
+    {
+      "match": ".*MiniMax-M2\\.5-highspeed.*",
+      "context_window": 204800,
+      "max_output_tokens": 32000,
+      "supports_vision": false
+    },
+    {
+      "match": ".*MiniMax-M2\\.1.*",
+      "context_window": 204800,
+      "max_output_tokens": 32000,
+      "supports_vision": false
+    },
+    {
+      "match": ".*MiniMax-M2\\.1-highspeed.*",
+      "context_window": 204800,
+      "max_output_tokens": 32000,
+      "supports_vision": false
+    },
+    {
+      "match": ".*deepseek-v4-flash.*",
+      "max_output_tokens": 384000,
+      "supports_vision": false,
+      "supports_reasoning": true,
+      "reasoning_options": [
+        "none",
+        "low",
+        "high",
+        "max"
+      ],
+      "request_profile": "deepseek_reasoning",
+      "wire_api": "chat_completions"
+    },
+    {
+      "match": ".*deepseek-v4-pro.*",
+      "max_output_tokens": 384000,
+      "supports_vision": false,
+      "supports_reasoning": true,
+      "reasoning_options": [
+        "none",
+        "low",
+        "high",
+        "max"
+      ],
+      "request_profile": "deepseek_reasoning",
+      "wire_api": "chat_completions"
+    },
+    {
+      "match": ".*deepseek-flash.*",
+      "max_output_tokens": 384000,
+      "supports_vision": true,
+      "supports_reasoning": true,
+      "reasoning_options": [
+        "none",
+        "low",
+        "high",
+        "max"
+      ],
+      "request_profile": "deepseek_reasoning",
+      "wire_api": "chat_completions"
+    },
+    {
+      "match": ".*deepseek-v4[.-]1-flash.*",
+      "max_output_tokens": 384000,
+      "supports_vision": true,
+      "supports_reasoning": true,
+      "reasoning_options": [
+        "none",
+        "low",
+        "high",
+        "max"
+      ],
+      "request_profile": "deepseek_reasoning",
+      "wire_api": "chat_completions"
+    },
+    {
+      "match": ".*qwen3\\.8-(?:max|flash).*",
+      "max_output_tokens": 131072,
+      "supports_vision": true,
+      "supports_reasoning": true,
+      "reasoning_options": [
+        "low",
+        "medium",
+        "xhigh"
+      ],
+      "request_profile": "qwen_thinking",
+      "wire_api": "chat_completions"
+    },
+    {
+      "match": ".*qwen3\\.5-plus.*",
+      "max_output_tokens": 65536,
+      "supports_vision": true,
+      "supports_reasoning": true,
+      "reasoning_options": [
+        "none",
+        "enabled"
+      ],
+      "request_profile": "qwen_thinking",
+      "wire_api": "chat_completions"
+    },
+    {
+      "match": ".*qwen3\\.5-flash.*",
+      "max_output_tokens": 65536,
+      "supports_vision": true,
+      "supports_reasoning": true,
+      "reasoning_options": [
+        "none",
+        "enabled"
+      ],
+      "request_profile": "qwen_thinking",
+      "wire_api": "chat_completions"
+    },
+    {
+      "match": ".*qwen3-max.*",
+      "context_window": 262144,
+      "max_output_tokens": 65536,
+      "supports_vision": false,
+      "request_profile": "qwen_thinking",
+      "wire_api": "chat_completions"
+    },
+    {
+      "match": ".*qwen-plus.*",
+      "max_output_tokens": 32768,
+      "supports_vision": false,
+      "supports_reasoning": true,
+      "reasoning_options": [
+        "none",
+        "enabled"
+      ],
+      "request_profile": "qwen_thinking",
+      "wire_api": "chat_completions"
+    },
+    {
+      "match": ".*qwen-flash.*",
+      "max_output_tokens": 32768,
+      "supports_vision": false,
+      "supports_reasoning": true,
+      "reasoning_options": [
+        "none",
+        "enabled"
+      ],
+      "request_profile": "qwen_thinking",
+      "wire_api": "chat_completions"
+    },
+    {
+      "match": ".*qwen3-vl-plus.*",
+      "context_window": 262144,
+      "max_output_tokens": 32768,
+      "supports_vision": true,
+      "supports_reasoning": true,
+      "reasoning_options": [
+        "none",
+        "enabled"
+      ],
+      "request_profile": "qwen_thinking",
+      "wire_api": "chat_completions"
+    },
+    {
+      "match": ".*qwen3\\.7-max.*",
+      "max_output_tokens": 131072,
+      "supports_vision": false,
+      "supports_reasoning": true,
+      "reasoning_options": [
+        "none",
+        "enabled"
+      ],
+      "request_profile": "qwen_thinking",
+      "wire_api": "chat_completions"
+    },
+    {
+      "match": ".*qwen3\\.7-plus.*",
+      "max_output_tokens": 131072,
+      "supports_vision": true,
+      "supports_reasoning": true,
+      "reasoning_options": [
+        "none",
+        "enabled"
+      ],
+      "request_profile": "qwen_thinking",
+      "wire_api": "chat_completions"
+    },
+    {
+      "match": ".*qwen3\\.7-flash.*",
+      "max_output_tokens": 131072,
+      "supports_vision": true,
+      "supports_reasoning": true,
+      "reasoning_options": [
+        "none",
+        "enabled"
+      ],
+      "request_profile": "qwen_thinking",
+      "wire_api": "chat_completions"
+    },
+    {
+      "match": ".*qwen3\\.6-plus.*",
+      "max_output_tokens": 65536,
+      "supports_vision": true,
+      "supports_reasoning": true,
+      "reasoning_options": [
+        "none",
+        "enabled"
+      ],
+      "request_profile": "qwen_thinking",
+      "wire_api": "chat_completions"
+    },
+    {
+      "match": ".*qwen3\\.6-flash.*",
+      "max_output_tokens": 65536,
+      "supports_vision": true,
+      "supports_reasoning": true,
+      "reasoning_options": [
+        "none",
+        "enabled"
+      ],
+      "request_profile": "qwen_thinking",
+      "wire_api": "chat_completions"
+    },
+    {
+      "match": ".*qwen3\\.7-max-2026-06-08.*",
+      "supports_vision": true,
+      "request_profile": "qwen_thinking",
+      "wire_api": "chat_completions"
+    },
+    {
+      "match": ".*qwen3\\.8-omni-flash.*",
+      "context_window": 65536,
+      "max_output_tokens": 16384,
+      "supports_vision": true,
+      "supports_reasoning": true,
+      "reasoning_options": [
+        "none",
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "request_profile": "qwen_thinking",
+      "wire_api": "chat_completions"
+    },
+    {
+      "match": ".*mimo-v2\\.6-(?:pro|flash).*",
+      "context_window": 1000000,
+      "max_output_tokens": 131072,
+      "supports_vision": true,
+      "supports_reasoning": true,
+      "reasoning_options": [
+        "none",
+        "enabled"
+      ]
+    },
+    {
+      "match": ".*mimo-v2\\.5.*",
+      "max_output_tokens": 131072,
+      "supports_vision": true,
+      "supports_reasoning": true,
+      "reasoning_options": [
+        "none",
+        "enabled"
+      ]
+    },
+    {
+      "match": ".*mimo-v2\\.5-pro.*",
+      "max_output_tokens": 131072,
+      "supports_vision": false,
+      "supports_reasoning": true,
+      "reasoning_options": [
+        "none",
+        "enabled"
+      ]
+    },
+    {
+      "match": ".*mimo-v2-pro.*",
+      "max_output_tokens": 131072,
+      "supports_vision": false
+    },
+    {
+      "match": ".*mimo-v2-omni.*",
+      "context_window": 262144,
+      "max_output_tokens": 131072,
+      "supports_vision": true
+    },
+    {
+      "match": ".*mimo-v2-flash.*",
+      "context_window": 262144,
+      "max_output_tokens": 65536,
+      "supports_vision": false,
+      "supports_reasoning": true,
+      "reasoning_options": [
+        "none",
+        "enabled"
+      ]
+    }
+  ],
+  "templates": [
+    {
+      "template_id": "deepseek",
+      "name": "DeepSeek",
+      "provider": "deepseek",
+      "base_url": "https://api.deepseek.com/v1",
+      "default_adapter": "deepseek",
+      "wire_api": "chat_completions",
+      "description": "DeepSeek 官方 Chat Completions 接入",
+      "models": [
+        {
+          "model_id": "deepseek-flash",
+          "display_name": "DeepSeek V4.1 Flash",
+          "enabled": true,
+          "aliases": [
+            "deepseek-v4.1-flash"
+          ]
+        },
+        {
+          "model_id": "deepseek-v4-pro",
+          "display_name": "deepseek-v4-pro",
+          "enabled": true
+        }
+      ]
+    },
+    {
+      "template_id": "qwen-alibaba-model-studio-cn",
+      "name": "阿里云百炼（中国）",
+      "provider": "qwen",
+      "base_url": "https://dashscope.aliyuncs.com/apps/anthropic",
+      "default_adapter": "generic_openai",
+      "wire_api": "anthropic_messages",
+      "description": "阿里云百炼（中国） 模型接入",
+      "models": [
+        {
+          "model_id": "qwen3.8-max",
+          "display_name": "qwen3.8-max",
+          "enabled": true
+        },
+        {
+          "model_id": "qwen3.8-flash",
+          "display_name": "qwen3.8-flash",
+          "enabled": true
+        },
+        {
+          "model_id": "qwen3.7-max",
+          "display_name": "qwen3.7-max",
+          "enabled": true
+        },
+        {
+          "model_id": "qwen3.7-plus",
+          "display_name": "qwen3.7-plus",
+          "enabled": true
+        },
+        {
+          "model_id": "qwen3.7-flash",
+          "display_name": "qwen3.7-flash",
+          "enabled": true
+        },
+        {
+          "model_id": "qwen3.6-plus",
+          "display_name": "qwen3.6-plus",
+          "enabled": true
+        },
+        {
+          "model_id": "qwen3.6-flash",
+          "display_name": "qwen3.6-flash",
+          "enabled": true
+        },
+        {
+          "model_id": "qwen3.5-plus",
+          "display_name": "qwen3.5-plus",
+          "enabled": true
+        },
+        {
+          "model_id": "qwen3.5-flash",
+          "display_name": "qwen3.5-flash",
+          "enabled": true
+        },
+        {
+          "model_id": "qwen3-max",
+          "display_name": "qwen3-max",
+          "enabled": true
+        },
+        {
+          "model_id": "qwen-plus",
+          "display_name": "qwen-plus",
+          "enabled": true
+        },
+        {
+          "model_id": "qwen-flash",
+          "display_name": "qwen-flash",
+          "enabled": true
+        },
+        {
+          "model_id": "qwen3-vl-plus",
+          "display_name": "qwen3-vl-plus",
+          "enabled": true
+        }
+      ]
+    },
+    {
+      "template_id": "qwen-alibaba-model-studio-intl",
+      "name": "阿里云百炼（国际）",
+      "provider": "qwen",
+      "base_url": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+      "default_adapter": "qwen_dashscope",
+      "wire_api": "chat_completions",
+      "description": "阿里云百炼（国际） 模型接入",
+      "models": [
+        {
+          "model_id": "qwen3.8-max",
+          "display_name": "qwen3.8-max",
+          "enabled": true
+        },
+        {
+          "model_id": "qwen3.8-flash",
+          "display_name": "qwen3.8-flash",
+          "enabled": true
+        },
+        {
+          "model_id": "qwen3.8-omni-flash",
+          "display_name": "qwen3.8-omni-flash",
+          "enabled": true
+        },
+        {
+          "model_id": "qwen3.7-max",
+          "display_name": "qwen3.7-max",
+          "enabled": true
+        },
+        {
+          "model_id": "qwen3.7-plus",
+          "display_name": "qwen3.7-plus",
+          "enabled": true
+        },
+        {
+          "model_id": "qwen3.7-flash",
+          "display_name": "qwen3.7-flash",
+          "enabled": true
+        },
+        {
+          "model_id": "qwen3.6-plus",
+          "display_name": "qwen3.6-plus",
+          "enabled": true
+        },
+        {
+          "model_id": "qwen3.6-flash",
+          "display_name": "qwen3.6-flash",
+          "enabled": true
+        },
+        {
+          "model_id": "qwen3.5-plus",
+          "display_name": "qwen3.5-plus",
+          "enabled": true
+        },
+        {
+          "model_id": "qwen3.5-flash",
+          "display_name": "qwen3.5-flash",
+          "enabled": true
+        },
+        {
+          "model_id": "qwen3-max",
+          "display_name": "qwen3-max",
+          "enabled": true
+        },
+        {
+          "model_id": "qwen-plus",
+          "display_name": "qwen-plus",
+          "enabled": true
+        },
+        {
+          "model_id": "qwen-flash",
+          "display_name": "qwen-flash",
+          "enabled": true
+        },
+        {
+          "model_id": "qwen3-vl-plus",
+          "display_name": "qwen3-vl-plus",
+          "enabled": true
+        }
+      ]
+    },
+    {
+      "template_id": "openai",
+      "name": "OpenAI",
+      "provider": "openai",
+      "base_url": "https://api.openai.com/v1",
+      "default_adapter": "generic_openai",
+      "wire_api": "responses",
+      "description": "OpenAI 模型接入",
+      "models": [
+        {
+          "model_id": "gpt-6-astra",
+          "display_name": "gpt-6-astra",
+          "enabled": true
+        },
+        {
+          "model_id": "gpt-5.6-terra",
+          "display_name": "gpt-5.6-terra",
+          "enabled": true
+        },
+        {
+          "model_id": "gpt-6.1-sol",
+          "display_name": "gpt-6.1-sol",
+          "enabled": true
+        },
+        {
+          "model_id": "gpt-6.1-terra",
+          "display_name": "gpt-6.1-terra",
+          "enabled": true
+        },
+        {
+          "model_id": "gpt-6-luna",
+          "display_name": "gpt-6-luna",
+          "enabled": true
+        },
+        {
+          "model_id": "gpt-5.6-sol",
+          "display_name": "gpt-5.6-sol",
+          "enabled": true
+        },
+        {
+          "model_id": "gpt-5.6-luna",
+          "display_name": "gpt-5.6-luna",
+          "enabled": true
+        },
+        {
+          "model_id": "gpt-5.6",
+          "display_name": "gpt-5.6",
+          "enabled": true
+        },
+        {
+          "model_id": "gpt-5.4",
+          "display_name": "gpt-5.4",
+          "enabled": true
+        },
+        {
+          "model_id": "gpt-5.4-pro",
+          "display_name": "gpt-5.4-pro",
+          "enabled": true
+        },
+        {
+          "model_id": "gpt-5.4-mini",
+          "display_name": "gpt-5.4-mini",
+          "enabled": true
+        },
+        {
+          "model_id": "gpt-5.4-nano",
+          "display_name": "gpt-5.4-nano",
+          "enabled": true
+        },
+        {
+          "model_id": "gpt-5.3-codex",
+          "display_name": "gpt-5.3-codex",
+          "enabled": true
+        }
+      ]
+    },
+    {
+      "template_id": "anthropic",
+      "name": "Anthropic",
+      "provider": "anthropic",
+      "base_url": "https://api.anthropic.com/v1",
+      "default_adapter": "generic_openai",
+      "wire_api": "anthropic_messages",
+      "description": "Anthropic 模型接入",
+      "models": [
+        {
+          "model_id": "claude-fable-5-1",
+          "display_name": "claude-fable-5-1",
+          "enabled": true
+        },
+        {
+          "model_id": "claude-opus-5-5",
+          "display_name": "claude-opus-5-5",
+          "enabled": true
+        },
+        {
+          "model_id": "claude-sonnet-5-5",
+          "display_name": "claude-sonnet-5-5",
+          "enabled": true
+        },
+        {
+          "model_id": "claude-haiku-5-5",
+          "display_name": "claude-haiku-5-5",
+          "enabled": true
+        },
+        {
+          "model_id": "claude-fable-5",
+          "display_name": "claude-fable-5",
+          "enabled": true
+        },
+        {
+          "model_id": "claude-opus-5",
+          "display_name": "claude-opus-5",
+          "enabled": true
+        },
+        {
+          "model_id": "claude-sonnet-5",
+          "display_name": "claude-sonnet-5",
+          "enabled": true
+        },
+        {
+          "model_id": "claude-haiku-4-5-20251001",
+          "display_name": "claude-haiku-4-5-20251001",
+          "enabled": true
+        }
+      ]
+    },
+    {
+      "template_id": "moonshot-kimi",
+      "name": "Kimi",
+      "provider": "moonshot",
+      "base_url": "https://api.moonshot.cn/v1",
+      "default_adapter": "generic_openai",
+      "wire_api": "chat_completions",
+      "description": "Kimi 模型接入",
+      "models": [
+        {
+          "model_id": "kimi-k3.1-pro",
+          "display_name": "kimi-k3.1-pro",
+          "enabled": true
+        },
+        {
+          "model_id": "kimi-k3.1-pro-highspeed",
+          "display_name": "kimi-k3.1-pro-highspeed",
+          "enabled": true
+        },
+        {
+          "model_id": "kimi-k3",
+          "display_name": "kimi-k3",
+          "enabled": true
+        },
+        {
+          "model_id": "kimi-k2.7-code",
+          "display_name": "kimi-k2.7-code",
+          "enabled": true
+        },
+        {
+          "model_id": "kimi-k2.6",
+          "display_name": "kimi-k2.6",
+          "enabled": true
+        },
+        {
+          "model_id": "kimi-k2.7-code-highspeed",
+          "display_name": "kimi-k2.7-code-highspeed",
+          "enabled": true
+        },
+        {
+          "model_id": "k3",
+          "display_name": "k3",
+          "enabled": true
+        },
+        {
+          "model_id": "k3-256k",
+          "display_name": "k3-256k",
+          "enabled": true
+        }
+      ]
+    },
+    {
+      "template_id": "kimi-code-cn",
+      "name": "Kimi Code（国内）",
+      "provider": "kimi",
+      "base_url": "https://api.kimi.com/coding/v1",
+      "default_adapter": "generic_openai",
+      "wire_api": "chat_completions",
+      "description": "Kimi Code（国内） 模型接入",
+      "models": [
+        {
+          "model_id": "k3.1-pro",
+          "display_name": "k3.1-pro",
+          "enabled": true
+        },
+        {
+          "model_id": "k3.1-pro-highspeed",
+          "display_name": "k3.1-pro-highspeed",
+          "enabled": true
+        },
+        {
+          "model_id": "k3",
+          "display_name": "k3",
+          "enabled": true
+        },
+        {
+          "model_id": "k3-256k",
+          "display_name": "k3-256k",
+          "enabled": true
+        },
+        {
+          "model_id": "kimi-for-coding",
+          "display_name": "kimi-for-coding",
+          "enabled": true
+        },
+        {
+          "model_id": "kimi-for-coding-highspeed",
+          "display_name": "kimi-for-coding-highspeed",
+          "enabled": true
+        }
+      ]
+    },
+    {
+      "template_id": "kimi-code-intl",
+      "name": "Kimi Code（国际）",
+      "provider": "kimi",
+      "base_url": "https://api.kimi.ai/coding/v1",
+      "default_adapter": "generic_openai",
+      "wire_api": "chat_completions",
+      "description": "Kimi Code（国际） 模型接入",
+      "models": [
+        {
+          "model_id": "k3.1-pro",
+          "display_name": "k3.1-pro",
+          "enabled": true
+        },
+        {
+          "model_id": "k3.1-pro-highspeed",
+          "display_name": "k3.1-pro-highspeed",
+          "enabled": true
+        },
+        {
+          "model_id": "k3",
+          "display_name": "k3",
+          "enabled": true
+        },
+        {
+          "model_id": "k3-256k",
+          "display_name": "k3-256k",
+          "enabled": true
+        },
+        {
+          "model_id": "kimi-for-coding",
+          "display_name": "kimi-for-coding",
+          "enabled": true
+        },
+        {
+          "model_id": "kimi-for-coding-highspeed",
+          "display_name": "kimi-for-coding-highspeed",
+          "enabled": true
+        }
+      ]
+    },
+    {
+      "template_id": "zai-standard-api",
+      "name": "Z.ai API",
+      "provider": "zai",
+      "base_url": "https://api.z.ai/api/paas/v4",
+      "default_adapter": "generic_openai",
+      "wire_api": "chat_completions",
+      "description": "Z.ai API 模型接入",
+      "models": [
+        {
+          "model_id": "GLM-5.3",
+          "display_name": "GLM-5.3",
+          "enabled": true
+        },
+        {
+          "model_id": "GLM-5.3-Flash",
+          "display_name": "GLM-5.3-Flash",
+          "enabled": true
+        },
+        {
+          "model_id": "glm-5.3-flashx",
+          "display_name": "glm-5.3-flashx",
+          "enabled": true
+        },
+        {
+          "model_id": "GLM-5V-Turbo",
+          "display_name": "GLM-5V-Turbo",
+          "enabled": true
+        },
+        {
+          "model_id": "GLM-5.1",
+          "display_name": "GLM-5.1",
+          "enabled": true
+        },
+        {
+          "model_id": "GLM-5.1-Highspeed",
+          "display_name": "GLM-5.1-Highspeed",
+          "enabled": true
+        },
+        {
+          "model_id": "GLM-5",
+          "display_name": "GLM-5",
+          "enabled": true
+        },
+        {
+          "model_id": "GLM-5-Turbo",
+          "display_name": "GLM-5-Turbo",
+          "enabled": true
+        },
+        {
+          "model_id": "GLM-4.7",
+          "display_name": "GLM-4.7",
+          "enabled": true
+        },
+        {
+          "model_id": "GLM-4.7-FlashX",
+          "display_name": "GLM-4.7-FlashX",
+          "enabled": true
+        },
+        {
+          "model_id": "GLM-4.7-Flash",
+          "display_name": "GLM-4.7-Flash",
+          "enabled": true
+        },
+        {
+          "model_id": "GLM-4.6",
+          "display_name": "GLM-4.6",
+          "enabled": true
+        },
+        {
+          "model_id": "GLM-4.5-Air",
+          "display_name": "GLM-4.5-Air",
+          "enabled": true
+        },
+        {
+          "model_id": "GLM-4.5",
+          "display_name": "GLM-4.5",
+          "enabled": true
+        },
+        {
+          "model_id": "GLM-4.6V",
+          "display_name": "GLM-4.6V",
+          "enabled": true
+        },
+        {
+          "model_id": "GLM-4.6V-Flash",
+          "display_name": "GLM-4.6V-Flash",
+          "enabled": true
+        },
+        {
+          "model_id": "GLM-4.6V-FlashX",
+          "display_name": "GLM-4.6V-FlashX",
+          "enabled": true
+        },
+        {
+          "model_id": "GLM-4.1V-Thinking-FlashX",
+          "display_name": "GLM-4.1V-Thinking-FlashX",
+          "enabled": true
+        },
+        {
+          "model_id": "GLM-4.1V-Thinking-Flash",
+          "display_name": "GLM-4.1V-Thinking-Flash",
+          "enabled": true
+        },
+        {
+          "model_id": "GLM-4-FlashX-250414",
+          "display_name": "GLM-4-FlashX-250414",
+          "enabled": true
+        },
+        {
+          "model_id": "GLM-4-Flash-250414",
+          "display_name": "GLM-4-Flash-250414",
+          "enabled": true
+        },
+        {
+          "model_id": "GLM-4V-Flash",
+          "display_name": "GLM-4V-Flash",
+          "enabled": true
+        },
+        {
+          "model_id": "codegeex-4",
+          "display_name": "codegeex-4",
+          "enabled": true
+        },
+        {
+          "model_id": "charglm-4",
+          "display_name": "charglm-4",
+          "enabled": true
+        },
+        {
+          "model_id": "emohaa",
+          "display_name": "emohaa",
+          "enabled": true
+        }
+      ]
+    },
+    {
+      "template_id": "bigmodel-standard-api",
+      "name": "BigModel API",
+      "provider": "bigmodel",
+      "base_url": "https://open.bigmodel.cn/api/paas/v4",
+      "default_adapter": "generic_openai",
+      "wire_api": "chat_completions",
+      "description": "BigModel API 模型接入",
+      "models": [
+        {
+          "model_id": "GLM-5.3",
+          "display_name": "GLM-5.3",
+          "enabled": true
+        },
+        {
+          "model_id": "GLM-5.3-Flash",
+          "display_name": "GLM-5.3-Flash",
+          "enabled": true
+        },
+        {
+          "model_id": "GLM-5V-Turbo",
+          "display_name": "GLM-5V-Turbo",
+          "enabled": true
+        },
+        {
+          "model_id": "GLM-5.1",
+          "display_name": "GLM-5.1",
+          "enabled": true
+        },
+        {
+          "model_id": "GLM-5.1-Highspeed",
+          "display_name": "GLM-5.1-Highspeed",
+          "enabled": true
+        },
+        {
+          "model_id": "GLM-5",
+          "display_name": "GLM-5",
+          "enabled": true
+        },
+        {
+          "model_id": "GLM-5-Turbo",
+          "display_name": "GLM-5-Turbo",
+          "enabled": true
+        },
+        {
+          "model_id": "GLM-4.7",
+          "display_name": "GLM-4.7",
+          "enabled": true
+        },
+        {
+          "model_id": "GLM-4.7-FlashX",
+          "display_name": "GLM-4.7-FlashX",
+          "enabled": true
+        },
+        {
+          "model_id": "GLM-4.7-Flash",
+          "display_name": "GLM-4.7-Flash",
+          "enabled": true
+        },
+        {
+          "model_id": "GLM-4.6",
+          "display_name": "GLM-4.6",
+          "enabled": true
+        },
+        {
+          "model_id": "GLM-4.5-Air",
+          "display_name": "GLM-4.5-Air",
+          "enabled": true
+        },
+        {
+          "model_id": "GLM-4.5",
+          "display_name": "GLM-4.5",
+          "enabled": true
+        },
+        {
+          "model_id": "GLM-4.6V",
+          "display_name": "GLM-4.6V",
+          "enabled": true
+        },
+        {
+          "model_id": "GLM-4.6V-Flash",
+          "display_name": "GLM-4.6V-Flash",
+          "enabled": true
+        },
+        {
+          "model_id": "GLM-4.6V-FlashX",
+          "display_name": "GLM-4.6V-FlashX",
+          "enabled": true
+        },
+        {
+          "model_id": "GLM-4.1V-Thinking-FlashX",
+          "display_name": "GLM-4.1V-Thinking-FlashX",
+          "enabled": true
+        },
+        {
+          "model_id": "GLM-4.1V-Thinking-Flash",
+          "display_name": "GLM-4.1V-Thinking-Flash",
+          "enabled": true
+        },
+        {
+          "model_id": "GLM-4-FlashX-250414",
+          "display_name": "GLM-4-FlashX-250414",
+          "enabled": true
+        },
+        {
+          "model_id": "GLM-4-Flash-250414",
+          "display_name": "GLM-4-Flash-250414",
+          "enabled": true
+        },
+        {
+          "model_id": "GLM-4V-Flash",
+          "display_name": "GLM-4V-Flash",
+          "enabled": true
+        },
+        {
+          "model_id": "codegeex-4",
+          "display_name": "codegeex-4",
+          "enabled": true
+        },
+        {
+          "model_id": "charglm-4",
+          "display_name": "charglm-4",
+          "enabled": true
+        },
+        {
+          "model_id": "emohaa",
+          "display_name": "emohaa",
+          "enabled": true
+        }
+      ]
+    },
+    {
+      "template_id": "minimax",
+      "name": "MiniMax",
+      "provider": "minimax",
+      "base_url": "https://api.minimaxi.com/anthropic",
+      "default_adapter": "generic_openai",
+      "wire_api": "anthropic_messages",
+      "description": "MiniMax 模型接入",
+      "models": [
+        {
+          "model_id": "MiniMax-M3.1-Flash",
+          "display_name": "MiniMax-M3.1-Flash",
+          "enabled": true
+        },
+        {
+          "model_id": "MiniMax-M3",
+          "display_name": "MiniMax-M3",
+          "enabled": true
+        },
+        {
+          "model_id": "MiniMax-M2.7",
+          "display_name": "MiniMax-M2.7",
+          "enabled": true
+        },
+        {
+          "model_id": "MiniMax-M2.7-highspeed",
+          "display_name": "MiniMax-M2.7-highspeed",
+          "enabled": true
+        },
+        {
+          "model_id": "MiniMax-M2.5",
+          "display_name": "MiniMax-M2.5",
+          "enabled": true
+        },
+        {
+          "model_id": "MiniMax-M2.5-highspeed",
+          "display_name": "MiniMax-M2.5-highspeed",
+          "enabled": true
+        }
+      ]
+    },
+    {
+      "template_id": "xiaomi-mimo",
+      "name": "Xiaomi MiMo API",
+      "provider": "xiaomi",
+      "base_url": "https://api.xiaomimimo.com/anthropic",
+      "default_adapter": "generic_openai",
+      "wire_api": "anthropic_messages",
+      "description": "Xiaomi MiMo API 模型接入",
+      "models": [
+        {
+          "model_id": "mimo-v2.6-pro",
+          "display_name": "mimo-v2.6-pro",
+          "enabled": true
+        },
+        {
+          "model_id": "mimo-v2.6-flash",
+          "display_name": "mimo-v2.6-flash",
+          "enabled": true
+        },
+        {
+          "model_id": "mimo-v2.5-pro",
+          "display_name": "mimo-v2.5-pro",
+          "enabled": true
+        },
+        {
+          "model_id": "mimo-v2.5",
+          "display_name": "mimo-v2.5",
+          "enabled": true
+        }
+      ]
+    },
+    {
+      "template_id": "tencent-tokenhub-cn",
+      "name": "腾讯 TokenHub 广州 API（中国站）",
+      "provider": "tencent",
+      "base_url": "https://tokenhub.tencentmaas.com/v1",
+      "default_adapter": "generic_openai",
+      "wire_api": "chat_completions",
+      "description": "腾讯 TokenHub 广州 API（中国站） 模型接入",
+      "models": [
+        {
+          "model_id": "hy3",
+          "display_name": "hy3",
+          "enabled": true
+        },
+        {
+          "model_id": "hy4-preview",
+          "display_name": "hy4-preview",
+          "enabled": true
+        }
+      ]
+    },
+    {
+      "template_id": "tencent-tokenhub-intl",
+      "name": "腾讯 TokenHub 新加坡 API（中国站）",
+      "provider": "tencent",
+      "base_url": "https://tokenhub-intl.tencentmaas.com/v1",
+      "default_adapter": "generic_openai",
+      "wire_api": "chat_completions",
+      "description": "腾讯 TokenHub 新加坡 API（中国站） 模型接入",
+      "models": [
+        {
+          "model_id": "hy3",
+          "display_name": "hy3",
+          "enabled": true
+        },
+        {
+          "model_id": "hy4-preview",
+          "display_name": "hy4-preview",
+          "enabled": true
+        }
+      ]
+    },
+    {
+      "template_id": "volcengine-ark",
+      "name": "火山方舟 API",
+      "provider": "volcengine",
+      "base_url": "https://ark.cn-beijing.volces.com/api/compatible",
+      "default_adapter": "generic_openai",
+      "wire_api": "anthropic_messages",
+      "description": "火山方舟 API 模型接入",
+      "models": [
+        {
+          "model_id": "doubao-seed-evolving",
+          "display_name": "doubao-seed-evolving",
+          "enabled": true
+        },
+        {
+          "model_id": "doubao-seed-2-1-pro-260915",
+          "display_name": "doubao-seed-2-1-pro-260915",
+          "enabled": true
+        },
+        {
+          "model_id": "doubao-seed-2-1-lite-260915",
+          "display_name": "doubao-seed-2-1-lite-260915",
+          "enabled": true
+        },
+        {
+          "model_id": "doubao-seed-2-1-turbo-260628",
+          "display_name": "doubao-seed-2-1-turbo-260628",
+          "enabled": true
+        }
+      ]
+    },
+    {
+      "template_id": "stepfun",
+      "name": "StepFun",
+      "provider": "stepfun",
+      "base_url": "https://api.stepfun.com/v1",
+      "default_adapter": "generic_openai",
+      "wire_api": "chat_completions",
+      "description": "StepFun 模型接入",
+      "models": [
+        {
+          "model_id": "step-5-preview",
+          "display_name": "step-5-preview",
+          "enabled": true
+        },
+        {
+          "model_id": "step-3.7-flash",
+          "display_name": "step-3.7-flash",
+          "enabled": true
+        }
+      ]
+    },
+    {
+      "template_id": "xai",
+      "name": "xAI",
+      "provider": "xai",
+      "base_url": "https://api.x.ai/v1",
+      "default_adapter": "generic_openai",
+      "wire_api": "responses",
+      "description": "xAI 模型接入",
+      "models": [
+        {
+          "model_id": "grok-build-0.1",
+          "display_name": "grok-build-0.1",
+          "enabled": true
+        },
+        {
+          "model_id": "grok-4.7",
+          "display_name": "grok-4.7",
+          "enabled": true
+        },
+        {
+          "model_id": "grok-4.6",
+          "display_name": "grok-4.6",
+          "enabled": true
+        },
+        {
+          "model_id": "grok-4.3",
+          "display_name": "grok-4.3",
+          "enabled": true
+        }
+      ]
+    },
+    {
+      "template_id": "siliconflow-cn",
+      "name": "硅基流动 API（中国）",
+      "provider": "siliconflow",
+      "base_url": "https://api.siliconflow.cn/v1",
+      "default_adapter": "generic_openai",
+      "wire_api": "chat_completions",
+      "description": "硅基流动 API（中国） 模型接入",
+      "models": [
+        {
+          "model_id": "zai-org/GLM-5.3",
+          "display_name": "zai-org/GLM-5.3",
+          "enabled": true
+        },
+        {
+          "model_id": "deepseek-ai/DeepSeek-V4-Flash",
+          "display_name": "deepseek-ai/DeepSeek-V4-Flash",
+          "enabled": true
+        },
+        {
+          "model_id": "moonshotai/Kimi-K2.7-Code",
+          "display_name": "moonshotai/Kimi-K2.7-Code",
+          "enabled": true
+        }
+      ]
+    },
+    {
+      "template_id": "openrouter",
+      "name": "OpenRouter",
+      "provider": "openrouter",
+      "base_url": "https://openrouter.ai/api/v1",
+      "default_adapter": "generic_openai",
+      "wire_api": "chat_completions",
+      "description": "OpenRouter 模型接入",
+      "models": [
+        {
+          "model_id": "minimax/minimax-m3.1-flash",
+          "display_name": "minimax/minimax-m3.1-flash",
+          "enabled": true
+        },
+        {
+          "model_id": "moonshotai/kimi-k3.1-pro",
+          "display_name": "moonshotai/kimi-k3.1-pro",
+          "enabled": true
+        },
+        {
+          "model_id": "anthropic/claude-fable-5.1",
+          "display_name": "anthropic/claude-fable-5.1",
+          "enabled": true
+        },
+        {
+          "model_id": "openai/gpt-6-astra",
+          "display_name": "openai/gpt-6-astra",
+          "enabled": true
+        },
+        {
+          "model_id": "deepseek/deepseek-v4-pro",
+          "display_name": "deepseek/deepseek-v4-pro",
+          "enabled": true
+        },
+        {
+          "model_id": "moonshotai/kimi-k3",
+          "display_name": "moonshotai/kimi-k3",
+          "enabled": true
+        },
+        {
+          "model_id": "z-ai/glm-5.3",
+          "display_name": "z-ai/glm-5.3",
+          "enabled": true
+        },
+        {
+          "model_id": "qwen/qwen3.8-max",
+          "display_name": "qwen/qwen3.8-max",
+          "enabled": true
+        },
+        {
+          "model_id": "minimax/minimax-m3",
+          "display_name": "minimax/minimax-m3",
+          "enabled": true
+        },
+        {
+          "model_id": "openai/gpt-6.1-sol",
+          "display_name": "openai/gpt-6.1-sol",
+          "enabled": true
+        },
+        {
+          "model_id": "openai/gpt-6-luna",
+          "display_name": "openai/gpt-6-luna",
+          "enabled": true
+        },
+        {
+          "model_id": "anthropic/claude-opus-5.5",
+          "display_name": "anthropic/claude-opus-5.5",
+          "enabled": true
+        },
+        {
+          "model_id": "anthropic/claude-sonnet-5.5",
+          "display_name": "anthropic/claude-sonnet-5.5",
+          "enabled": true
+        },
+        {
+          "model_id": "anthropic/claude-haiku-5.5",
+          "display_name": "anthropic/claude-haiku-5.5",
+          "enabled": true
+        },
+        {
+          "model_id": "x-ai/grok-4.7",
+          "display_name": "x-ai/grok-4.7",
+          "enabled": true
+        },
+        {
+          "model_id": "z-ai/glm-5.3-flashx",
+          "display_name": "z-ai/glm-5.3-flashx",
+          "enabled": true
+        },
+        {
+          "model_id": "xiaomi/mimo-v2.6-pro",
+          "display_name": "xiaomi/mimo-v2.6-pro",
+          "enabled": true
+        },
+        {
+          "model_id": "xiaomi/mimo-v2.6-flash",
+          "display_name": "xiaomi/mimo-v2.6-flash",
+          "enabled": true
+        },
+        {
+          "model_id": "openai/gpt-5.6-sol",
+          "display_name": "openai/gpt-5.6-sol",
+          "enabled": true
+        },
+        {
+          "model_id": "anthropic/claude-opus-5",
+          "display_name": "anthropic/claude-opus-5",
+          "enabled": true
+        },
+        {
+          "model_id": "xiaomi/mimo-v2.5-pro",
+          "display_name": "xiaomi/mimo-v2.5-pro",
+          "enabled": true
+        },
+        {
+          "model_id": "x-ai/grok-4.6",
+          "display_name": "x-ai/grok-4.6",
+          "enabled": true
+        },
+        {
+          "model_id": "deepseek/deepseek-v4.1-flash",
+          "display_name": "deepseek/deepseek-v4.1-flash",
+          "enabled": true
+        },
+        {
+          "model_id": "qwen/qwen3.8-max-0902",
+          "display_name": "qwen/qwen3.8-max-0902",
+          "enabled": true
+        },
+        {
+          "model_id": "openai/gpt-5.6-terra",
+          "display_name": "openai/gpt-5.6-terra",
+          "enabled": true
+        },
+        {
+          "model_id": "openai/gpt-5.6-luna",
+          "display_name": "openai/gpt-5.6-luna",
+          "enabled": true
+        },
+        {
+          "model_id": "openai/gpt-5.6",
+          "display_name": "openai/gpt-5.6",
+          "enabled": true
+        },
+        {
+          "model_id": "openai/gpt-5.4",
+          "display_name": "openai/gpt-5.4",
+          "enabled": true
+        },
+        {
+          "model_id": "openai/gpt-5.4-pro",
+          "display_name": "openai/gpt-5.4-pro",
+          "enabled": true
+        },
+        {
+          "model_id": "openai/gpt-5.4-mini",
+          "display_name": "openai/gpt-5.4-mini",
+          "enabled": true
+        },
+        {
+          "model_id": "openai/gpt-5.4-nano",
+          "display_name": "openai/gpt-5.4-nano",
+          "enabled": true
+        },
+        {
+          "model_id": "openai/gpt-5.3-codex",
+          "display_name": "openai/gpt-5.3-codex",
+          "enabled": true
+        },
+        {
+          "model_id": "anthropic/claude-sonnet-5",
+          "display_name": "anthropic/claude-sonnet-5",
+          "enabled": true
+        },
+        {
+          "model_id": "anthropic/claude-haiku-4.5",
+          "display_name": "anthropic/claude-haiku-4.5",
+          "enabled": true
+        },
+        {
+          "model_id": "anthropic/claude-opus-4.8",
+          "display_name": "anthropic/claude-opus-4.8",
+          "enabled": true
+        },
+        {
+          "model_id": "anthropic/claude-opus-4.7",
+          "display_name": "anthropic/claude-opus-4.7",
+          "enabled": true
+        },
+        {
+          "model_id": "anthropic/claude-opus-4.6",
+          "display_name": "anthropic/claude-opus-4.6",
+          "enabled": true
+        },
+        {
+          "model_id": "anthropic/claude-opus-4.5",
+          "display_name": "anthropic/claude-opus-4.5",
+          "enabled": true
+        },
+        {
+          "model_id": "anthropic/claude-sonnet-4.6",
+          "display_name": "anthropic/claude-sonnet-4.6",
+          "enabled": true
+        },
+        {
+          "model_id": "anthropic/claude-sonnet-4.5",
+          "display_name": "anthropic/claude-sonnet-4.5",
+          "enabled": true
+        },
+        {
+          "model_id": "deepseek/deepseek-v4-flash",
+          "display_name": "deepseek/deepseek-v4-flash",
+          "enabled": true
+        },
+        {
+          "model_id": "moonshotai/kimi-k2.7-code",
+          "display_name": "moonshotai/kimi-k2.7-code",
+          "enabled": true
+        },
+        {
+          "model_id": "moonshotai/kimi-k2.6",
+          "display_name": "moonshotai/kimi-k2.6",
+          "enabled": true
+        },
+        {
+          "model_id": "moonshotai/kimi-k2.5",
+          "display_name": "moonshotai/kimi-k2.5",
+          "enabled": true
+        },
+        {
+          "model_id": "z-ai/glm-5.3-flash",
+          "display_name": "z-ai/glm-5.3-flash",
+          "enabled": true
+        },
+        {
+          "model_id": "z-ai/glm-5.2",
+          "display_name": "z-ai/glm-5.2",
+          "enabled": true
+        },
+        {
+          "model_id": "z-ai/glm-5.1",
+          "display_name": "z-ai/glm-5.1",
+          "enabled": true
+        },
+        {
+          "model_id": "z-ai/glm-5v-turbo",
+          "display_name": "z-ai/glm-5v-turbo",
+          "enabled": true
+        },
+        {
+          "model_id": "z-ai/glm-5",
+          "display_name": "z-ai/glm-5",
+          "enabled": true
+        },
+        {
+          "model_id": "z-ai/glm-5-turbo",
+          "display_name": "z-ai/glm-5-turbo",
+          "enabled": true
+        },
+        {
+          "model_id": "z-ai/glm-4.7",
+          "display_name": "z-ai/glm-4.7",
+          "enabled": true
+        },
+        {
+          "model_id": "z-ai/glm-4.7-flash",
+          "display_name": "z-ai/glm-4.7-flash",
+          "enabled": true
+        },
+        {
+          "model_id": "z-ai/glm-4.6",
+          "display_name": "z-ai/glm-4.6",
+          "enabled": true
+        },
+        {
+          "model_id": "z-ai/glm-4.6v",
+          "display_name": "z-ai/glm-4.6v",
+          "enabled": true
+        },
+        {
+          "model_id": "z-ai/glm-4.5-air",
+          "display_name": "z-ai/glm-4.5-air",
+          "enabled": true
+        },
+        {
+          "model_id": "z-ai/glm-4.5",
+          "display_name": "z-ai/glm-4.5",
+          "enabled": true
+        },
+        {
+          "model_id": "qwen/qwen3.8-flash",
+          "display_name": "qwen/qwen3.8-flash",
+          "enabled": true
+        },
+        {
+          "model_id": "qwen/qwen3.7-max",
+          "display_name": "qwen/qwen3.7-max",
+          "enabled": true
+        },
+        {
+          "model_id": "qwen/qwen3.7-plus",
+          "display_name": "qwen/qwen3.7-plus",
+          "enabled": true
+        },
+        {
+          "model_id": "qwen/qwen3.7-flash",
+          "display_name": "qwen/qwen3.7-flash",
+          "enabled": true
+        },
+        {
+          "model_id": "qwen/qwen3.6-plus",
+          "display_name": "qwen/qwen3.6-plus",
+          "enabled": true
+        },
+        {
+          "model_id": "qwen/qwen3.6-flash",
+          "display_name": "qwen/qwen3.6-flash",
+          "enabled": true
+        },
+        {
+          "model_id": "qwen/qwen3.5-plus-20260420",
+          "display_name": "qwen/qwen3.5-plus-20260420",
+          "enabled": true
+        },
+        {
+          "model_id": "qwen/qwen3-vl-plus",
+          "display_name": "qwen/qwen3-vl-plus",
+          "enabled": true
+        },
+        {
+          "model_id": "qwen/qwen3-vl-flash",
+          "display_name": "qwen/qwen3-vl-flash",
+          "enabled": true
+        },
+        {
+          "model_id": "minimax/minimax-m2.7",
+          "display_name": "minimax/minimax-m2.7",
+          "enabled": true
+        },
+        {
+          "model_id": "minimax/minimax-m2.5",
+          "display_name": "minimax/minimax-m2.5",
+          "enabled": true
+        },
+        {
+          "model_id": "xiaomi/mimo-v2.5",
+          "display_name": "xiaomi/mimo-v2.5",
+          "enabled": true
+        },
+        {
+          "model_id": "x-ai/grok-build-0.1",
+          "display_name": "x-ai/grok-build-0.1",
+          "enabled": true
+        },
+        {
+          "model_id": "x-ai/grok-4.3",
+          "display_name": "x-ai/grok-4.3",
+          "enabled": true
+        }
+      ]
+    },
+    {
+      "template_id": "opencode-go-responses",
+      "name": "OpenCode Go (Responses)",
+      "provider": "opencode",
+      "base_url": "https://opencode.ai/zen/go/v1",
+      "default_adapter": "generic_openai",
+      "wire_api": "responses",
+      "description": "OpenCode Go (Responses) 模型接入",
+      "models": [
+        {
+          "model_id": "gpt-6-luna",
+          "display_name": "gpt-6-luna",
+          "enabled": true
+        },
+        {
+          "model_id": "grok-4.7",
+          "display_name": "grok-4.7",
+          "enabled": true
+        },
+        {
+          "model_id": "gpt-5.6-luna",
+          "display_name": "gpt-5.6-luna",
+          "enabled": true
+        },
+        {
+          "model_id": "grok-4.6",
+          "display_name": "grok-4.6",
+          "enabled": true
+        }
+      ]
+    },
+    {
+      "template_id": "opencode-go-messages",
+      "name": "OpenCode Go (Anthropic)",
+      "provider": "opencode",
+      "base_url": "https://opencode.ai/zen/go/v1",
+      "default_adapter": "generic_openai",
+      "wire_api": "anthropic_messages",
+      "description": "OpenCode Go (Anthropic) 模型接入",
+      "models": [
+        {
+          "model_id": "minimax-m3",
+          "display_name": "minimax-m3",
+          "enabled": true
+        },
+        {
+          "model_id": "qwen3.8-max",
+          "display_name": "qwen3.8-max",
+          "enabled": true
+        },
+        {
+          "model_id": "qwen3.8-flash",
+          "display_name": "qwen3.8-flash",
+          "enabled": true
+        },
+        {
+          "model_id": "claude-haiku-5-5",
+          "display_name": "claude-haiku-5-5",
+          "enabled": true
+        },
+        {
+          "model_id": "minimax-m2.7",
+          "display_name": "minimax-m2.7",
+          "enabled": true
+        },
+        {
+          "model_id": "minimax-m2.5",
+          "display_name": "minimax-m2.5",
+          "enabled": true
+        },
+        {
+          "model_id": "qwen3.7-max",
+          "display_name": "qwen3.7-max",
+          "enabled": true
+        },
+        {
+          "model_id": "qwen3.7-plus",
+          "display_name": "qwen3.7-plus",
+          "enabled": true
+        },
+        {
+          "model_id": "qwen3.6-plus",
+          "display_name": "qwen3.6-plus",
+          "enabled": true
+        }
+      ]
+    },
+    {
+      "template_id": "opencode-go-chat",
+      "name": "OpenCode Go (Chat)",
+      "provider": "opencode",
+      "base_url": "https://opencode.ai/zen/go/v1",
+      "default_adapter": "generic_openai",
+      "wire_api": "chat_completions",
+      "description": "OpenCode Go (Chat) 模型接入",
+      "models": [
+        {
+          "model_id": "minimax-m3.1-flash",
+          "display_name": "minimax-m3.1-flash",
+          "enabled": true
+        },
+        {
+          "model_id": "kimi-k3.1-pro",
+          "display_name": "kimi-k3.1-pro",
+          "enabled": true
+        },
+        {
+          "model_id": "glm-5.3-flash",
+          "display_name": "glm-5.3-flash",
+          "enabled": true
+        },
+        {
+          "model_id": "glm-5.3",
+          "display_name": "glm-5.3",
+          "enabled": true
+        },
+        {
+          "model_id": "kimi-k3",
+          "display_name": "kimi-k3",
+          "enabled": true
+        },
+        {
+          "model_id": "kimi-k2.7-code",
+          "display_name": "kimi-k2.7-code",
+          "enabled": true
+        },
+        {
+          "model_id": "deepseek-v4.1-flash",
+          "display_name": "deepseek-v4.1-flash",
+          "enabled": true
+        },
+        {
+          "model_id": "deepseek-v4-pro",
+          "display_name": "deepseek-v4-pro",
+          "enabled": true
+        },
+        {
+          "model_id": "mimo-v2.6-pro",
+          "display_name": "mimo-v2.6-pro",
+          "enabled": true
+        },
+        {
+          "model_id": "mimo-v2.6-flash",
+          "display_name": "mimo-v2.6-flash",
+          "enabled": true
+        },
+        {
+          "model_id": "mimo-v2.5",
+          "display_name": "mimo-v2.5",
+          "enabled": true
+        },
+        {
+          "model_id": "mimo-v2.5-pro",
+          "display_name": "mimo-v2.5-pro",
+          "enabled": true
+        },
+        {
+          "model_id": "glm-5.2",
+          "display_name": "glm-5.2",
+          "enabled": true
+        },
+        {
+          "model_id": "glm-5.1",
+          "display_name": "glm-5.1",
+          "enabled": true
+        },
+        {
+          "model_id": "kimi-k2.6",
+          "display_name": "kimi-k2.6",
+          "enabled": true
+        },
+        {
+          "model_id": "deepseek-v4-flash",
+          "display_name": "deepseek-v4-flash",
+          "enabled": true
+        },
+        {
+          "model_id": "deepseek-v4-flash-vision-exp",
+          "display_name": "deepseek-v4-flash-vision-exp",
+          "enabled": true
+        },
+        {
+          "model_id": "hy4-preview",
+          "display_name": "hy4-preview",
+          "enabled": true
+        },
+        {
+          "model_id": "hy3",
+          "display_name": "hy3",
+          "enabled": true
+        }
+      ]
+    },
+    {
+      "template_id": "opencode-zen-responses",
+      "name": "OpenCode Zen (Responses)",
+      "provider": "opencode",
+      "base_url": "https://opencode.ai/zen/v1",
+      "default_adapter": "generic_openai",
+      "wire_api": "responses",
+      "description": "OpenCode Zen (Responses) 模型接入",
+      "models": [
+        {
+          "model_id": "gpt-6-astra",
+          "display_name": "gpt-6-astra",
+          "enabled": true
+        },
+        {
+          "model_id": "gpt-6.1-sol",
+          "display_name": "gpt-6.1-sol",
+          "enabled": true
+        },
+        {
+          "model_id": "gpt-6-luna",
+          "display_name": "gpt-6-luna",
+          "enabled": true
+        },
+        {
+          "model_id": "grok-4.7",
+          "display_name": "grok-4.7",
+          "enabled": true
+        },
+        {
+          "model_id": "gpt-5.6-sol",
+          "display_name": "gpt-5.6-sol",
+          "enabled": true
+        },
+        {
+          "model_id": "gpt-5.6-terra",
+          "display_name": "gpt-5.6-terra",
+          "enabled": true
+        },
+        {
+          "model_id": "gpt-5.6-luna",
+          "display_name": "gpt-5.6-luna",
+          "enabled": true
+        },
+        {
+          "model_id": "gpt-5.5",
+          "display_name": "gpt-5.5",
+          "enabled": true
+        },
+        {
+          "model_id": "gpt-5.5-pro",
+          "display_name": "gpt-5.5-pro",
+          "enabled": true
+        },
+        {
+          "model_id": "gpt-5.4",
+          "display_name": "gpt-5.4",
+          "enabled": true
+        },
+        {
+          "model_id": "gpt-5.4-pro",
+          "display_name": "gpt-5.4-pro",
+          "enabled": true
+        },
+        {
+          "model_id": "gpt-5.4-mini",
+          "display_name": "gpt-5.4-mini",
+          "enabled": true
+        },
+        {
+          "model_id": "gpt-5.4-nano",
+          "display_name": "gpt-5.4-nano",
+          "enabled": true
+        },
+        {
+          "model_id": "gpt-5.3-codex",
+          "display_name": "gpt-5.3-codex",
+          "enabled": true
+        },
+        {
+          "model_id": "gpt-5.3-codex-spark",
+          "display_name": "gpt-5.3-codex-spark",
+          "enabled": true
+        },
+        {
+          "model_id": "gpt-5.2",
+          "display_name": "gpt-5.2",
+          "enabled": true
+        },
+        {
+          "model_id": "gpt-5.1",
+          "display_name": "gpt-5.1",
+          "enabled": true
+        }
+      ]
+    },
+    {
+      "template_id": "opencode-zen-messages",
+      "name": "OpenCode Zen (Anthropic)",
+      "provider": "opencode",
+      "base_url": "https://opencode.ai/zen/v1",
+      "default_adapter": "generic_openai",
+      "wire_api": "anthropic_messages",
+      "description": "OpenCode Zen (Anthropic) 模型接入",
+      "models": [
+        {
+          "model_id": "claude-fable-5-1",
+          "display_name": "claude-fable-5-1",
+          "enabled": true
+        },
+        {
+          "model_id": "qwen3.7-max",
+          "display_name": "qwen3.7-max",
+          "enabled": true
+        },
+        {
+          "model_id": "qwen3.6-plus",
+          "display_name": "qwen3.6-plus",
+          "enabled": true
+        },
+        {
+          "model_id": "qwen3.5-plus",
+          "display_name": "qwen3.5-plus",
+          "enabled": true
+        },
+        {
+          "model_id": "claude-opus-5-5",
+          "display_name": "claude-opus-5-5",
+          "enabled": true
+        },
+        {
+          "model_id": "claude-sonnet-5-5",
+          "display_name": "claude-sonnet-5-5",
+          "enabled": true
+        },
+        {
+          "model_id": "claude-haiku-5-5",
+          "display_name": "claude-haiku-5-5",
+          "enabled": true
+        },
+        {
+          "model_id": "claude-fable-5",
+          "display_name": "claude-fable-5",
+          "enabled": true
+        },
+        {
+          "model_id": "claude-opus-5",
+          "display_name": "claude-opus-5",
+          "enabled": true
+        },
+        {
+          "model_id": "claude-sonnet-5",
+          "display_name": "claude-sonnet-5",
+          "enabled": true
+        },
+        {
+          "model_id": "claude-haiku-4-5",
+          "display_name": "claude-haiku-4-5",
+          "enabled": true
+        },
+        {
+          "model_id": "claude-opus-4-8",
+          "display_name": "claude-opus-4-8",
+          "enabled": true
+        },
+        {
+          "model_id": "claude-opus-4-7",
+          "display_name": "claude-opus-4-7",
+          "enabled": true
+        },
+        {
+          "model_id": "claude-opus-4-6",
+          "display_name": "claude-opus-4-6",
+          "enabled": true
+        },
+        {
+          "model_id": "claude-opus-4-5",
+          "display_name": "claude-opus-4-5",
+          "enabled": true
+        },
+        {
+          "model_id": "claude-sonnet-4-6",
+          "display_name": "claude-sonnet-4-6",
+          "enabled": true
+        },
+        {
+          "model_id": "claude-sonnet-4-5",
+          "display_name": "claude-sonnet-4-5",
+          "enabled": true
+        },
+        {
+          "model_id": "qwen3.7-plus",
+          "display_name": "qwen3.7-plus",
+          "enabled": true
+        }
+      ]
+    },
+    {
+      "template_id": "opencode-zen-chat",
+      "name": "OpenCode Zen (Chat)",
+      "provider": "opencode",
+      "base_url": "https://opencode.ai/zen/v1",
+      "default_adapter": "generic_openai",
+      "wire_api": "chat_completions",
+      "description": "OpenCode Zen (Chat) 模型接入",
+      "models": [
+        {
+          "model_id": "kimi-k3",
+          "display_name": "kimi-k3",
+          "enabled": true
+        },
+        {
+          "model_id": "minimax-m3",
+          "display_name": "minimax-m3",
+          "enabled": true
+        },
+        {
+          "model_id": "deepseek-v4-pro",
+          "display_name": "deepseek-v4-pro",
+          "enabled": true
+        },
+        {
+          "model_id": "glm-5.2",
+          "display_name": "glm-5.2",
+          "enabled": true
+        },
+        {
+          "model_id": "big-pickle",
+          "display_name": "big-pickle",
+          "enabled": true
+        },
+        {
+          "model_id": "mimo-v2.5-free",
+          "display_name": "mimo-v2.5-free",
+          "enabled": true
+        },
+        {
+          "model_id": "hy3-free",
+          "display_name": "hy3-free",
+          "enabled": true
+        },
+        {
+          "model_id": "ling-3.0-flash-fin-free",
+          "display_name": "ling-3.0-flash-fin-free",
+          "enabled": true
+        },
+        {
+          "model_id": "nemotron-3-ultra-free",
+          "display_name": "nemotron-3-ultra-free",
+          "enabled": true
+        },
+        {
+          "model_id": "muse-spark-1.2-contributor-free",
+          "display_name": "muse-spark-1.2-contributor-free",
+          "enabled": true
+        },
+        {
+          "model_id": "mimo-v2.6-flash-free",
+          "display_name": "mimo-v2.6-flash-free",
+          "enabled": true
+        },
+        {
+          "model_id": "minimax-m2.7",
+          "display_name": "minimax-m2.7",
+          "enabled": true
+        },
+        {
+          "model_id": "deepseek-v4-flash",
+          "display_name": "deepseek-v4-flash",
+          "enabled": true
+        },
+        {
+          "model_id": "glm-5.1",
+          "display_name": "glm-5.1",
+          "enabled": true
+        },
+        {
+          "model_id": "nemotron-3.5-lightning-free",
+          "display_name": "nemotron-3.5-lightning-free",
+          "enabled": true
+        }
+      ]
+    }
+  ]
+}

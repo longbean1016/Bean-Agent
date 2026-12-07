@@ -18,10 +18,13 @@ const renderText = (text: string) => <p>{text}</p>;
 const props = () => ({ message, parts: presentation.parts, disclosure: new Map<string, boolean>(), disclosureKey: "session:turn",
   approvals: [], approvalDecisionRequests: {}, renderText });
 
-it("过程按顺序显示且思考/记忆/技能均默认收起，终答时统一折叠", () => {
+it("有思考时展示思考入口，但思考内容默认折叠", () => {
   const initial = props();
   const { container, rerender } = render(<TurnProcess {...initial} />);
-  expect(screen.getByRole("button", { name: /工作中/ })).toHaveAttribute("aria-expanded", "true");
+  const trigger = screen.getByRole("button", { name: /工作中/ });
+  expect(trigger).toHaveAttribute("aria-expanded", "true");
+  const thinking = screen.getByRole("button", { name: "思考" });
+  expect(thinking).toHaveAttribute("aria-expanded", "false");
   expect(screen.queryByText("先查看天气")).not.toBeInTheDocument();
   expect(screen.queryByText("喜欢晚上跑步")).not.toBeInTheDocument();
   expect(screen.queryByText("天气指引")).not.toBeInTheDocument();
@@ -31,13 +34,43 @@ it("过程按顺序显示且思考/记忆/技能均默认收起，终答时统�
   expect(screen.getByText("喜欢晚上跑步")).toBeVisible();
   const final = { ...message, presentation: { ...presentation, final: true } };
   rerender(<TurnProcess {...initial} message={final} />);
-  const trigger = screen.getByRole("button", { name: /工作中/ });
-  expect(trigger).toHaveAttribute("aria-expanded", "false");
-  fireEvent.click(trigger);
-  rerender(<TurnProcess {...initial} message={{ ...final, content: "回答继续增长" }} />);
   expect(trigger).toHaveAttribute("aria-expanded", "true");
+  expect(screen.getByRole("button", { name: "思考" })).toHaveAttribute("aria-expanded", "false");
+  expect(screen.queryByText("先查看天气")).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "思考" }));
+  expect(screen.getByText("先查看天气")).toBeVisible();
+  fireEvent.click(trigger);
+  expect(trigger).toHaveAttribute("aria-expanded", "false");
+  rerender(<TurnProcess {...initial} message={{ ...final, content: "回答继续增长" }} />);
+  expect(trigger).toHaveAttribute("aria-expanded", "false");
   rerender(<TurnProcess {...initial} message={{ ...final, streaming: false, durationMs: 4200 }} />);
-  expect(screen.getByRole("button", { name: "已工作 4.2 秒" })).toHaveAttribute("aria-expanded", "true");
+  expect(screen.getByRole("button", { name: "已工作 4.2 秒" })).toHaveAttribute("aria-expanded", "false");
+});
+
+it("思考展开时仅在用户位于底部时跟随新内容滚动", () => {
+  const thinkingPresentation: TurnPresentation = { version: 1, started_at: "2026-09-25T10:00:00Z", parts: [
+    { id: "r", kind: "thinking", text: "第一段" },
+  ] };
+  const streaming = { ...message, streaming: true, presentation: thinkingPresentation };
+  const initial = { ...props(), message: streaming, parts: thinkingPresentation.parts };
+  const { container, rerender } = render(<TurnProcess {...initial} />);
+  fireEvent.click(screen.getByRole("button", { name: "正在思考…" }));
+  const details = container.querySelector(".process-details-scroll") as HTMLElement;
+  Object.defineProperty(details, "clientHeight", { configurable: true, value: 100 });
+  Object.defineProperty(details, "scrollHeight", { configurable: true, writable: true, value: 500 });
+  details.scrollTop = 400;
+  fireEvent.scroll(details);
+  Object.defineProperty(details, "scrollHeight", { configurable: true, writable: true, value: 700 });
+  const longer = { ...thinkingPresentation, parts: [{ id: "r", kind: "thinking" as const, text: "第一段，继续输出" }] };
+  rerender(<TurnProcess {...initial} message={{ ...streaming, presentation: longer }} parts={longer.parts} />);
+  expect(screen.getByText("第一段，继续输出")).toBeVisible();
+  expect(details.scrollTop).toBe(details.scrollHeight);
+  details.scrollTop = 0;
+  fireEvent.scroll(details);
+  Object.defineProperty(details, "scrollHeight", { configurable: true, writable: true, value: 900 });
+  const longest = { ...thinkingPresentation, parts: [{ id: "r", kind: "thinking" as const, text: "第一段，继续输出更多" }] };
+  rerender(<TurnProcess {...initial} message={{ ...streaming, presentation: longest }} parts={longest.parts} />);
+  expect(details.scrollTop).toBe(0);
 });
 
 it("工作时钟包含正文生成时间，完成后冻结；历史缺时长不编造", () => {

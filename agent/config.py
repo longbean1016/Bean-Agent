@@ -19,6 +19,7 @@ from agent.config_models import (
     EmbeddingConfig,
     LLMConfig,
     MemoryConfig,
+    ModelProviderConfig,
     OptimizerConfig,
     RetrievalConfig,
     WebChatConfig,
@@ -93,6 +94,7 @@ def load_config(path: str | Path = "config.toml") -> Config:
             max_queued_turns=int(agent_raw.get("max_queued_turns", 20)),
         ),
         channels=_load_channels_config(data),
+        model_provider_config=_load_model_provider_config(data),
     )
 
 
@@ -112,10 +114,10 @@ def _resolve(value: str) -> str:
 
 
 def _load_llm_extra_body(llm_raw: dict[str, Any]) -> dict[str, object]:
-    """把 DeepSeek 专属配置整理为 Provider 可消费的扩展参数。
+    """把旧 TOML 中的模型扩展参数整理为请求 Profile 可消费的字段。
 
-    配置层保留用户熟悉的 ``enable_thinking`` 写法，真正的 DeepSeek 请求
-    格式由 ``DeepSeekStrategy`` 转换。这样 config.py 不承担供应商协议逻辑。
+    配置层只保留用户熟悉的扩展字段写法，具体 Vendor 参数由模型请求
+    Profile 转换。这样 config.py 不承担协议或供应商语义。
     """
 
     extra_body: dict[str, object] = {}
@@ -241,6 +243,18 @@ def _load_memory_config(data: dict[str, Any]) -> MemoryConfig:
             preference_candidate_threshold=float(dedup_raw.get("preference_candidate_threshold", 0.65)),
             procedure_candidate_threshold=float(dedup_raw.get("procedure_candidate_threshold", 0.82)),
             candidate_top_k=int(dedup_raw.get("candidate_top_k", 5)),
+        ),
+    )
+
+
+def _load_model_provider_config(data: dict[str, Any]) -> ModelProviderConfig:
+    raw = _as_dict(data.get("model_provider_config"))
+    return ModelProviderConfig(
+        enabled=bool(raw.get("enabled", True)),
+        remote_url=str(raw.get("remote_url", "") or "").strip(),
+        refresh_interval_seconds=int(raw.get("refresh_interval_seconds", 21600)),
+        local_check_interval_seconds=int(
+            raw.get("local_check_interval_seconds", 30)
         ),
     )
 

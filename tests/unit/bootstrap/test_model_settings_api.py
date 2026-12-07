@@ -137,18 +137,29 @@ def test_settings_api_manages_connection_manual_model_and_default_route(tmp_path
         assert conflict.status_code == 409
 
 
-def test_settings_api_validates_url_and_adapter(tmp_path: Path) -> None:
+def test_settings_api_validates_url_and_wire_api_without_user_adapter_input(tmp_path: Path) -> None:
     test_client, _runtime = client(tmp_path)
     with test_client:
         invalid_url = test_client.post("/api/settings/connections", json={
             "name": "bad", "base_url": "file:///tmp/model", "api_key": "secret",
         })
-        invalid_adapter = test_client.post("/api/settings/connections", json={
+        ignored_adapter = test_client.post("/api/settings/connections", json={
             "name": "bad", "base_url": "https://example.com/v1", "api_key": "secret",
             "default_adapter": "arbitrary",
         })
+        invalid_wire_api = test_client.post("/api/settings/connections", json={
+            "name": "bad", "base_url": "https://example.com/v1", "api_key": "secret",
+            "wire_api": "unsupported",
+        })
+        blank_wire_api = test_client.post("/api/settings/connections", json={
+            "name": "bad", "base_url": "https://example.com/v1", "api_key": "secret",
+            "wire_api": "",
+        })
     assert invalid_url.status_code == 400
-    assert invalid_adapter.status_code == 400
+    assert ignored_adapter.status_code == 201
+    assert ignored_adapter.json()["default_adapter"] == "generic_openai"
+    assert invalid_wire_api.status_code == 400
+    assert blank_wire_api.status_code == 400
 
 
 def test_first_web_turn_persists_and_freezes_requested_session_route(tmp_path: Path) -> None:
@@ -214,3 +225,62 @@ def test_capability_route_api_supports_follow_and_independent_modes(tmp_path: Pa
         assert invalid.status_code == 400
 
     runtime.model_store.close()
+
+def test_settings_api_accepts_anthropic_messages_connection(tmp_path: Path) -> None:
+    test_client, _runtime = client(tmp_path)
+    with test_client:
+        response = test_client.post("/api/settings/connections", json={
+            "name": "Anthropic",
+            "base_url": "https://api.anthropic.com/v1/messages",
+            "api_key": "secret",
+            "wire_api": "anthropic_messages",
+        })
+    assert response.status_code == 201
+    assert response.json()["wire_api"] == "anthropic_messages"
+    assert response.json()["base_url"] == "https://api.anthropic.com/v1"
+
+
+def test_settings_payload_exposes_versioned_provider_templates(tmp_path: Path) -> None:
+    test_client, _runtime = client(tmp_path)
+    with test_client:
+        response = test_client.get("/api/settings")
+
+    assert response.status_code == 200
+    payload = response.json()
+    provider_config = payload["provider_config"]
+    assert payload["provider_config_sync"]["revision"] == provider_config["revision"]
+    assert provider_config["revision"] >= 1
+    assert any(
+        profile["profile_id"] == "deepseek_reasoning"
+        for profile in provider_config["request_profiles"]
+    )
+    assert any(template["template_id"] == "deepseek" for template in provider_config["templates"])
+
+
+def test_create_connection_from_provider_template_seeds_models(tmp_path: Path) -> None:
+    test_client, _runtime = client(tmp_path)
+    with test_client:
+        response = test_client.post("/api/settings/connections", json={
+            "template_id": "deepseek",
+            "name": "我的 DeepSeek",
+            "api_key": "secret",
+        })
+        assert response.status_code == 201
+        connection = response.json()
+        models = test_client.get("/api/settings").json()["connections"][0]["models"]
+
+    assert connection["template_id"] == "deepseek"
+    assert {model["model_id"] for model in models} == {"deepseek-flash", "deepseek-v4-pro"}
+    assert all(model["source"] == "builtin" for model in models)
+
+def test_provider_config_status_and_manual_check_api(tmp_path: Path) -> None:
+    test_client, _runtime = client(tmp_path)
+    with test_client:
+        status = test_client.get("/api/settings/provider-config/status")
+        checked = test_client.post("/api/settings/provider-config/check")
+
+    assert status.status_code == 200
+    assert status.json()["status"]["revision"] >= 1
+    assert checked.status_code == 200
+    assert checked.json()["status"]["revision"] >= 1
+    assert checked.json()["provider_config"]["revision"] >= 1

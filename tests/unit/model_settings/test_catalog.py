@@ -56,7 +56,7 @@ def test_catalog_matches_provider_and_exact_model_id(tmp_path: Path) -> None:
     assert result.max_output_tokens == 16000
     assert result.supports_vision is True
     assert result.reasoning_options == ("low", "high")
-    assert result.adapter == "openai_reasoning"
+    assert result.adapter == "generic_openai"
 
 
 def test_catalog_does_not_guess_ambiguous_provider_independent_model(tmp_path: Path) -> None:
@@ -102,7 +102,7 @@ def test_catalog_accepts_wrapped_models_dev_catalog(tmp_path: Path) -> None:
     assert result.context_window == 1000000
     assert result.max_output_tokens == 384000
     assert result.reasoning_options == ("none", "low", "high", "max")
-    assert result.adapter == "deepseek"
+    assert result.adapter == "generic_openai"
     assert result.metadata_source == "models.dev:deepseek"
 
 
@@ -122,6 +122,46 @@ def test_catalog_maps_toggle_only_reasoning_to_off_and_on(tmp_path: Path) -> Non
     )
 
     assert result.reasoning_options == ("none", "enabled")
+
+
+def test_catalog_uses_known_deepseek_effort_levels_for_v41_flash(tmp_path: Path) -> None:
+    path = tmp_path / "catalog.json"
+    path.write_text(json.dumps({
+        "providers": {"deepseek": {"models": {"deepseek-v4.1-flash": {
+            "reasoning": True,
+            "reasoning_options": {"type": "toggle"},
+            "tool_call": True,
+        }}}},
+    }), encoding="utf-8")
+
+    result = ModelCatalogService(path).enrich(
+        ModelProfile("c", "deepseek-v4.1-flash", "DeepSeek V4.1 Flash"),
+        provider="deepseek",
+        default_adapter="deepseek",
+    )
+
+    assert result.reasoning_options == ("none", "low", "high", "max")
+    assert result.capabilities_json["reasoning"]["mode"] == "effort"
+
+
+def test_catalog_defaults_missing_toggle_options_to_off_and_on(tmp_path: Path) -> None:
+    path = tmp_path / "catalog.json"
+    path.write_text(json.dumps({
+        "providers": {"deepseek": {"models": {"toggle-model": {
+            "reasoning": True,
+            "tool_call": True,
+        }}}},
+    }), encoding="utf-8")
+
+    result = ModelCatalogService(path).enrich(
+        ModelProfile("c", "toggle-model", "Toggle Model"),
+        provider="deepseek",
+        default_adapter="generic_openai",
+    )
+
+    assert result.supports_reasoning is True
+    assert result.reasoning_options == ("none", "enabled")
+    assert result.capabilities_json["reasoning"]["mode"] == "toggle"
 
 
 def test_catalog_matches_unique_canonical_base_model_for_gateway_id(tmp_path: Path) -> None:
@@ -152,6 +192,6 @@ def test_catalog_matches_unique_canonical_base_model_for_gateway_id(tmp_path: Pa
 
     assert result.context_window == 1_000_000
     assert result.max_output_tokens == 384_000
-    assert result.reasoning_options == ("none", "high", "max")
-    assert result.adapter == "deepseek"
+    assert result.reasoning_options == ("none", "low", "high", "max")
+    assert result.adapter == "generic_openai"
     assert result.metadata_source == "models.dev:deepseek"

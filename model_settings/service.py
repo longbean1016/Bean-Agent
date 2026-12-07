@@ -15,6 +15,7 @@ from model_settings.catalog import CatalogUpdateError, ModelCatalogService
 from model_settings.discovery import OpenAIModelDiscovery
 from model_settings.models import (
     ADAPTER_IDS,
+    WIRE_APIS,
     INDEPENDENT_MODEL_CAPABILITIES,
     MODEL_CAPABILITIES,
     REASONING_EFFORTS,
@@ -22,6 +23,16 @@ from model_settings.models import (
     ModelConnection,
     ModelProfile,
     ModelRoute,
+)
+from model_settings.request_profiles import (
+    apply_request_profile_definition,
+    normalize_request_profile,
+)
+from model_settings.provider_config import (
+    BuiltinModelDefinition,
+    ProviderConfig,
+    ProviderConfigService,
+    ProviderTemplate,
 )
 from model_settings.secrets import SecretStore, SecretStoreError
 from model_settings.store import ModelSettingsConflict, ModelSettingsStore
@@ -54,6 +65,7 @@ class ModelSettingsService:
         *,
         embedding_dimensions: int = 1024,
         capability_client: httpx.AsyncClient | None = None,
+        provider_config: ProviderConfigService | None = None,
     ) -> None:
         self.store = store
         self._secrets = secrets
@@ -61,6 +73,7 @@ class ModelSettingsService:
         self._catalog = catalog
         self._embedding_dimensions = _dimensions(embedding_dimensions)
         self._capability_client = capability_client
+        self._provider_config = provider_config
 
     def list_connections(self) -> list[dict[str, Any]]:
         result = []
@@ -79,6 +92,93 @@ class ModelSettingsService:
             })
         return result
 
+    def provider_template_catalog(self) -> dict[str, Any]:
+        if self._provider_config is None:
+            return {"schema_version": 1, "revision": 0, "templates": []}
+        return self._provider_config.load().public_dict()
+
+    def sync_provider_config(self) -> None:
+        """把当前模板 revision 合并到已有模板连接，保留用户模型和覆盖。"""
+
+        if self._provider_config is None:
+            return
+        config = self._provider_config.load()
+        for connection in self.store.list_connections():
+            if not connection.template_id:
+                continue
+            template = config.template(connection.template_id)
+            if template is None:
+                continue
+            existing = {model.model_id: model for model in self.store.list_models(connection.id)}
+            active_ids = {model.model_id for model in template.builtin_models}
+            for definition in template.builtin_models:
+                current = existing.get(definition.model_id)
+                if current is not None and current.source == "personal":
+                    # 个人模型一旦存在，模板同名成员不能接管其所有权；否则模板移除时
+                    # 用户手工配置会随内置成员一起被退役。
+                    continue
+                profile = self._builtin_profile(connection, template, definition, config)
+                if current is not None:
+                    # 非能力元数据必须保留，否则每次启动都会因时间戳变化推进 revision。
+                    profile = replace(
+                        profile,
+                        discovered_at=current.discovered_at,
+                        metadata_updated_at=current.metadata_updated_at,
+                    )
+                if current is not None and current.user_overrides:
+                    profile = profile.with_overrides(current.user_overrides)
+                if current is not None and current.capability_source == "probe":
+                    profile = replace(
+                        profile,
+                        supports_tools=current.supports_tools,
+                        supports_vision=current.supports_vision,
+                        supports_reasoning=current.supports_reasoning,
+                        reasoning_options=current.reasoning_options,
+                        capability_source=current.capability_source,
+                        capability_confidence=current.capability_confidence,
+                        capabilities_json=current.capabilities_json,
+                    )
+                if current is None or replace(profile, revision=current.revision) != current:
+                    self.store.save_model(profile)
+            for definition in template.builtin_models:
+                target = self.store.get_model(connection.id, definition.model_id)
+                if target is None:
+                    continue
+                allowed = self._normalize_model_reasoning_routes(target)
+                if not target.enabled or not target.available:
+                    # 别名迁移只能落到当前可用的新模型；否则保留旧路由，
+                    # 让路由校验明确暴露失效状态而不是制造新的非法路由。
+                    continue
+                for alias in definition.aliases:
+                    current = existing.get(alias)
+                    if current is None or current.source != "builtin":
+                        continue
+                    self.store.migrate_model_routes(
+                        connection.id,
+                        alias,
+                        definition.model_id,
+                        allowed,
+                    )
+            for current in existing.values():
+                if current.source == "builtin" and current.model_id not in active_ids:
+                    retired = replace(current, enabled=False, available=False)
+                    if retired != current:
+                        self.store.save_model(retired)
+            if connection.provider_config_revision != config.revision:
+                self.store.save_connection(replace(
+                    connection,
+                    provider_config_revision=config.revision,
+                ))
+
+    def _resolve_connection_adapter(self, template_id: str) -> str:
+        if template_id and self._provider_config is not None:
+            template = self._provider_config.load().template(template_id)
+            if template is not None:
+                return template.default_adapter
+        # 自定义连接未声明 Profile 时保持通用兼容行为；协议和参数语义必须
+        # 来自模板、模型规则或用户显式配置，不能按供应商名称猜测。
+        return "generic_openai"
+
     def get_connection_api_key(self, connection_id: str) -> str:
         connection = self._connection(connection_id)
         api_key = self._secrets.get(connection.secret_ref)
@@ -88,21 +188,57 @@ class ModelSettingsService:
 
     def create_connection(self, values: dict[str, Any]) -> dict[str, Any]:
         api_key = _required_text(values.get("api_key"), "API Key", 4096)
+        if values.get("builtin_model_ids") not in (None, []):
+            # 内置成员只能由后端供应商模板决定，不能信任 Renderer 自报名单。
+            raise ModelSettingsValidationError("内置模型成员必须来自供应商模板")
+        template_id = _optional_text(values.get("template_id"), 100)
+        template: ProviderTemplate | None = None
+        provider_revision = 0
+        if template_id:
+            if self._provider_config is None:
+                raise ModelSettingsValidationError("供应商模板配置尚未加载")
+            config = self._provider_config.load()
+            template = config.template(template_id)
+            if template is None:
+                raise ModelSettingsValidationError("供应商模板不存在")
+            provider_revision = config.revision
         connection_id = uuid4().hex
         secret_ref = f"connection:{connection_id}"
+        provider = _optional_text(
+            values.get("provider") or (template.provider if template else ""), 80
+        )
+        base_url = normalize_base_url(
+            values.get("base_url") or (template.base_url if template else "")
+        )
+        wire_api = (
+            _wire_api(values["wire_api"])
+            if "wire_api" in values
+            else _wire_api(template.wire_api if template else "chat_completions")
+        )
         connection = ModelConnection(
             id=connection_id,
             name=_required_text(values.get("name"), "连接名称", 80),
-            provider=_optional_text(values.get("provider"), 80),
-            base_url=normalize_base_url(values.get("base_url")),
+            provider=provider,
+            base_url=base_url,
             secret_ref=secret_ref,
             enabled=bool(values.get("enabled", True)),
-            default_adapter=_adapter(values.get("default_adapter")),
+            default_adapter=self._resolve_connection_adapter(template_id),
+            wire_api=wire_api,
+            template_id=template_id,
+            provider_config_revision=provider_revision,
         )
         self._secrets.set(secret_ref, api_key)
+        saved: ModelConnection | None = None
         try:
             saved = self.store.save_connection(connection)
+            if template is not None:
+                for definition in template.builtin_models:
+                    self.store.save_model(self._builtin_profile(saved, template, definition, config))
         except Exception:
+            # 连接元数据与密钥必须先于内置模型落库；任一步失败都要整体回滚，
+            # 否则界面会留下一个无法解释的半成品连接。
+            if saved is not None:
+                self.store.delete_connection(saved.id)
             self._secrets.delete(secret_ref)
             raise
         return saved.public_dict(
@@ -112,13 +248,19 @@ class ModelSettingsService:
     def update_connection(self, connection_id: str, values: dict[str, Any]) -> dict[str, Any]:
         current = self._connection(connection_id)
         api_key = str(values.get("api_key") or "").strip()
+        provider = _optional_text(values.get("provider", current.provider), 80)
+        base_url = normalize_base_url(values.get("base_url", current.base_url))
+        wire_api = (
+            _wire_api(values["wire_api"]) if "wire_api" in values else current.wire_api
+        )
         updated = replace(
             current,
             name=_required_text(values.get("name", current.name), "连接名称", 80),
-            provider=_optional_text(values.get("provider", current.provider), 80),
-            base_url=normalize_base_url(values.get("base_url", current.base_url)),
+            provider=provider,
+            base_url=base_url,
             enabled=bool(values.get("enabled", current.enabled)),
-            default_adapter=_adapter(values.get("default_adapter", current.default_adapter)),
+            default_adapter=self._resolve_connection_adapter(current.template_id),
+            wire_api=wire_api,
         )
         previous_key = self._secrets.get(current.secret_ref)
         if api_key:
@@ -133,7 +275,11 @@ class ModelSettingsService:
                     self._secrets.delete(current.secret_ref)
             raise
         saved_key = self._secrets.get(saved.secret_ref)
-        if (saved.provider, saved.default_adapter) != (current.provider, current.default_adapter):
+        if (saved.provider, saved.default_adapter, saved.wire_api) != (
+            current.provider,
+            current.default_adapter,
+            current.wire_api,
+        ):
             self._refresh_connection_profiles(saved)
         return saved.public_dict(
             has_api_key=bool(saved_key), api_key_preview=_api_key_preview(saved_key)
@@ -170,10 +316,19 @@ class ModelSettingsService:
             ))
             raise
         profiles = [
-            self._catalog.enrich(
-                ModelProfile(connection.id, item.id, item.name),
-                provider=connection.provider,
-                default_adapter=connection.default_adapter,
+            self._apply_model_rules_to_profile(
+                self._catalog.enrich(
+                    ModelProfile(
+                        connection.id,
+                        item.id,
+                        item.name,
+                        protocol=connection.wire_api,
+                        source="discovered",
+                    ),
+                    provider=connection.provider,
+                    default_adapter=connection.default_adapter,
+                ),
+                connection,
             )
             for item in discovered
         ]
@@ -245,14 +400,19 @@ class ModelSettingsService:
     def save_manual_model(self, connection_id: str, values: dict[str, Any]) -> dict[str, Any]:
         connection = self._connection(connection_id)
         model_id = _required_text(values.get("model_id"), "模型 ID", 300)
+        existing = self.store.get_model(connection_id, model_id)
+        if existing is not None and existing.source == "builtin":
+            raise ModelSettingsValidationError("该模型已由供应商模板管理")
         profile = ModelProfile(
             connection_id=connection.id,
             model_id=model_id,
             display_name=_optional_text(values.get("display_name"), 300) or model_id,
+            protocol=connection.wire_api,
         )
         enriched = self._catalog.enrich(
             profile, provider=connection.provider, default_adapter=connection.default_adapter
         )
+        enriched = self._apply_model_rules_to_profile(enriched, connection)
         overrides = _model_overrides(values)
         saved = self.store.save_model(enriched.with_overrides(overrides) if overrides else enriched)
         return saved.public_dict()
@@ -264,7 +424,27 @@ class ModelSettingsService:
         if current is None:
             raise ModelSettingsNotFound("模型不存在")
         overrides = {**current.user_overrides, **_model_overrides(values)}
-        return self.store.save_model(current.with_overrides(overrides)).public_dict()
+        inherit_protocol = values.get("inherit_protocol", False)
+        if not isinstance(inherit_protocol, bool):
+            raise ModelSettingsValidationError("inherit_protocol 必须是布尔值")
+        if inherit_protocol:
+            if "protocol" in values:
+                raise ModelSettingsValidationError("不能同时覆盖并继承 Wire API")
+            # 清除模型级协议覆盖时必须立刻回落到连接默认值；仅删 overrides 会保留旧的有效协议。
+            overrides.pop("protocol", None)
+            current = replace(current, protocol=self._connection(connection_id).wire_api)
+        saved = self.store.save_model(current.with_overrides(overrides))
+        allowed_efforts = (
+            set(saved.reasoning_options)
+            if saved.supports_reasoning is True
+            else set()
+        )
+        self.store.normalize_model_reasoning_routes(
+            connection_id,
+            model_id,
+            allowed_efforts,
+        )
+        return saved.public_dict()
 
     def get_route(self, session_key: str | None = None) -> ModelRoute | None:
         if session_key:
@@ -528,7 +708,7 @@ class ModelSettingsService:
         profile = self.store.get_model(route.connection_id, route.model_id)
         if not connection.enabled:
             raise ModelSettingsValidationError("连接已停用，请先启用并保存连接")
-        if profile is None or not profile.available:
+        if profile is None or not profile.available or not profile.enabled:
             raise ModelSettingsValidationError("所选模型当前不可用，请重新获取或选择模型")
         if route.reasoning_effort:
             if not profile.supports_reasoning:
@@ -545,21 +725,180 @@ class ModelSettingsService:
     def refresh_cached_profiles(self) -> None:
         """启动及目录更新时补全已有资料；不联网，不要求重新发现模型。"""
 
-        if not self._catalog.has_data():
-            return
+        has_catalog = self._catalog.has_data()
         for connection in self.store.list_connections():
-            self._refresh_connection_profiles(connection)
+            if has_catalog:
+                self._refresh_connection_profiles(connection)
+                continue
+            # 没有公共目录时仍要应用版本化模型规则，否则旧连接只能等待
+            # 下一次联网或重新添加模型才能获得新 Profile。
+            for profile in self.store.list_models(connection.id):
+                updated = self._apply_model_rules_to_profile(profile, connection)
+                if profile.user_overrides:
+                    updated = updated.with_overrides(profile.user_overrides)
+                if replace(updated, revision=profile.revision) != profile:
+                    updated = self.store.save_model(updated)
+                self._normalize_model_reasoning_routes(updated)
 
     def _refresh_connection_profiles(self, connection: ModelConnection) -> None:
         for profile in self.store.list_models(connection.id):
             enriched = self._catalog.enrich(
                 profile, provider=connection.provider, default_adapter=connection.default_adapter,
             )
+            enriched = self._apply_model_rules_to_profile(enriched, connection)
+            # 只有模型没有显式协议覆盖时才跟随连接默认值，避免刷新目录静默改写用户选择。
+            if "protocol" not in profile.user_overrides:
+                enriched = replace(enriched, protocol=connection.wire_api)
             if profile.user_overrides:
                 enriched = enriched.with_overrides(profile.user_overrides)
             # 无实际能力变化时不推进 revision，避免每次启动仅因时间戳淘汰客户端。
-            if replace(enriched, metadata_updated_at=profile.metadata_updated_at) != profile:
+            saved = (
                 self.store.save_model(enriched)
+                if replace(enriched, metadata_updated_at=profile.metadata_updated_at) != profile
+                else profile
+            )
+            self._normalize_model_reasoning_routes(saved)
+
+    def _normalize_model_reasoning_routes(self, profile: ModelProfile) -> set[str]:
+        """能力变化后统一迁移或清理指向该模型的路由，避免旧档位继续生效。"""
+
+        allowed = (
+            set(profile.reasoning_options)
+            if profile.supports_reasoning is True
+            else set()
+        )
+        replacements = {}
+        if "enabled" not in allowed and "high" in allowed:
+            # 旧 toggle 路由无法直接表达新 effort 能力；保留用户“要思考”
+            # 的意图，迁移到 high，而不是静默退回模型默认。
+            replacements["enabled"] = "high"
+        self.store.normalize_model_reasoning_routes(
+            profile.connection_id,
+            profile.model_id,
+            allowed,
+            replacements=replacements,
+        )
+        return allowed
+
+    def _apply_model_rules_to_profile(
+        self, profile: ModelProfile, connection: ModelConnection
+    ) -> ModelProfile:
+        if self._provider_config is None:
+            return profile
+        config = self._provider_config.load()
+        values = config.model_rule_values(
+            profile.model_id,
+            provider=connection.provider,
+            template_id=connection.template_id,
+            wire_api=profile.protocol or connection.wire_api,
+            base_url=connection.base_url,
+        )
+        if values:
+            if profile.capability_source == "probe":
+                # 真实探测结果优先于目录规则；配置更新只允许切换请求 Profile 或协议。
+                values = {
+                    key: value
+                    for key, value in values.items()
+                    if key in {"adapter", "protocol", "request_profile"}
+                }
+            profile = replace(
+                profile,
+                **values,
+                capability_source=(
+                    "probe" if profile.capability_source == "probe" else "catalog"
+                ),
+                capability_confidence=(
+                    profile.capability_confidence
+                    if profile.capability_source == "probe"
+                    else "high"
+                ),
+            )
+        selected_profile = config.request_profile(profile.request_profile)
+        if selected_profile is not None:
+            profile = apply_request_profile_definition(profile, selected_profile)
+        return profile
+
+    def _builtin_profile(
+        self,
+        connection: ModelConnection,
+        template: ProviderTemplate,
+        definition: BuiltinModelDefinition,
+        provider_config: ProviderConfig,
+    ) -> ModelProfile:
+        profile = ModelProfile(
+            connection.id,
+            definition.model_id,
+            definition.display_name,
+            context_window=definition.context_window,
+            max_output_tokens=definition.max_output_tokens,
+            supports_tools=definition.supports_tools,
+            supports_vision=definition.supports_vision,
+            supports_reasoning=definition.supports_reasoning,
+            reasoning_options=definition.reasoning_options,
+            adapter=definition.adapter or connection.default_adapter,
+            request_profile=definition.request_profile or normalize_request_profile(
+                None, definition.adapter or connection.default_adapter
+            ),
+            metadata_source=f"provider-config:{template.template_id}",
+            protocol=definition.wire_api or connection.wire_api,
+            capabilities_json=dict(definition.capabilities_json),
+            source="builtin",
+            enabled=definition.enabled,
+        )
+        enriched = self._catalog.enrich(
+            profile,
+            provider=connection.provider,
+            default_adapter=connection.default_adapter,
+        )
+        rule_values = provider_config.model_rule_values(
+            definition.model_id,
+            provider=connection.provider,
+            template_id=template.template_id,
+            wire_api=definition.wire_api or connection.wire_api,
+            base_url=connection.base_url,
+        )
+        if rule_values:
+            # 规则和目录都用于补全能力，但规则属于配置 revision，必须覆盖目录猜测；
+            # 模板模型上的显式字段仍拥有最高优先级。
+            enriched = replace(
+                enriched,
+                **rule_values,
+                capability_source="catalog",
+                capability_confidence="high",
+            )
+        if "request_profile" not in rule_values:
+            enriched = replace(
+                enriched,
+                request_profile=normalize_request_profile(None, enriched.adapter),
+            )
+        explicit = {
+            key: value
+            for key, value in {
+                "display_name": definition.display_name,
+                "context_window": definition.context_window,
+                "max_output_tokens": definition.max_output_tokens,
+                "supports_tools": definition.supports_tools,
+                "supports_vision": definition.supports_vision,
+                "supports_reasoning": definition.supports_reasoning,
+                "reasoning_options": definition.reasoning_options,
+                "adapter": definition.adapter,
+                "request_profile": definition.request_profile,
+                "protocol": definition.wire_api,
+            }.items()
+            if value not in (None, ())
+        }
+        if definition.capabilities_json:
+            explicit["capabilities_json"] = dict(definition.capabilities_json)
+        final = replace(
+            enriched,
+            **explicit,
+            source="builtin",
+            enabled=definition.enabled,
+        )
+        selected_profile = provider_config.request_profile(final.request_profile)
+        if selected_profile is not None:
+            final = apply_request_profile_definition(final, selected_profile)
+        return final
 
     def _connection(self, connection_id: str) -> ModelConnection:
         connection = self.store.get_connection(connection_id)
@@ -583,7 +922,7 @@ def normalize_base_url(value: Any) -> str:
         raise ModelSettingsValidationError("Base URL 不能包含用户名或密码")
     path = parsed.path.rstrip("/")
     for suffix in (
-        "/chat/completions", "/completions", "/responses", "/models", "/embeddings",
+        "/chat/completions", "/completions", "/responses", "/messages", "/models", "/embeddings",
     ):
         if path.endswith(suffix):
             path = path[: -len(suffix)].rstrip("/")
@@ -596,7 +935,7 @@ def _model_overrides(values: dict[str, Any]) -> dict[str, Any]:
     for key in (
         "display_name", "context_window", "max_output_tokens",
         "supports_tools", "supports_vision", "supports_reasoning",
-        "reasoning_options", "adapter", "protocol",
+        "reasoning_options", "adapter", "enabled", "protocol",
         "capabilities_json", "prompt_cache",
     ):
         if key not in values:
@@ -609,23 +948,122 @@ def _model_overrides(values: dict[str, Any]) -> dict[str, Any]:
         elif key == "adapter":
             value = _adapter(value)
         elif key == "protocol":
-            value = str(value or "chat_completions").strip()
-            if value not in {"chat_completions", "responses"}:
-                raise ModelSettingsValidationError("Wire API 无效")
+            value = _wire_api(value)
         elif key in {"capabilities_json", "prompt_cache"}:
             if not isinstance(value, dict):
                 raise ModelSettingsValidationError(f"{key} 必须是对象")
             value = dict(value)
+            if key == "capabilities_json":
+                _validate_capabilities_json(value)
+            else:
+                _validate_prompt_cache(value)
         elif key == "reasoning_options":
             if not isinstance(value, list) or any(str(item) not in REASONING_EFFORTS for item in value):
                 raise ModelSettingsValidationError("推理选项无效")
             value = list(dict.fromkeys(str(item) for item in value))
         elif key == "display_name":
             value = _required_text(value, "显示名称", 300)
+        elif key == "enabled":
+            if not isinstance(value, bool):
+                raise ModelSettingsValidationError("enabled 必须是布尔值")
         elif value is not None:
             value = bool(value)
         result[key] = value
     return result
+
+
+def _validate_capabilities_json(value: dict[str, Any]) -> None:
+    """校验运行时直接消费的高级能力对象，阻止结构错误进入模型快照。"""
+
+    for key in ("reasoning", "prompt_cache", "tool_schema"):
+        if key not in value:
+            continue
+        section = value[key]
+        if not isinstance(section, dict):
+            raise ModelSettingsValidationError(f"能力配置 {key} 必须是对象")
+    reasoning = value.get("reasoning")
+    if isinstance(reasoning, dict):
+        native = reasoning.get("native")
+        if native is not None and (
+            not isinstance(native, list) or any(not isinstance(item, str) for item in native)
+        ):
+            raise ModelSettingsValidationError("能力配置 reasoning.native 必须是字符串数组")
+        aliases = reasoning.get("aliases")
+        if aliases is not None and (
+            not isinstance(aliases, dict)
+            or any(not isinstance(key, str) or not isinstance(item, str) for key, item in aliases.items())
+        ):
+            raise ModelSettingsValidationError("能力配置 reasoning.aliases 必须是字符串映射")
+    if "prompt_cache" in value:
+        _validate_prompt_cache(value["prompt_cache"])
+    if "tool_schema" in value:
+        _validate_tool_schema(value["tool_schema"])
+
+
+def _validate_protocol_capabilities(value: dict[str, Any], label: str) -> None:
+    protocols = value.get("protocols")
+    if protocols is None:
+        return
+    if not isinstance(protocols, dict):
+        raise ModelSettingsValidationError(f"能力配置 {label}.protocols 必须是对象")
+    for protocol, capabilities in protocols.items():
+        if protocol not in WIRE_APIS:
+            raise ModelSettingsValidationError(f"能力配置 {label}.protocols 包含无效 Wire API")
+        if not isinstance(capabilities, dict):
+            raise ModelSettingsValidationError(f"能力配置 {label}.protocols.{protocol} 必须是对象")
+
+
+def _validate_prompt_cache(value: dict[str, Any]) -> None:
+    key_policy = value.get("key_policy")
+    if key_policy is not None and key_policy not in {"omit", "session", "custom"}:
+        raise ModelSettingsValidationError("能力配置 prompt_cache.key_policy 无效")
+    if value.get("custom_key") is not None and not isinstance(value["custom_key"], str):
+        raise ModelSettingsValidationError("能力配置 prompt_cache.custom_key 必须是字符串")
+    if value.get("retention") is not None and not isinstance(value["retention"], str):
+        raise ModelSettingsValidationError("能力配置 prompt_cache.retention 必须是字符串")
+    if value.get("explicit") is not None and not isinstance(value["explicit"], bool):
+        raise ModelSettingsValidationError("能力配置 prompt_cache.explicit 必须是布尔值")
+    _validate_protocol_capabilities(value, "prompt_cache")
+    protocols = value.get("protocols")
+    if isinstance(protocols, dict):
+        for protocol, capabilities in protocols.items():
+            if not isinstance(capabilities, dict):
+                continue
+            for key in (
+                "supports_cache_key",
+                "supports_retention",
+                "supports_explicit_cache",
+            ):
+                if capabilities.get(key) is not None and not isinstance(capabilities[key], bool):
+                    raise ModelSettingsValidationError(
+                        f"能力配置 prompt_cache.protocols.{protocol}.{key} 必须是布尔值"
+                    )
+            explicit_fields = capabilities.get("explicit_fields")
+            if explicit_fields is not None and not isinstance(explicit_fields, dict):
+                raise ModelSettingsValidationError(
+                    f"能力配置 prompt_cache.protocols.{protocol}.explicit_fields 必须是对象"
+                )
+
+
+def _validate_tool_schema(value: dict[str, Any]) -> None:
+    _validate_protocol_capabilities(value, "tool_schema")
+    protocols = value.get("protocols")
+    if isinstance(protocols, dict):
+        allowed_modes = {"explicit_epoch", "allowed_tools", "generic_dispatcher"}
+        for protocol, capabilities in protocols.items():
+            if not isinstance(capabilities, dict):
+                continue
+            mode = capabilities.get("mode")
+            if mode is not None and mode not in allowed_modes:
+                raise ModelSettingsValidationError(
+                    f"能力配置 tool_schema.protocols.{protocol}.mode 无效"
+                )
+            if capabilities.get("allowed_tools_field") is not None and not isinstance(
+                capabilities["allowed_tools_field"], str
+            ):
+                raise ModelSettingsValidationError(
+                    f"能力配置 tool_schema.protocols.{protocol}.allowed_tools_field 必须是字符串"
+                )
 
 
 def _adapter(value: Any) -> str:
@@ -633,6 +1071,13 @@ def _adapter(value: Any) -> str:
     if adapter not in ADAPTER_IDS:
         raise ModelSettingsValidationError("适配器无效")
     return adapter
+
+
+def _wire_api(value: Any) -> str:
+    wire_api = str(value or "").strip()
+    if wire_api not in WIRE_APIS:
+        raise ModelSettingsValidationError("Wire API 无效")
+    return wire_api
 
 
 def _capability(value: Any) -> str:

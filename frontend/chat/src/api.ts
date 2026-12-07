@@ -1,4 +1,5 @@
 import type { CapabilityRouteState, ExtensionScope, McpExtensionRecord, MessagePage, MessageRow, ModelCapability, ModelConnection, ModelProfile, ModelRoute, ModelSettingsPayload, PluginExtensionRecord, ProactiveNotificationRow, ProactiveSettings, ScheduledReminder, SessionSummary, SkillExtensionRecord, TurnNavigationEntry, UploadedFile, Workspace } from "./types";
+import type { ProviderConfigRuntimeStatus } from "./types";
 
 // 仅控制聊天页面的滚动分页，不参与模型上下文 token gate 或 checkpoint 边界。
 const MESSAGE_WINDOW_LIMIT = 60;
@@ -537,10 +538,25 @@ async function settingsRequest<T>(url: string, init?: RequestInit): Promise<T> {
   return payload;
 }
 
+export async function fetchProviderConfigStatus(): Promise<ProviderConfigRuntimeStatus | null> {
+  const payload = await settingsRequest<{ status?: ProviderConfigRuntimeStatus | null }>(
+    "/api/settings/provider-config/status",
+  );
+  return payload.status ?? null;
+}
+
+
 export async function fetchModelSettings(): Promise<ModelSettingsPayload> {
   const payload = await settingsRequest<Partial<ModelSettingsPayload>>("/api/settings");
   return {
     connections: payload.connections ?? [],
+    provider_config: payload.provider_config ?? {
+      schema_version: 1,
+      revision: 0,
+      request_profiles: [],
+      templates: [],
+    },
+    provider_config_sync: payload.provider_config_sync ?? null,
     default_route: payload.default_route ?? null,
     catalog: payload.catalog ?? {},
     routing_required: payload.routing_required ?? false,
@@ -644,9 +660,6 @@ export async function deleteModelConnection(id: string): Promise<void> {
   if (!response.ok) throw new Error("无法删除连接");
 }
 
-export async function testModelConnection(id: string): Promise<{ ok: boolean; connection_id: string; connection_name: string; model_count: number }> {
-  return settingsRequest(`/api/settings/connections/${encodeURIComponent(id)}/test`, { method: "POST" });
-}
 
 export async function refreshConnectionModels(id: string): Promise<{ items: ModelProfile[]; catalog_warning?: string | null }> {
   return settingsRequest(`/api/settings/connections/${encodeURIComponent(id)}/models/refresh`, { method: "POST" });
@@ -690,8 +703,4 @@ export async function saveDefaultModelRoute(route: ModelRoute): Promise<ModelRou
     method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(route),
   });
   return payload.route;
-}
-
-export async function updateModelCatalog(): Promise<{ updated_at: string; providers: number; models: number }> {
-  return settingsRequest("/api/settings/catalog/update", { method: "POST" });
 }

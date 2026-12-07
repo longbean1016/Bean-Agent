@@ -1,7 +1,8 @@
-"""OpenAI 兼容的语言模型调用层。
+"""统一的模型 Wire API 调用层。
 
-统一处理普通回复、流式增量、工具调用、请求重试和 Prompt Cache 指标，
-使 Agent 核心循环不依赖具体模型供应商的 SDK 返回结构。
+统一处理 Chat Completions、Responses、Anthropic Messages 的普通回复、
+流式增量、工具调用、请求重试和 Prompt Cache 指标，使 Agent 核心循环
+不依赖具体模型供应商的 SDK 返回结构。
 """
 
 from __future__ import annotations
@@ -9,11 +10,12 @@ from __future__ import annotations
 import asyncio
 import itertools
 import json
+import httpx
 import logging
 import os
 import re
 import tempfile
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,6 +28,8 @@ from agent.config_models import LLMConfig, VisionConfig
 from agent.context_budget import estimate_payload_tokens, estimate_tokens
 from agent.model_capabilities import resolve_context_window
 from agent.provider_cache import ProviderCachePolicy
+from wire_api import WIRE_APIS
+from agent.provider_profile import GENERIC_REQUEST_PROFILE, RequestProfileDefinition
 from agent.tool_schema_plan import (
     ToolSchemaPlan,
     ToolSchemaMode,
@@ -59,7 +63,7 @@ _CONTEXT_LENGTH_KEYWORDS = (
 
 # 只重试“相同请求稍后可能成功”的错误：限流、服务端故障和网关故障。
 # 400/401/403 等请求或鉴权错误必须立即暴露，重试不会改变结果。
-_RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+_RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504, 529}
 _RETRYABLE_KEYWORDS = (
     "429",
     "timeout",
@@ -73,6 +77,9 @@ _RETRYABLE_KEYWORDS = (
     "504",
     "rate limit",
     "too many requests",
+    "超时",
+    "连接失败",
+    "无法连接",
 )
 
 _SAFETY_ERROR_CODES = {
@@ -172,7 +179,7 @@ class ProviderStrategy:
     ) -> list[dict[str, Any]]:
         """规范通用消息，并移除非 DeepSeek 请求中的 reasoning 字段。"""
 
-        return _strip_reasoning_content(_normalize_chat_messages(messages))
+        return _strip_chat_provider_fields(_normalize_chat_messages(messages))
 
     def prepare_request(
         self,
@@ -193,6 +200,19 @@ class ProviderStrategy:
 
         value = str(requested_effort or "").strip().lower()
         return value or None
+
+    def apply_protocol_body(
+        self,
+        protocol: str,
+        body: dict[str, Any],
+        *,
+        source_extra_body: dict[str, Any],
+        model_id: str,
+        disable_thinking: bool,
+    ) -> dict[str, Any]:
+        """允许模型 Profile 在协议主体构造后应用声明式参数映射。"""
+
+        return body
 
     def build_request(
         self,
@@ -227,7 +247,10 @@ class ProviderStrategy:
             if match:
                 thinking = match.group(1).strip()
                 content = _THINK_RE.sub("", content).strip() or None
-        return content, thinking, {}
+        if thinking is None:
+            thinking = _reasoning_details_text(_get_field(message, "reasoning_details"))
+        fields = {"reasoning_content": thinking} if thinking else {}
+        return content, thinking, fields
 
     def extract_response(
         self,
@@ -237,6 +260,11 @@ class ProviderStrategy:
         """统一响应提取入口，保留旧 extract_message 兼容性。"""
 
         return self.extract_message(message, content)
+
+    def extract_protocol_reasoning(self, protocol: str, payload: Any) -> str | None:
+        """按模型 Profile 从非 Chat 协议的原始响应中提取思考文本。"""
+
+        return None
 
     def probe(self, model_id: str, requested_effort: str | None = None) -> dict[str, Any]:
         """返回协议静态能力，真实支持情况由 capability probe 覆盖。"""
@@ -265,229 +293,225 @@ class ProviderStrategy:
         return {**request, "stream": True}
 
 
-class DeepSeekStrategy(ProviderStrategy):
-    """处理 DeepSeek 的请求与响应协议差异。
+class ConfiguredRequestProfileStrategy(ProviderStrategy):
+    """直接执行声明式 Profile，不依赖厂商策略类或适配器注册表。"""
 
-    Strategy 只处理 DeepSeek 特有差异；重试、流式消费和 Cache 指标仍由
-    ``LLMProvider`` 统一负责。
-    """
+    def __init__(self, definition: RequestProfileDefinition) -> None:
+        self.definition = definition
 
-    def normalize_messages(
-        self, messages: list[dict[str, Any]]
-    ) -> list[dict[str, Any]]:
-        """复制并规范消息，同时移除 DeepSeek 文本接口不支持的图片块。"""
-
-        # 不为工具调用编造说明文本，只规范空 content；真实信息保留在 tool_calls。
+    def normalize_messages(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         normalized = _normalize_chat_messages(
-            messages, fill_tool_call_content=False
+            messages,
+            fill_tool_call_content=self.definition.fill_tool_call_content,
         )
-        return _strip_image_url_blocks(normalized)
+        if self.definition.strip_image_blocks:
+            normalized = _strip_image_url_blocks(normalized)
+        return _strip_chat_provider_fields(
+            normalized,
+            keep_reasoning_content=self.definition.keep_reasoning_content,
+        )
 
     def normalize_effort(self, model_id: str, requested_effort: str | None) -> str | None:
         value = super().normalize_effort(model_id, requested_effort)
-        if value == "medium":
-            return "high"
-        if value == "xhigh":
-            return "max"
-        return value
+        if value is None:
+            return None
+        return self.definition.normalize_effort_map.get(value, value)
 
-    def probe(self, model_id: str, requested_effort: str | None = None) -> dict[str, Any]:
-        return {
-            "model_id": model_id,
-            "protocol": "chat_completions",
-            "requested_effort": requested_effort,
-            "status": "unverified",
-            "reasoning": {
-                "mode": "effort",
-                "native": ["none", "low", "high", "max"],
-                "aliases": {"medium": "high", "xhigh": "max"},
-                "response_field": "reasoning_content",
-            },
-        }
-
-    def prepare_request(
+    def build_request(
         self,
         request: dict[str, Any],
-        extra_body: dict[str, Any],
+        extra_body: dict[str, Any] | None = None,
         *,
-        disable_thinking: bool,
-    ) -> None:
-        """映射 thinking 配置，并原地补充最终 DeepSeek 请求参数。"""
+        model_id: str = "",
+        disable_thinking: bool = False,
+    ) -> dict[str, Any]:
+        source_body = dict(request.get("extra_body") or {})
+        source_body.update(extra_body or {})
+        built = super().build_request(
+            request,
+            extra_body,
+            model_id=model_id,
+            disable_thinking=disable_thinking,
+        )
+        body = dict(built.pop("extra_body", {}) or {})
+        effort = self._canonical_effort(source_body, disable_thinking=disable_thinking)
 
-        # enable_thinking 是配置层的友好别名，DeepSeek 实际接受的是
-        # extra_body.thinking.type；pop 可避免把非协议字段继续发送给服务端。
-        thinking_enabled = extra_body.pop("enable_thinking", None)
-        reasoning_effort = extra_body.pop("reasoning_effort", None)
-        normalized_effort = str(reasoning_effort or "").strip().lower()
-        if normalized_effort == "none":
-            extra_body["thinking"] = {"type": "disabled"}
-            reasoning_effort = None
-        elif normalized_effort == "enabled":
-            extra_body["thinking"] = {"type": "enabled"}
-            reasoning_effort = None
-        thinking_requested = bool(thinking_enabled) or bool(reasoning_effort)
-        if _deepseek_thinking_enabled(extra_body):
-            thinking_requested = True
-
-        # 单次禁用拥有最高优先级：覆盖全局 enabled，同时禁止发送推理强度。
-        if disable_thinking:
-            extra_body["thinking"] = {"type": "disabled"}
-            reasoning_effort = None
-            thinking_requested = False
-        elif thinking_enabled is not None and "thinking" not in extra_body:
-            extra_body["thinking"] = {
-                "type": "enabled" if bool(thinking_enabled) else "disabled"
-            }
-            thinking_requested = bool(thinking_enabled)
-
-        # 将通用等级 xhigh 映射为 DeepSeek 接受的 max；thinking 被
-        # 明确关闭时不能继续发送 reasoning_effort，否则请求语义互相冲突。
-        if reasoning_effort and not _deepseek_thinking_disabled(extra_body):
-            request["reasoning_effort"] = self.normalize_effort(
-                request.get("model", ""), str(reasoning_effort)
+        # Profile 声明的输入别名只在归一化阶段读取；最终请求只保留规范字段，
+        # 避免同一请求同时携带 enable_thinking、thinking 和 reasoning_effort。
+        for key in self.definition.drop_extra_body_keys:
+            body.pop(key, None)
+        if self.definition.thinking_parameter and effort is not None:
+            _set_path(
+                body,
+                self.definition.thinking_parameter,
+                self.definition.thinking_disabled_value
+                if effort == "none"
+                else self.definition.thinking_enabled_value,
             )
+        self._apply_effort(built, body, effort)
+        for key, value in self.definition.extra_body.items():
+            body.setdefault(key, value)
+        if body:
+            built["extra_body"] = body
 
-        # Thinking 多轮协议要求 assistant 历史含 reasoning_content。只在
-        # 确实请求 thinking 时修复，且每条消息都复制，绝不污染 Session 原数据。
-        if thinking_requested and not _deepseek_thinking_disabled(extra_body):
-            messages = request.get("messages")
-            if isinstance(messages, list):
-                request["messages"] = _ensure_deepseek_reasoning_content(messages)
+        # token 上限字段名是模型协议差异，不能在 Wire API 层硬编码；仅在
+        # Profile 明确要求改名时移动，未配置的通用请求保持 max_tokens。
+        token_parameter = self.definition.token_limit_parameter
+        if token_parameter != "max_tokens" and "max_tokens" in built:
+            max_tokens = built.pop("max_tokens")
+            built[token_parameter] = max_tokens
 
-        if extra_body:
-            request["extra_body"] = extra_body
+        # 思考历史需要协议要求时，在发送前补齐 assistant 字段；只复制当前请求，
+        # 不能污染 Session 中保存的原始历史。明确关闭思考时不补齐。
+        thinking_requested = effort not in {None, "none"} and (
+            self.definition.thinking_requested_when_effort_present
+            or self.definition.ensure_tool_reasoning_content
+        )
+        if (
+            thinking_requested
+            and not disable_thinking
+            and isinstance(built.get("messages"), list)
+        ):
+            built["messages"] = _ensure_assistant_reasoning_content(built["messages"])
+        return built
+
+    def apply_protocol_body(
+        self,
+        protocol: str,
+        body: dict[str, Any],
+        *,
+        source_extra_body: dict[str, Any],
+        model_id: str,
+        disable_thinking: bool,
+    ) -> dict[str, Any]:
+        if disable_thinking:
+            return body
+        effort = self._canonical_effort(source_extra_body, disable_thinking=False)
+        if self.definition.thinking_parameter and effort is not None:
+            if self.definition.thinking_parameter != "thinking.type":
+                body.pop("thinking", None)
+            _set_path(
+                body,
+                self.definition.thinking_parameter,
+                self.definition.thinking_disabled_value
+                if effort == "none"
+                else self.definition.thinking_enabled_value,
+            )
+        if self.definition.reasoning_effort_parameter and effort is not None:
+            if self.definition.reasoning_effort_parameter != "reasoning.effort":
+                body.pop("reasoning", None)
+            self._write_effort(body, effort)
+        for key, value in self.definition.extra_body.items():
+            body.setdefault(key, value)
+        return body
+
+    def extract_protocol_reasoning(self, protocol: str, payload: Any) -> str | None:
+        return self._reasoning_from_paths(payload)
 
     def extract_message(
         self,
         message: Any,
         content: str | None,
     ) -> tuple[str | None, str | None, dict[str, Any]]:
-        """提取 DeepSeek reasoning，并保留工具续轮需要的原始字段。"""
-
-        reasoning = _get_field(message, "reasoning_content")
-        if reasoning is None:
-            return content, None, {}
-        text = str(reasoning)
-        return content, text, {"reasoning_content": text}
+        extracted_content, thinking, fields = super().extract_message(message, content)
+        if thinking is None:
+            thinking = self._reasoning_from_paths(message)
+            if thinking is not None:
+                fields = {self.definition.tool_reasoning_field: thinking}
+        return extracted_content, thinking, fields
 
     def provider_fields_for_tool_call(
         self,
         fields: dict[str, Any],
         request: dict[str, Any],
     ) -> dict[str, Any]:
-        """确保 thinking 工具调用的下一轮 assistant 消息字段完整。"""
-
-        # 明确关闭 thinking 时无需 reasoning_content；否则即使服务端没有返回
-        # 推理文本，也要补空字符串以满足 DeepSeek 工具续轮消息协议。
-        if _deepseek_thinking_disabled(dict(request.get("extra_body") or {})):
+        if not self.definition.ensure_tool_reasoning_content:
             return fields
-        if "reasoning_content" in fields:
+        # 工具续轮是否补字段必须复用同一套思考归一化逻辑，避免 disable 与
+        # enabled 两种表示在请求体和续轮字段之间出现分叉。
+        effort = self._canonical_effort(
+            dict(request.get("extra_body") or {}), disable_thinking=False
+        )
+        if effort == "none":
             return fields
-        return {**fields, "reasoning_content": ""}
+        field = self.definition.tool_reasoning_field
+        if field in fields:
+            return fields
+        return {**fields, field: ""}
 
-    def prepare_stream_request(
-        self, request: dict[str, Any]
-    ) -> dict[str, Any]:
-        """创建流式请求，并要求末尾返回 usage 供 Prompt Cache 观测。"""
-
-        stream_request = {**request, "stream": True}
-        stream_options = dict(stream_request.get("stream_options") or {})
-        stream_options["include_usage"] = True
-        stream_request["stream_options"] = stream_options
+    def prepare_stream_request(self, request: dict[str, Any]) -> dict[str, Any]:
+        stream_request = super().prepare_stream_request(request)
+        if self.definition.stream_include_usage:
+            stream_options = dict(stream_request.get("stream_options") or {})
+            stream_options["include_usage"] = True
+            stream_request["stream_options"] = stream_options
         return stream_request
 
-
-class DashScopeStrategy(ProviderStrategy):
-    """适配 DashScope/Qwen 兼容接口的 thinking 关闭语义。"""
-
-    def prepare_request(
-        self,
-        request: dict[str, Any],
-        extra_body: dict[str, Any],
-        *,
-        disable_thinking: bool,
-    ) -> None:
-        """单次禁用时清理其他推理字段，并发送 DashScope 专属开关。"""
-
-        effort = str(extra_body.pop("reasoning_effort", "") or "").strip().lower()
-        if disable_thinking or effort == "none":
-            _drop_thinking_keys(extra_body)
-            extra_body["enable_thinking"] = False
-        elif effort == "enabled":
-            extra_body.pop("thinking", None)
-            extra_body["enable_thinking"] = True
-        elif effort:
-            # 新版 DashScope reasoning 模型接受明确等级；enable_thinking 仍负责
-            # 打开 hybrid 模型的思考模式，两者表达不同维度，不能降级丢失等级。
-            extra_body.pop("thinking", None)
-            extra_body["enable_thinking"] = True
-            request["reasoning_effort"] = effort
-        if extra_body:
-            request["extra_body"] = extra_body
-
-    def extract_message(
-        self,
-        message: Any,
-        content: str | None,
-    ) -> tuple[str | None, str | None, dict[str, Any]]:
-        reasoning = _get_field(message, "reasoning_content")
-        if reasoning is None:
-            return super().extract_message(message, content)
-        text = str(reasoning)
-        return content, text, {"reasoning_content": text}
-
-    def probe(self, model_id: str, requested_effort: str | None = None) -> dict[str, Any]:
-        return {
-            "model_id": model_id,
-            "protocol": "chat_completions",
-            "requested_effort": requested_effort,
-            "status": "unverified",
-            "reasoning": {
-                "mode": "effort",
-                "native": ["none", "enabled", "low", "medium", "high", "max"],
-                "response_field": "reasoning_content",
-            },
-        }
-
-
-class OpenAIReasoningStrategy(ProviderStrategy):
-    """适配 OpenAI reasoning Chat Completions 的顶层参数。"""
-
-    def prepare_request(
-        self,
-        request: dict[str, Any],
-        extra_body: dict[str, Any],
-        *,
-        disable_thinking: bool,
-    ) -> None:
-        effort = extra_body.pop("reasoning_effort", None)
-        _drop_thinking_keys(extra_body)
+    def _canonical_effort(
+        self, source_body: dict[str, Any], *, disable_thinking: bool
+    ) -> str | None:
+        # 单次禁用优先于持久化配置；其次使用显式 effort，最后才兼容旧的
+        # enable_thinking/thinking 开关。这个顺序保证请求只产生一个规范档位。
         if disable_thinking:
-            effort = "none"
-        elif effort == "enabled":
-            # 开启但不指定等级等价于使用 OpenAI 模型自身的默认强度。
-            effort = None
-        if effort:
-            request["reasoning_effort"] = str(effort)
-        # 新 reasoning 模型使用 max_completion_tokens；保留这一差异在适配器内。
-        max_tokens = request.pop("max_tokens", None)
-        if max_tokens is not None:
-            request["max_completion_tokens"] = max_tokens
-        if extra_body:
-            request["extra_body"] = extra_body
+            return "none"
+        raw_effort = source_body.get("reasoning_effort")
+        if raw_effort is not None:
+            return self.normalize_effort("", str(raw_effort))
+        if "enable_thinking" in source_body:
+            return "enabled" if bool(source_body.get("enable_thinking")) else "none"
+        thinking = source_body.get("thinking")
+        if isinstance(thinking, dict):
+            thinking_type = str(thinking.get("type", "") or "").lower()
+            if thinking_type == "enabled":
+                return "enabled"
+            if thinking_type == "disabled":
+                return "none"
+        return None
 
-    def extract_message(
-        self,
-        message: Any,
-        content: str | None,
-    ) -> tuple[str | None, str | None, dict[str, Any]]:
-        for field in ("reasoning_content", "reasoning", "thinking_content"):
-            reasoning = _get_field(message, field)
-            if reasoning is not None:
-                text = str(reasoning)
-                return content, text, {field: text}
-        return super().extract_message(message, content)
+    def _apply_effort(
+        self, request: dict[str, Any], body: dict[str, Any], effort: str | None
+    ) -> None:
+        # enabled 表示使用模型默认强度，不应伪造成具体等级；none 只有 Profile
+        # 声明可发送时才保留。其余档位按声明位置写入，防止两套字段同时出现。
+        if effort is None:
+            return
+        if effort == "enabled" or (
+            effort == "none" and not self.definition.send_reasoning_effort_none
+        ):
+            return
+        parameter = self.definition.reasoning_effort_parameter
+        if not parameter:
+            return
+        if (
+            self.definition.reasoning_effort_location == "request"
+            or parameter != "reasoning_effort"
+        ):
+            body.pop("reasoning_effort", None)
+        target = (
+            request
+            if self.definition.reasoning_effort_location == "request"
+            else body
+        )
+        self._write_effort(target, effort)
 
+    def _write_effort(self, target: dict[str, Any], effort: str) -> None:
+        parameter = self.definition.reasoning_effort_parameter
+        if not parameter:
+            return
+        mapped = self.definition.reasoning_effort_map.get(effort, effort)
+        _set_path(target, parameter, mapped)
+
+    def _reasoning_from_paths(self, payload: Any) -> str | None:
+        # reasoning_details 是列表结构，必须先转成可展示文本；其他路径按
+        # 点号读取普通字段，保持 Profile 对响应形态的声明能力。
+        for path in self.definition.response_reasoning_paths:
+            value = _get_path(payload, path)
+            if path == "reasoning_details" or path.endswith(".reasoning_details"):
+                value = _reasoning_details_text(value)
+            if value is None or not str(value).strip():
+                continue
+            return str(value)
+        return None
 
 @dataclass(frozen=True, slots=True)
 class ProviderRequestSnapshot:
@@ -513,6 +537,7 @@ class WireAPIRequest:
     system_prompt: str
     prompt_cache_policy: ProviderCachePolicy | None
     tool_schema_plan: ToolSchemaPlan | None
+    api_key: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -736,6 +761,14 @@ class ChatCompletionsWireAdapter:
                 continue
 
             thinking_piece = _optional_text(_get_field(delta, "reasoning_content"))
+            if not thinking_piece:
+                # 部分 OpenAI-compatible 网关把推理增量命名为 reasoning；
+                # 该字段与 reasoning_content 语义相同，必须进入同一条展示链路。
+                thinking_piece = _optional_text(_get_field(delta, "reasoning"))
+            if not thinking_piece:
+                thinking_piece = _optional_text(_get_field(delta, "thinking_content"))
+            if not thinking_piece:
+                thinking_piece = _reasoning_details_text(_get_field(delta, "reasoning_details"))
             if thinking_piece:
                 thinking_parts.append(thinking_piece)
                 if not tool_call_seen:
@@ -857,6 +890,13 @@ class ResponsesWireAdapter:
         if converted_tools:
             body["tools"] = converted_tools
             body["tool_choice"] = _responses_tool_choice(request.tool_choice)
+        body = strategy.apply_protocol_body(
+            self.protocol,
+            body,
+            source_extra_body=request.extra_body,
+            model_id=request.model,
+            disable_thinking=request.disable_thinking,
+        )
         if request.prompt_cache_policy is not None:
             body.update(request.prompt_cache_policy.safe_request_fields)
         if (
@@ -901,6 +941,7 @@ class ResponsesWireAdapter:
         if on_content_delta is not None:
             return await self._stream(
                 client=client,
+                strategy=strategy,
                 body=final_body,
                 runtime=runtime,
                 on_content_delta=on_content_delta,
@@ -921,12 +962,16 @@ class ResponsesWireAdapter:
         output = _get_field(response, "output")
         if not isinstance(output, list):
             raise WireProtocolError("Responses 响应不包含 output 列表")
-        return _parse_responses_output(output, usage)
+        parsed = _parse_responses_output(output, usage)
+        return _apply_protocol_reasoning(
+            parsed, strategy, self.protocol, response
+        )
 
     async def _stream(
         self,
         *,
         client: Any,
+        strategy: ProviderStrategy,
         body: dict[str, Any],
         runtime: WireRuntimeOptions,
         on_content_delta: StreamCallback,
@@ -1012,7 +1057,9 @@ class ResponsesWireAdapter:
             parsed = _parse_responses_output(completed_output, usage)
             if not parsed.content and content_parts:
                 parsed.content = "".join(content_parts).strip() or None
-            return parsed
+            return _apply_protocol_reasoning(
+                parsed, strategy, self.protocol, {"output": completed_output}
+            )
 
         tool_calls: list[ToolCall] = []
         for item in completed_items:
@@ -1028,13 +1075,16 @@ class ResponsesWireAdapter:
         thinking = "".join(thinking_parts).strip() or None
         if content is None and thinking is None and not tool_calls:
             raise WireProtocolError("Responses 流未返回可用输出")
-        return LLMResponse(
+        result = LLMResponse(
             content=content,
             tool_calls=tool_calls,
             thinking=thinking,
             cache_prompt_tokens=(usage.prompt_tokens_total if usage else None),
             cache_hit_tokens=(usage.cache_read_tokens if usage else None),
             usage=usage,
+        )
+        return _apply_protocol_reasoning(
+            result, strategy, self.protocol, {"output": completed_items}
         )
 
 
@@ -1383,10 +1433,593 @@ def _is_retryable(error: Exception) -> bool:
     return any(keyword in text for keyword in _RETRYABLE_KEYWORDS)
 
 
+_ANTHROPIC_VERSION = "2023-06-01"
+_ANTHROPIC_REASONING_BUDGETS = {
+    "enabled": 2048,
+    "minimal": 1024,
+    "low": 2048,
+    "medium": 4096,
+    "high": 8192,
+    "xhigh": 16384,
+    "max": 32000,
+}
+
+
+class AnthropicMessagesWireAdapter:
+    """使用 Anthropic Messages 原生请求与 SSE 事件，保持统一响应边界。"""
+
+    protocol = "anthropic_messages"
+
+    async def send(
+        self,
+        *,
+        client: Any,
+        strategy: ProviderStrategy,
+        request: WireAPIRequest,
+        runtime: WireRuntimeOptions,
+        on_content_delta: StreamCallback | None,
+        on_usage: UsageCallback | None,
+        on_request: RequestObserver | None,
+    ) -> LLMResponse:
+        system, messages = _anthropic_messages(request.messages, request.system_prompt)
+        tools = _anthropic_tools(request.tools or [])
+        body: dict[str, Any] = {
+            "model": request.model,
+            "max_tokens": request.max_tokens,
+            "messages": messages,
+        }
+        if system:
+            body["system"] = system
+        if tools:
+            body["tools"] = tools
+            body["tool_choice"] = _anthropic_tool_choice(request.tool_choice)
+        body.update(_anthropic_extra_body(
+            request.extra_body,
+            max_tokens=request.max_tokens,
+            disable_thinking=request.disable_thinking,
+        ))
+        body = strategy.apply_protocol_body(
+            self.protocol,
+            body,
+            source_extra_body=request.extra_body,
+            model_id=request.model,
+            disable_thinking=request.disable_thinking,
+        )
+        if on_request is not None:
+            try:
+                observed_messages = (
+                    [{"role": "system", "content": system}] if system else []
+                ) + messages
+                on_request(ProviderRequestSnapshot(
+                    protocol=self.protocol,
+                    messages=tuple(observed_messages),
+                    tools=tuple(tools),
+                    properties={
+                        key: value
+                        for key, value in body.items()
+                        if key not in {"system", "messages", "tools"}
+                    },
+                ))
+            except RequestPrefixGuardRejected:
+                raise
+            except Exception as error:
+                logger.warning("LLM 请求诊断回调失败 error=%s", error)
+
+        url = _anthropic_messages_url(runtime.base_url)
+        headers = {
+            "x-api-key": request.api_key,
+            "anthropic-version": _ANTHROPIC_VERSION,
+            "content-type": "application/json",
+        }
+        if on_content_delta is not None:
+            return await self._stream(
+                client=client,
+                strategy=strategy,
+                url=url,
+                headers=headers,
+                body={**body, "stream": True},
+                runtime=runtime,
+                on_content_delta=on_content_delta,
+                on_usage=on_usage,
+            )
+        response = await _create_response_with_retry(
+            request=body,
+            runtime=runtime,
+            create=lambda: _anthropic_post(client, url, headers, body, runtime),
+        )
+        payload = _anthropic_json(response)
+        usage = _extract_provider_usage(_get_field(payload, "usage"))
+        await ChatCompletionsWireAdapter._notify_usage(on_usage, usage)
+        result = _parse_anthropic_message(payload, usage)
+        return _apply_protocol_reasoning(result, strategy, self.protocol, payload)
+
+    async def _stream(
+        self,
+        *,
+        client: Any,
+        strategy: ProviderStrategy,
+        url: str,
+        headers: dict[str, str],
+        body: dict[str, Any],
+        runtime: WireRuntimeOptions,
+        on_content_delta: StreamCallback,
+        on_usage: UsageCallback | None,
+    ) -> LLMResponse:
+        for attempt in range(runtime.max_retries + 1):
+            # 只有尚未收到任何 SSE 事件时才允许重试，避免重复输出或重复工具副作用。
+            state = {"committed": False}
+            try:
+                return await self._stream_once(
+                    client=client,
+                    strategy=strategy,
+                    url=url,
+                    headers=headers,
+                    body=body,
+                    runtime=runtime,
+                    on_content_delta=on_content_delta,
+                    on_usage=on_usage,
+                    state=state,
+                )
+            except WireTransportError as error:
+                if state["committed"] or not _is_retryable(error) or attempt >= runtime.max_retries:
+                    raise
+                wait_seconds = min(4.0, 0.5 * (2 ** attempt))
+                logger.warning(
+                    "Anthropic Messages 流式请求重试 attempt=%d error=%s",
+                    attempt + 1,
+                    error,
+                )
+                await asyncio.sleep(wait_seconds)
+        raise RuntimeError("Anthropic Messages 流式请求在未返回结果的情况下结束")
+
+    async def _stream_once(
+        self,
+        *,
+        client: Any,
+        strategy: ProviderStrategy,
+        url: str,
+        headers: dict[str, str],
+        body: dict[str, Any],
+        runtime: WireRuntimeOptions,
+        on_content_delta: StreamCallback,
+        on_usage: UsageCallback | None,
+        state: dict[str, bool],
+    ) -> LLMResponse:
+        # Anthropic SSE 以 block index 聚合增量；必须在收到完整事件后再消费，
+        # 且工具块出现后不再转发临时文本，避免 UI 展示已被模型撤回的片段。
+        blocks: dict[int, dict[str, Any]] = {}
+        usage_payload: dict[str, Any] = {}
+        usage: ProviderUsage | None = None
+        tool_seen = False
+        completed = False
+        try:
+            async with client.stream(
+                "POST", url, headers=headers, json=body, timeout=runtime.request_timeout_s
+            ) as response:
+                if not (200 <= int(response.status_code) < 300):
+                    await response.aread()
+                    raise WireTransportError(
+                        f"Anthropic Messages 请求失败（HTTP {response.status_code}）",
+                        status_code=int(response.status_code),
+                    )
+                async for event in _anthropic_sse_events(
+                    response,
+                    idle_timeout_s=runtime.stream_idle_timeout_s,
+                ):
+                    state["committed"] = True
+                    event_type = str(event.get("type") or "")
+                    if event_type == "message_start":
+                        message = event.get("message")
+                        raw_usage = _get_field(message, "usage")
+                        if isinstance(raw_usage, dict):
+                            usage_payload.update(raw_usage)
+                            usage = _extract_provider_usage(usage_payload)
+                            await ChatCompletionsWireAdapter._notify_usage(on_usage, usage)
+                        continue
+                    if event_type == "content_block_start":
+                        index = int(event.get("index") or 0)
+                        block = dict(event.get("content_block") or {})
+                        block_type = str(block.get("type") or "")
+                        block["_input_json"] = ""
+                        if block_type == "text":
+                            block["text"] = str(block.get("text") or "")
+                        elif block_type == "thinking":
+                            block["thinking"] = str(block.get("thinking") or "")
+                            block["signature"] = str(block.get("signature") or "")
+                        elif block_type == "tool_use":
+                            tool_seen = True
+                            block["input"] = dict(block.get("input") or {})
+                        blocks[index] = block
+                        continue
+                    if event_type == "content_block_delta":
+                        index = int(event.get("index") or 0)
+                        block = blocks.setdefault(index, {"type": "", "_input_json": ""})
+                        delta = dict(event.get("delta") or {})
+                        delta_type = str(delta.get("type") or "")
+                        if delta_type == "text_delta":
+                            piece = str(delta.get("text") or "")
+                            if piece:
+                                block["text"] = str(block.get("text") or "") + piece
+                                if not tool_seen:
+                                    await on_content_delta({"content_delta": piece})
+                        elif delta_type == "thinking_delta":
+                            piece = str(delta.get("thinking") or "")
+                            if piece:
+                                block["thinking"] = str(block.get("thinking") or "") + piece
+                                if not tool_seen:
+                                    await on_content_delta({"thinking_delta": piece})
+                        elif delta_type == "signature_delta":
+                            block["signature"] = str(block.get("signature") or "") + str(delta.get("signature") or "")
+                        elif delta_type == "input_json_delta":
+                            block["_input_json"] = str(block.get("_input_json") or "") + str(delta.get("partial_json") or "")
+                        continue
+                    if event_type == "content_block_stop":
+                        index = int(event.get("index") or 0)
+                        block = blocks.get(index)
+                        if block and block.get("type") == "tool_use":
+                            raw_input = str(block.pop("_input_json", "") or "")
+                            if raw_input:
+                                block["input"] = _parse_arguments(raw_input)
+                        continue
+                    if event_type == "message_delta":
+                        raw_usage = event.get("usage")
+                        if isinstance(raw_usage, dict):
+                            usage_payload.update(raw_usage)
+                            usage = _extract_provider_usage(usage_payload)
+                            await ChatCompletionsWireAdapter._notify_usage(on_usage, usage)
+                        continue
+                    if event_type == "message_stop":
+                        completed = True
+                        break
+                    if event_type == "error":
+                        error = event.get("error")
+                        raise WireProtocolError(
+                            f"Anthropic Messages 流式错误: {_get_field(error, 'message') or 'unknown'}"
+                        )
+        except asyncio.TimeoutError as error:
+            raise WireTransportError("Anthropic Messages 流式请求超时") from error
+        except httpx.TimeoutException as error:
+            raise WireTransportError("Anthropic Messages 流式请求超时") from error
+        except httpx.HTTPError as error:
+            raise WireTransportError("Anthropic Messages 流式连接失败") from error
+        if not completed:
+            raise WireProtocolError("Anthropic Messages 流在 message_stop 前结束")
+        content_blocks = [
+            _clean_anthropic_block(blocks[index])
+            for index in sorted(blocks)
+            if blocks[index].get("type")
+        ]
+        result = _parse_anthropic_content(content_blocks, usage)
+        if result.content is None and result.thinking is None and not result.tool_calls:
+            raise WireProtocolError("Anthropic Messages 流未返回可用输出")
+        return _apply_protocol_reasoning(
+            result, strategy, self.protocol, {"content": content_blocks}
+        )
+
+def _anthropic_messages_url(base_url: str) -> str:
+    # 网关通常提供 /anthropic 根路径，Anthropic 兼容层再追加 /v1/messages；
+    # 已填写 /v1 的地址保持原样，避免产生 /v1/v1。
+    parsed = urlsplit((base_url or "").strip())
+    path = parsed.path.rstrip("/")
+    if path.endswith("/messages"):
+        return urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
+    if not path.endswith("/v1"):
+        path = f"{path}/v1" if path else "/v1"
+    return urlunsplit((parsed.scheme, parsed.netloc, f"{path}/messages", "", ""))
+
+
+def _anthropic_post(
+    client: Any,
+    url: str,
+    headers: dict[str, str],
+    body: dict[str, Any],
+    runtime: WireRuntimeOptions,
+) -> Awaitable[Any]:
+    async def request() -> Any:
+        try:
+            response = await client.post(
+                url,
+                headers=headers,
+                json=body,
+                timeout=runtime.request_timeout_s,
+            )
+        except httpx.TimeoutException as error:
+            raise WireTransportError("Anthropic Messages 请求超时") from error
+        except httpx.HTTPError as error:
+            raise WireTransportError("Anthropic Messages 连接失败") from error
+        if not (200 <= int(response.status_code) < 300):
+            text = str(getattr(response, "text", "") or "")
+            raise WireTransportError(
+                f"Anthropic Messages 请求失败（HTTP {response.status_code}）{text[:300]}",
+                status_code=int(response.status_code),
+            )
+        return response
+    return request()
+
+
+def _anthropic_json(response: Any) -> dict[str, Any]:
+    try:
+        payload = response.json()
+    except ValueError as error:
+        raise WireProtocolError("Anthropic Messages 响应不是有效 JSON") from error
+    if not isinstance(payload, dict):
+        raise WireProtocolError("Anthropic Messages 响应必须是 JSON 对象")
+    if str(payload.get("type") or "") == "error":
+        error = payload.get("error")
+        raise WireProtocolError(f"Anthropic Messages 返回错误: {_get_field(error, 'message') or 'unknown'}")
+    return payload
+
+
+def _anthropic_messages(
+    messages: list[dict[str, Any]],
+    system_prompt: str,
+) -> tuple[str, list[dict[str, Any]]]:
+    # Anthropic 只接受顶层 system 和 user/assistant 消息；工具结果必须回填为
+    # user content block，否则下一轮工具调用无法与原 tool_use id 关联。
+    full_messages = list(messages)
+    if system_prompt and not full_messages:
+        full_messages = [{"role": "system", "content": system_prompt}]
+    elif system_prompt and not (
+        full_messages and full_messages[0].get("role") == "system"
+    ):
+        full_messages.insert(0, {"role": "system", "content": system_prompt})
+    merged = _merge_leading_system_messages(full_messages)
+    system_parts: list[str] = []
+    converted: list[dict[str, Any]] = []
+    leading = True
+    for message in merged:
+        role = str(message.get("role") or "")
+        content = message.get("content")
+        if leading and role in {"system", "developer"}:
+            text = _optional_text(content)
+            if text:
+                system_parts.append(text)
+            continue
+        leading = False
+        if role in {"system", "developer"}:
+            role = "user"
+            content = f"System update:\n{content}"
+        if role == "user":
+            blocks = _anthropic_content_blocks(content)
+            if blocks:
+                _append_anthropic_message(converted, "user", blocks)
+            continue
+        if role == "assistant":
+            blocks: list[dict[str, Any]] = []
+            raw_blocks = message.get("anthropic_content")
+            # 已保存的 Anthropic blocks 才是完整事实源；再次按 tool_calls 生成会重复 tool_use。
+            # 原始 blocks 同时包含 thinking signature 和 tool_use；优先重放它，
+            # 再从 tool_calls 生成会重复工具块并破坏后续请求。
+            if isinstance(raw_blocks, list):
+                blocks.extend(dict(block) for block in raw_blocks if isinstance(block, dict))
+            else:
+                text = _optional_text(content)
+                if text:
+                    blocks.append({"type": "text", "text": text})
+                for call in message.get("tool_calls") or []:
+                    function = dict(_get_field(call, "function") or {})
+                    blocks.append({
+                        "type": "tool_use",
+                        "id": str(_get_field(call, "id") or ""),
+                        "name": str(function.get("name") or ""),
+                        "input": _parse_arguments(str(function.get("arguments") or "{}")),
+                    })
+            if blocks:
+                _append_anthropic_message(converted, "assistant", blocks)
+            continue
+        if role == "tool":
+            _append_anthropic_message(converted, "user", [{
+                "type": "tool_result",
+                "tool_use_id": str(message.get("tool_call_id") or ""),
+                "content": str(content or ""),
+            }])
+    return "\n\n".join(system_parts), converted
+
+
+def _append_anthropic_message(
+    messages: list[dict[str, Any]],
+    role: str,
+    blocks: list[dict[str, Any]],
+) -> None:
+    if messages and messages[-1].get("role") == role:
+        messages[-1]["content"].extend(blocks)
+    else:
+        messages.append({"role": role, "content": blocks})
+
+
+def _anthropic_content_blocks(content: Any) -> list[dict[str, Any]]:
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}] if content else []
+    if not isinstance(content, list):
+        text = _optional_text(content)
+        return [{"type": "text", "text": text}] if text else []
+    blocks: list[dict[str, Any]] = []
+    for item in content:
+        if not isinstance(item, dict):
+            continue
+        item_type = str(item.get("type") or "")
+        if item_type in {"text", "input_text"}:
+            text = str(item.get("text") or "")
+            if text:
+                blocks.append({"type": "text", "text": text})
+            continue
+        if item_type in {"image_url", "input_image"}:
+            image = item.get("image_url")
+            url = str(image.get("url") if isinstance(image, dict) else image or item.get("url") or "")
+            if url.startswith("data:"):
+                header, _, data = url.partition(",")
+                media_type = header.removeprefix("data:").split(";", 1)[0] or "image/png"
+                blocks.append({"type": "image", "source": {"type": "base64", "media_type": media_type, "data": data}})
+            elif url:
+                blocks.append({"type": "image", "source": {"type": "url", "url": url}})
+    return blocks
+
+
+def _anthropic_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    converted: list[dict[str, Any]] = []
+    for tool in tools:
+        function = _get_field(tool, "function")
+        if not isinstance(function, dict):
+            continue
+        item: dict[str, Any] = {
+            "name": str(function.get("name") or ""),
+            "description": str(function.get("description") or ""),
+            "input_schema": dict(function.get("parameters") or {"type": "object"}),
+        }
+        if "strict" in function:
+            item["strict"] = bool(function["strict"])
+        converted.append(item)
+    return converted
+
+
+def _anthropic_tool_choice(choice: str | dict[str, Any]) -> dict[str, Any]:
+    if isinstance(choice, dict):
+        function = _get_field(choice, "function")
+        name = str(_get_field(function, "name") or _get_field(choice, "name") or "")
+        if name:
+            return {"type": "tool", "name": name}
+        choice = str(_get_field(choice, "type") or "auto")
+    value = str(choice or "auto").strip().lower()
+    if value in {"required", "any"}:
+        return {"type": "any"}
+    if value == "none":
+        return {"type": "none"}
+    return {"type": "auto"}
+
+
+def _anthropic_extra_body(
+    extra_body: dict[str, Any],
+    *,
+    max_tokens: int,
+    disable_thinking: bool,
+) -> dict[str, Any]:
+    # Anthropic 缓存字段位于内容 block，不是顶层请求字段；未知缓存能力必须安全省略。
+    allowed = {"temperature", "top_p", "top_k", "stop_sequences", "metadata", "thinking"}
+    body = {key: value for key, value in extra_body.items() if key in allowed}
+    if disable_thinking:
+        body.pop("thinking", None)
+        return body
+    effort = str(extra_body.get("reasoning_effort") or "").strip().lower()
+    if effort and effort != "none" and "thinking" not in body:
+        budget = _ANTHROPIC_REASONING_BUDGETS.get(effort)
+        if budget is not None and max_tokens > 1024:
+            body["thinking"] = {
+                "type": "enabled",
+                "budget_tokens": min(budget, max_tokens - 1),
+            }
+    thinking = body.get("thinking")
+    if (
+        isinstance(thinking, dict)
+        and str(thinking.get("type") or "").lower() == "enabled"
+    ):
+        # Anthropic extended thinking 要求采样参数保持默认值；继续发送
+        # temperature/top_p/top_k 会被原生端点拒绝。
+        for key in ("temperature", "top_p", "top_k"):
+            body.pop(key, None)
+    return body
+
+
+def _parse_anthropic_message(
+    payload: dict[str, Any],
+    usage: ProviderUsage | None,
+) -> LLMResponse:
+    blocks = payload.get("content")
+    if not isinstance(blocks, list):
+        raise WireProtocolError("Anthropic Messages 响应不包含 content 列表")
+    return _parse_anthropic_content(blocks, usage)
+
+
+def _parse_anthropic_content(
+    blocks: list[Any],
+    usage: ProviderUsage | None,
+) -> LLMResponse:
+    content_parts: list[str] = []
+    thinking_parts: list[str] = []
+    tool_calls: list[ToolCall] = []
+    normalized_blocks: list[dict[str, Any]] = []
+    for raw in blocks:
+        if not isinstance(raw, dict):
+            continue
+        block = dict(raw)
+        normalized_blocks.append(block)
+        block_type = str(block.get("type") or "")
+        if block_type == "text":
+            text = str(block.get("text") or "")
+            if text:
+                content_parts.append(text)
+        elif block_type == "thinking":
+            thinking = str(block.get("thinking") or "")
+            if thinking:
+                thinking_parts.append(thinking)
+        elif block_type == "tool_use":
+            tool_calls.append(ToolCall(
+                id=str(block.get("id") or ""),
+                name=str(block.get("name") or ""),
+                arguments=dict(block.get("input") or {}),
+            ))
+    content = "".join(content_parts).strip() or None
+    thinking = "".join(thinking_parts).strip() or None
+    return LLMResponse(
+        content=content,
+        tool_calls=tool_calls,
+        thinking=thinking,
+        cache_prompt_tokens=(usage.prompt_tokens_total if usage else None),
+        cache_hit_tokens=(usage.cache_read_tokens if usage else None),
+        usage=usage,
+        provider_fields={"anthropic_content": normalized_blocks},
+    )
+
+
+def _clean_anthropic_block(block: dict[str, Any]) -> dict[str, Any]:
+    cleaned = {key: value for key, value in block.items() if not key.startswith("_")}
+    if cleaned.get("type") == "thinking" and not cleaned.get("signature"):
+        cleaned.pop("signature", None)
+    return cleaned
+
+
+async def _anthropic_sse_events(
+    response: Any,
+    *,
+    idle_timeout_s: float,
+) -> AsyncIterator[dict[str, Any]]:
+    data_lines: list[str] = []
+    lines = aiter(response.aiter_lines())
+    while True:
+        try:
+            line = await asyncio.wait_for(anext(lines), timeout=idle_timeout_s)
+        except StopAsyncIteration:
+            break
+        if line == "":
+            if data_lines:
+                raw = "\n".join(data_lines)
+                data_lines = []
+                try:
+                    payload = json.loads(raw)
+                except ValueError as error:
+                    raise WireProtocolError("Anthropic Messages SSE data 不是有效 JSON") from error
+                if isinstance(payload, dict):
+                    yield payload
+            continue
+        if line.startswith("data:"):
+            data_lines.append(line[5:].lstrip())
+    if data_lines:
+        try:
+            payload = json.loads("\n".join(data_lines))
+        except ValueError as error:
+            raise WireProtocolError("Anthropic Messages SSE data 不是有效 JSON") from error
+        if isinstance(payload, dict):
+            yield payload
+
+
+
+
 _WIRE_ADAPTERS: dict[str, type[WireAPIAdapter]] = {
     ChatCompletionsWireAdapter.protocol: ChatCompletionsWireAdapter,
     ResponsesWireAdapter.protocol: ResponsesWireAdapter,
+    AnthropicMessagesWireAdapter.protocol: AnthropicMessagesWireAdapter,
 }
+if frozenset(_WIRE_ADAPTERS) != WIRE_APIS:
+    raise RuntimeError("Wire API 设置白名单与 Provider 适配器注册表不一致")
 
 
 def supported_wire_apis() -> tuple[str, ...]:
@@ -1396,7 +2029,7 @@ def supported_wire_apis() -> tuple[str, ...]:
 
 
 class LLMProvider:
-    """封装 OpenAI Chat Completions 兼容接口。
+    """封装多种 Wire API，并向 Agent 核心暴露统一调用边界。
 
     Provider 是 SDK 与业务之间的适配层：上游只使用 BeanAgent 自己的
     ``LLMResponse`` 和 ``ToolCall``，不直接依赖 OpenAI SDK 的对象类型。
@@ -1419,9 +2052,15 @@ class LLMProvider:
         """使用注入的配置创建客户端，不在模块内读取 TOML 或环境变量。"""
 
         normalized_base_url = _normalize_openai_base_url(config.base_url)
-        self._client = AsyncOpenAI(
-            api_key=config.api_key,
-            base_url=normalized_base_url,
+        self._wire_api = str(wire_api or "").strip()
+        # Anthropic 使用独立 HTTP transport，不应为它创建未使用的 OpenAI 客户端。
+        self._client: Any = (
+            None
+            if self._wire_api == AnthropicMessagesWireAdapter.protocol
+            else AsyncOpenAI(
+                api_key=config.api_key,
+                base_url=normalized_base_url,
+            )
         )
         self._base_url = normalized_base_url or ""
         self._provider_name = config.provider
@@ -1440,8 +2079,9 @@ class LLMProvider:
         self._system_prompt = config.system_prompt
         self._extra_body = dict(config.extra_body)
         self._strategy = strategy
+        self._api_key = config.api_key
+        self._http_client: httpx.AsyncClient | None = None
         self._runtime_id_override = str(runtime_id or "")
-        self._wire_api = str(wire_api or "").strip()
         adapter_type = _WIRE_ADAPTERS.get(self._wire_api)
         self._wire_adapter: WireAPIAdapter | None = (
             adapter_type() if adapter_type is not None else None
@@ -1522,6 +2162,12 @@ class LLMProvider:
         return self._context_window
 
     @property
+    def system_prompt(self) -> str:
+        """返回每次请求都会注入的 Provider 级系统提示。"""
+
+        return self._system_prompt
+
+    @property
     def context_window_source(self) -> str:
         """返回上下文容量来源，供 gate 诊断和前端提示使用。"""
 
@@ -1567,10 +2213,8 @@ class LLMProvider:
         """
 
         selected_model = model or self._model
-        strategy = self._strategy or _select_provider_strategy(
-            provider_name=self._provider_name,
-            base_url=self._base_url,
-            model=selected_model,
+        strategy = self._strategy or ConfiguredRequestProfileStrategy(
+            GENERIC_REQUEST_PROFILE
         )
         merged_extra_body = dict(self._extra_body)
         if extra_body:
@@ -1578,6 +2222,12 @@ class LLMProvider:
         adapter = self._wire_adapter
         if adapter is None:
             raise ValueError(f"不支持的 Wire API: {self._wire_api or '<empty>'}")
+        adapter_client: Any = self._client
+        if self._wire_api == AnthropicMessagesWireAdapter.protocol:
+            # Anthropic Messages 不是 OpenAI SDK 的请求形态，使用独立 HTTP 客户端保持协议边界。
+            if self._http_client is None:
+                self._http_client = httpx.AsyncClient()
+            adapter_client = self._http_client
         if (
             prompt_cache_policy is not None
             and prompt_cache_policy.protocol
@@ -1585,7 +2235,7 @@ class LLMProvider:
         ):
             raise ValueError("Provider Cache Policy 与 Wire API 不匹配")
         return await adapter.send(
-            client=self._client,
+            client=adapter_client,
             strategy=strategy,
             request=WireAPIRequest(
                 messages=list(messages),
@@ -1602,6 +2252,7 @@ class LLMProvider:
                 system_prompt=self._system_prompt,
                 prompt_cache_policy=prompt_cache_policy,
                 tool_schema_plan=tool_schema_plan,
+                api_key=self._api_key,
             ),
             runtime=WireRuntimeOptions(
                 base_url=self._base_url,
@@ -1655,7 +2306,19 @@ class LLMProvider:
 
         if self._closed:
             return
-        await self._client.close()
+        errors: list[Exception] = []
+        if self._client is not None:
+            try:
+                await self._client.close()
+            except Exception as error:
+                errors.append(error)
+        if self._http_client is not None:
+            try:
+                await self._http_client.aclose()
+            except Exception as error:
+                errors.append(error)
+        if errors:
+            raise errors[0]
         self._closed = True
 
 def _merge_leading_system_messages(
@@ -1686,33 +2349,13 @@ def _normalize_openai_base_url(base_url: str | None) -> str | None:
         return None
     parsed = urlsplit(text)
     path = parsed.path.rstrip("/")
-    for suffix in ("/chat/completions", "/completions", "/responses"):
+    for suffix in ("/chat/completions", "/completions", "/responses", "/messages"):
         if path.endswith(suffix):
             path = path[: -len(suffix)].rstrip("/")
             break
     return urlunsplit(
         (parsed.scheme, parsed.netloc, path, parsed.query, parsed.fragment)
     )
-
-
-def _select_provider_strategy(
-    *,
-    provider_name: str,
-    base_url: str,
-    model: str,
-) -> ProviderStrategy:
-    """根据配置特征选择策略，兼容 provider 名称缺失的旧配置。"""
-
-    provider_text = f"{provider_name} {base_url} {model}".lower()
-    if "deepseek" in provider_text:
-        return DeepSeekStrategy()
-    if (
-        "dashscope.aliyuncs.com" in provider_text
-        or "dashscope" in provider_text
-        or "xiaomimimo.com" in provider_text
-    ):
-        return DashScopeStrategy()
-    return ProviderStrategy()
 
 
 def _drop_thinking_keys(extra_body: dict[str, Any]) -> None:
@@ -1722,50 +2365,35 @@ def _drop_thinking_keys(extra_body: dict[str, Any]) -> None:
         extra_body.pop(key, None)
 
 
-def _strip_reasoning_content(
+def _strip_chat_provider_fields(
     messages: list[dict[str, Any]],
+    *,
+    keep_reasoning_content: bool = False,
 ) -> list[dict[str, Any]]:
-    """非 DeepSeek 请求不发送其专属 reasoning_content 字段。"""
+    """移除仅属于其他 Wire API 的消息字段。
 
+    Anthropic 的 ``anthropic_content`` 是原生 block 的完整事实源，但
+    Chat Completions 供应商会把它当未知字段并拒绝请求。DeepSeek 仍需
+    ``reasoning_content`` 续接工具轮次，因此只在非 DeepSeek 链删除该字段。
+    """
+
+    private_fields = {"anthropic_content"}
+    if not keep_reasoning_content:
+        private_fields.add("reasoning_content")
     return [
-        {key: value for key, value in message.items() if key != "reasoning_content"}
+        {key: value for key, value in message.items() if key not in private_fields}
         for message in messages
     ]
 
 
-def _deepseek_thinking_disabled(extra_body: dict[str, Any]) -> bool:
-    """判断 DeepSeek 原生 thinking 配置是否明确关闭。"""
-
-    thinking = extra_body.get("thinking")
-    if not isinstance(thinking, dict):
-        return False
-    return str(thinking.get("type", "") or "").lower() == "disabled"
-
-
-def _deepseek_thinking_enabled(extra_body: dict[str, Any]) -> bool:
-    """判断 DeepSeek 原生 thinking 配置是否明确开启。"""
-
-    thinking = extra_body.get("thinking")
-    if not isinstance(thinking, dict):
-        return False
-    return str(thinking.get("type", "") or "").lower() == "enabled"
-
-
-def _normalize_deepseek_effort(value: str) -> str:
-    """把通用推理强度名称转换为 DeepSeek 接受的名称。"""
-
-    effort = value.strip().lower()
-    return "max" if effort == "xhigh" else effort
-
-
-def _ensure_deepseek_reasoning_content(
+def _ensure_assistant_reasoning_content(
     messages: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """为 thinking 历史中的 assistant 消息补齐 reasoning_content。
+    """为思考历史中的 assistant 消息补齐统一 reasoning_content 字段。
 
-    Session 中可能存在启用 thinking 之前保存的旧消息。DeepSeek 要求推理
-    多轮中的 assistant 消息具有该字段，因此缺失时补空字符串；已有内容
-    原样保留。函数总是复制消息，调用方持有的历史不会被修改。
+    Session 中可能存在启用 thinking 之前保存的旧消息。声明该约束的模型
+    要求多轮 assistant 消息具有字段，因此缺失时补空字符串；已有内容原样
+    保留。函数总是复制消息，调用方持有的历史不会被修改。
     """
 
     normalized: list[dict[str, Any]] = []
@@ -1784,8 +2412,8 @@ def _normalize_chat_messages(
 ) -> list[dict[str, Any]]:
     """复制消息并把用户、助手、工具角色的 None content 规范为字符串。
 
-    参数保留通用策略行为。DeepSeekStrategy 传 False，不为工具
-    调用伪造说明文本；未来如果加入其他 Provider，可复用默认 True 行为。
+    参数把“是否为工具调用补说明文本”收敛为 Profile 开关；需要保持
+    工具调用消息原样的模型可以显式关闭，避免伪造模型未返回的内容。
     """
 
     normalized: list[dict[str, Any]] = []
@@ -1846,6 +2474,24 @@ def _strip_image_url_blocks(
     return normalized
 
 
+def _apply_protocol_reasoning(
+    response: LLMResponse,
+    strategy: ProviderStrategy,
+    protocol: str,
+    payload: Any,
+) -> LLMResponse:
+    if response.thinking:
+        return response
+    thinking = strategy.extract_protocol_reasoning(protocol, payload)
+    if thinking:
+        response.thinking = thinking
+        response.provider_fields = {
+            **response.provider_fields,
+            "reasoning_content": thinking,
+        }
+    return response
+
+
 def _get_field(value: Any, name: str) -> Any:
     """同时读取 SDK 对象属性和兼容服务返回的字典字段。
 
@@ -1856,6 +2502,56 @@ def _get_field(value: Any, name: str) -> Any:
     if isinstance(value, dict):
         return value.get(name)
     return getattr(value, name, None)
+
+
+def _set_path(value: dict[str, Any], path: str, assigned: Any) -> None:
+    """按点号路径写入请求字段，先覆盖旧协议字段再建立新字段。"""
+
+    if assigned is None or not path:
+        return
+    current = value
+    parts = path.split(".")
+    for part in parts[:-1]:
+        child = current.get(part)
+        if not isinstance(child, dict):
+            child = {}
+            current[part] = child
+        current = child
+    current[parts[-1]] = assigned
+
+
+def _get_path(value: Any, path: str) -> Any:
+    """按点号路径读取普通对象或列表，缺失时返回 None。"""
+
+    current = value
+    for part in path.split("."):
+        if isinstance(current, dict):
+            current = current.get(part)
+        elif isinstance(current, (list, tuple)) and part.isdigit():
+            index = int(part)
+            current = current[index] if index < len(current) else None
+        else:
+            current = getattr(current, part, None)
+        if current is None:
+            return None
+    return current
+
+def _reasoning_details_text(value: Any) -> str | None:
+    """提取 reasoning_details 中可展示的摘要，忽略加密 reasoning。"""
+
+    if not isinstance(value, list):
+        return None
+    parts: list[str] = []
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+        item_type = str(item.get("type") or "").casefold()
+        if item_type != "reasoning.summary":
+            continue
+        text = str(item.get("summary") or item.get("text") or "").strip()
+        if text:
+            parts.append(text)
+    return "\n".join(parts) or None
 
 
 def _optional_text(value: Any) -> str | None:
@@ -1973,9 +2669,12 @@ def _extract_provider_usage(usage: Any) -> ProviderUsage | None:
         if _get_field(usage, "cache_read_input_tokens") is not None
         else _get_field(usage, "cache_read_tokens")
     )
+    # Anthropic 使用 cache_creation_input_tokens 表示写入缓存的输入 token。
     cache_write_tokens = _coerce_int(
         _get_field(usage, "cache_write_input_tokens")
         if _get_field(usage, "cache_write_input_tokens") is not None
+        else _get_field(usage, "cache_creation_input_tokens")
+        if _get_field(usage, "cache_creation_input_tokens") is not None
         else _get_field(usage, "cache_write_tokens")
     )
     output_tokens = _coerce_int(
@@ -2041,12 +2740,10 @@ def create_vision_provider(config: VisionConfig | None) -> LLMProvider | None:
 
 
 __all__ = [
+    "ConfiguredRequestProfileStrategy",
     "ContentSafetyError",
     "ContextLengthError",
-    "DashScopeStrategy",
-    "DeepSeekStrategy",
     "LLMProvider",
-    "OpenAIReasoningStrategy",
     "LLMResponse",
     "ProviderRequestSnapshot",
     "RequestPrefixGuardRejected",

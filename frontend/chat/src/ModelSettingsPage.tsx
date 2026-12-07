@@ -1,8 +1,9 @@
 import * as Dialog from "@radix-ui/react-dialog";
-import { ArrowLeft, Bot, BrainCircuit, Check, CircleCheck, Database, Eye, EyeOff, Image, KeyRound, ListChecks, Play, Plus, RefreshCw, Search, Settings, Trash2, TriangleAlert } from "lucide-react";
+import { ArrowLeft, Bot, BrainCircuit, Check, CircleCheck, Eye, EyeOff, Image, KeyRound, Play, Plus, RefreshCw, Search, Settings, Trash2, TriangleAlert } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import {
+  createManualModel,
   createModelConnection,
   deleteModelConnection,
   fetchModelConnectionApiKey,
@@ -10,19 +11,22 @@ import {
   saveCapabilityRoute,
   saveDefaultModelRoute,
   testCapability,
-  testModelConnection,
   testConnectionModel,
-  updateModelCatalog,
   updateModelConnection,
   updateModelProfile,
 } from "./api";
-import { ModelAdapterSelect } from "./ModelAdapterSelect";
-import type { CapabilityRouteMode, ModelAdapterId, ModelCapability, ModelConnection, ModelProfile, ModelRoute, ModelSettingsPayload } from "./types";
-import { REASONING_CHOICES, reasoningStatusForModel, updateReasoningOptions } from "./reasoning";
+import { ConnectionTemplatePickerDialog } from "./ConnectionTemplatePickerDialog";
+import { isSelectableModel } from "./modelAvailability";
+import { ModelProfileEditorDialog } from "./ModelProfileEditorDialog";
+import { WireApiSelect, wireApiLabel } from "./WireApiSelect";
+import type { CapabilityRouteMode, ModelCapability, ModelConnection, ModelProfile, ModelRoute, ModelSettingsPayload, ModelWireApi, ProviderTemplate } from "./types";
+import { normalizeReasoningEffortForModel, reasoningOptionsForModel, reasoningStatusForModel } from "./reasoning";
+import { providerMark } from "./providerPresentation";
 
 type ConnectionDraft = {
   name: string; provider: string; base_url: string; api_key: string;
-  enabled: boolean; default_adapter: ModelAdapterId;
+  enabled: boolean; wire_api: ModelWireApi;
+  template_id: string;
 };
 
 type SettingsToast = {
@@ -32,7 +36,7 @@ type SettingsToast = {
 
 const EMPTY_DRAFT: ConnectionDraft = {
   name: "", provider: "", base_url: "", api_key: "", enabled: true,
-  default_adapter: "generic_openai",
+  wire_api: "chat_completions", template_id: "",
 };
 
 type ConfigurableCapability = Exclude<ModelCapability, "primary">;
@@ -46,6 +50,18 @@ const CAPABILITY_TABS: Array<{ id: ModelCapability; label: string; description: 
 function capabilityMode(state: { mode?: CapabilityRouteMode | string | null; follows_primary?: boolean } | null | undefined): "follow" | "independent" {
   if (state?.follows_primary === false || state?.mode === "independent") return "independent";
   return "follow";
+}
+
+function routeForCapabilityMode(
+  state: { mode?: CapabilityRouteMode | string | null; follows_primary?: boolean; route?: ModelRoute | null; override_route?: ModelRoute | null } | null | undefined,
+  mode: "follow" | "independent",
+  defaultRoute: ModelRoute | null,
+): ModelRoute | null {
+  if (mode === "follow") return defaultRoute;
+  // UI 草稿切到独立模式时，持久化跟随态里的 route 仍是主模型；不能拿它冒充独立路由。
+  return capabilityMode(state) === "independent"
+    ? (state?.route ?? state?.override_route ?? null)
+    : null;
 }
 
 function capabilityIcon(capability: ModelCapability) {
@@ -67,7 +83,7 @@ export function ModelSettingsPage(props: {
   settings: ModelSettingsPayload;
   onBack: () => void;
   onRefresh: () => Promise<ModelSettingsPayload>;
-  onDefaultRoute: (route: ModelRoute) => void;
+  onDefaultRoute: (route: ModelRoute) => void | Promise<void>;
 }) {
   const [activeCapability, setActiveCapability] = useState<ModelCapability>("primary");
   const [capabilityModeOverrides, setCapabilityModeOverrides] = useState<Partial<Record<ConfigurableCapability, "follow" | "independent">>>({});
@@ -76,8 +92,9 @@ export function ModelSettingsPage(props: {
   const [draft, setDraft] = useState<ConnectionDraft>(EMPTY_DRAFT);
   const [modelQuery, setModelQuery] = useState("");
   const [editingModel, setEditingModel] = useState<ModelProfile | null>(null);
+  const [addingModel, setAddingModel] = useState(false);
+  const [templatePickerOpen, setTemplatePickerOpen] = useState(false);
   const [testModelId, setTestModelId] = useState("");
-  const [contextDraft, setContextDraft] = useState("");
   const [busy, setBusy] = useState("");
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
@@ -98,9 +115,7 @@ export function ModelSettingsPage(props: {
     : (capabilityModeOverrides[activeCapability] ?? capabilityMode(activeCapabilityState));
   const effectiveCapabilityRoute = activeCapability === "primary"
     ? props.settings.default_route
-    : (activeCapabilityState?.route
-      ?? activeCapabilityState?.override_route
-      ?? (activeMode === "follow" ? props.settings.default_route : null));
+    : routeForCapabilityMode(activeCapabilityState, activeMode, props.settings.default_route);
   const activeCapabilityConnection = effectiveCapabilityRoute
     ? props.settings.connections.find((item) => item.id === effectiveCapabilityRoute.connection_id) ?? null
     : null;
@@ -140,43 +155,100 @@ export function ModelSettingsPage(props: {
     return () => window.clearTimeout(timer);
   }, [notice, error]);
 
+  const providerTemplates = props.settings.provider_config?.templates ?? [];
+  const pendingTemplate = providerTemplates.find(
+    (template) => template.template_id === draft.template_id,
+  ) ?? null;
+  const builtinTemplateIds = useMemo(
+    () => new Set(providerTemplates.map((template) => template.template_id)),
+    [providerTemplates],
+  );
+  const builtinConnections = useMemo(
+    () => props.settings.connections.filter((connection) => Boolean(
+      connection.template_id && builtinTemplateIds.has(connection.template_id),
+    )),
+    [builtinTemplateIds, props.settings.connections],
+  );
+  const customConnections = useMemo(
+    () => props.settings.connections.filter((connection) => !connection.template_id
+      || !builtinTemplateIds.has(connection.template_id)),
+    [builtinTemplateIds, props.settings.connections],
+  );
+  const selectableModels = useMemo(() => selected?.models ?? [], [selected]);
   const availableModels = useMemo(
-    () => selected?.models.filter((model) => model.available) ?? [],
-    [selected],
+    () => selectableModels.filter(isSelectableModel),
+    [selectableModels],
+  );
+  const visibleModels = useMemo(
+    () => selectableModels.filter((model) => (
+      model.source !== "builtin" || model.available
+    )),
+    [selectableModels],
   );
   const filteredModels = useMemo(() => {
     const query = modelQuery.trim().toLocaleLowerCase();
-    if (!query) return availableModels;
-    return availableModels.filter((model) => (
+    if (!query) return visibleModels;
+    return visibleModels.filter((model) => (
       model.display_name.toLocaleLowerCase().includes(query)
       || model.model_id.toLocaleLowerCase().includes(query)
     ));
-  }, [availableModels, modelQuery]);
-  const capabilityRouteForSelection = activeCapability === "primary"
-    ? props.settings.default_route
-    : (activeCapabilityState?.route ?? activeCapabilityState?.override_route
-      ?? (activeMode === "follow" ? props.settings.default_route : null));
+  }, [modelQuery, visibleModels]);
   const orderedModels = useMemo(() => {
-    const pinnedModelId = capabilityRouteForSelection?.connection_id === selected?.id
-      ? capabilityRouteForSelection?.model_id ?? ""
+    const pinnedModelId = effectiveCapabilityRoute?.connection_id === selected?.id
+      ? effectiveCapabilityRoute?.model_id ?? ""
       : "";
     if (!pinnedModelId) return filteredModels;
     return [...filteredModels].sort((left, right) => (
       Number(right.model_id === pinnedModelId) - Number(left.model_id === pinnedModelId)
     ));
-  }, [capabilityRouteForSelection?.connection_id, capabilityRouteForSelection?.model_id, filteredModels, selected?.id]);
+  }, [effectiveCapabilityRoute?.connection_id, effectiveCapabilityRoute?.model_id, filteredModels, selected?.id]);
   const testModel = availableModels.find((model) => model.model_id === testModelId)
-    ?? availableModels.find((model) => capabilityRouteForSelection?.connection_id === selected?.id && capabilityRouteForSelection?.model_id === model.model_id)
+    ?? availableModels.find((model) => effectiveCapabilityRoute?.connection_id === selected?.id && effectiveCapabilityRoute?.model_id === model.model_id)
     ?? availableModels[0];
-  const testEffort = testModel?.supports_reasoning
-    ? (testModel.capabilities_json?.reasoning?.native?.at(-1) ?? testModel.reasoning_options.at(-1) ?? null)
-    : null;
+  const testEffort = testModel ? reasoningOptionsForModel(testModel).at(-1) ?? null : null;
 
-  const currentModelLabel = (capability: ModelCapability): string => {
+  const renderConnectionItem = (connection: ModelConnection, custom = false) => {
+    const configuredModelCount = connection.models.length;
+    const availableModelCount = connection.models.filter(isSelectableModel).length;
+    const modelSummary = configuredModelCount === availableModelCount
+      ? `${configuredModelCount} 个模型`
+      : `${availableModelCount} 可用 · ${configuredModelCount} 已配置`;
+    // 导航在线点跟随当前能力标签的真实路由，而不是永远读取全局主模型。
+    const activeRoute = effectiveCapabilityRoute;
+    const isActiveRouteConnection = activeRoute?.connection_id === connection.id;
+    const routedModel = isActiveRouteConnection
+      ? connection.models.find((model) => model.model_id === activeRoute?.model_id)
+      : null;
+    const routeLabel = activeCapability === "primary"
+      ? "当前主模型路由"
+      : activeCapability === "embedding"
+        ? "当前 Embedding 路由"
+        : "当前视觉路由";
+    const reasoningValid = !activeRoute?.reasoning_effort || !routedModel
+      || normalizeReasoningEffortForModel(routedModel, activeRoute.reasoning_effort) === activeRoute.reasoning_effort;
+    let status = `${modelSummary} · 可用`;
+    if (!connection.enabled) {
+      status = configuredModelCount ? `${modelSummary} · 已停用` : "已停用 · 无可用模型";
+    } else if (!availableModelCount) {
+      status = configuredModelCount ? `无可用模型 · ${configuredModelCount} 个已配置` : "无可用模型";
+    } else if (isActiveRouteConnection && (!isSelectableModel(routedModel) || !reasoningValid)) {
+      status = `${routeLabel}失效`;
+    } else if (isActiveRouteConnection) {
+      status = `${routeLabel} · ${modelSummary}`;
+    }
+    const routeOnline = !isActiveRouteConnection || Boolean(isSelectableModel(routedModel) && reasoningValid);
+    return <button type="button" key={connection.id} className={`connection-item ${selectedId === connection.id ? "active" : ""}`} onClick={() => selectConnection(connection)}>
+      <span className={`provider-avatar${custom ? " custom" : ""}`} data-provider={connection.provider}>{providerMark(connection.provider, connection.name)}</span>
+      <span><strong>{connection.name}</strong><small>{status}</small></span>
+      <span className={`connection-dot ${connection.enabled && availableModelCount > 0 && routeOnline ? "online" : ""}`} />
+    </button>;
+  };
+
+  const currentModelLabel = (capability: ModelCapability, mode: "follow" | "independent"): string => {
     const state = capability === "primary" ? null : capabilityState(capability);
     const route = capability === "primary"
       ? props.settings.default_route
-      : (state?.route ?? state?.override_route ?? props.settings.default_route);
+      : routeForCapabilityMode(state, mode, props.settings.default_route);
     if (!route) return "未选择模型";
     const connection = props.settings.connections.find((item) => item.id === route.connection_id);
     return connection?.models.find((model) => model.model_id === route.model_id)?.display_name
@@ -194,15 +266,18 @@ export function ModelSettingsPage(props: {
       base_url: connection.base_url,
       api_key: "",
       enabled: connection.enabled,
-      default_adapter: connection.default_adapter,
+      wire_api: connection.wire_api ?? "chat_completions",
+      template_id: connection.template_id ?? "",
     } : EMPTY_DRAFT);
     setEditingModel(null);
+    setAddingModel(false);
+    setTemplatePickerOpen(false);
     const defaultRoute = props.settings.default_route;
     const defaultModelId = preferredModelId
       ?? (defaultRoute && connection && defaultRoute.connection_id === connection.id ? defaultRoute.model_id : "");
     setTestModelId(connection?.models.find((model) => (
-      model.available && model.model_id === defaultModelId
-    ))?.model_id ?? connection?.models.find((model) => model.available)?.model_id ?? "");
+      isSelectableModel(model) && model.model_id === defaultModelId
+    ))?.model_id ?? connection?.models.find(isSelectableModel)?.model_id ?? "");
     setModelQuery("");
     setDeleteConfirmationOpen(false);
     setRevealedApiKey(null);
@@ -221,7 +296,11 @@ export function ModelSettingsPage(props: {
       return;
     }
     const state = capabilityState(capability);
-    const route = state?.route ?? state?.override_route ?? props.settings.default_route;
+    const route = routeForCapabilityMode(
+      state,
+      capabilityMode(state),
+      props.settings.default_route,
+    );
     const connection = route
       ? props.settings.connections.find((item) => item.id === route.connection_id)
       : props.settings.connections[0];
@@ -269,7 +348,7 @@ export function ModelSettingsPage(props: {
       return run("default", async () => {
         const route = await saveDefaultModelRoute({ connection_id: selected?.id || model.connection_id, model_id: model.model_id });
         setTestModelId(model.model_id);
-        props.onDefaultRoute(route);
+        await props.onDefaultRoute(route);
         await props.onRefresh();
         setNotice("已设为默认并切换当前会话");
       });
@@ -288,18 +367,24 @@ export function ModelSettingsPage(props: {
     if (activeCapability !== "primary" && activeMode === "follow") {
       throw new Error("当前能力跟随主模型，请切换为独立连接后再编辑连接信息");
     }
-    const payload = { ...draft };
-    if (selected && !payload.api_key) delete (payload as Partial<ConnectionDraft>).api_key;
+    const payload: Record<string, unknown> = { ...draft };
+    if (selected && !draft.api_key) delete payload.api_key;
     const isIndependent = activeCapability !== "primary" && activeMode === "independent";
     const canUpdateSelected = Boolean(selected) && (!isIndependent || selected?.id === independentRoute?.connection_id);
     const creatingConnection = !canUpdateSelected;
+    if (!creatingConnection) delete payload.template_id;
     // 独立能力只允许更新自己已绑定的连接；主连接或其他连接一律复制为新配置。
     const saved = canUpdateSelected
       ? await updateModelConnection(selected!.id, payload)
       : await createModelConnection(payload);
     const settings = await props.onRefresh();
+    const seededCount = creatingConnection ? pendingTemplate?.models.length ?? 0 : 0;
     selectConnection(settings.connections.find((item) => item.id === saved.id) ?? null);
-    setNotice(creatingConnection ? "新增连接成功" : "连接保存成功");
+    setNotice(
+      creatingConnection
+        ? `新增连接成功${seededCount ? `，已预置 ${seededCount} 个常用模型` : ""}`
+        : "连接保存成功",
+    );
   });
 
   const toggleApiKeyVisibility = () => {
@@ -344,13 +429,18 @@ export function ModelSettingsPage(props: {
     <section className="model-settings-page" aria-labelledby="model-settings-title">
       <header className="model-settings-header">
         <button type="button" className="icon-button" aria-label="返回会话" title="返回会话" onClick={props.onBack}><ArrowLeft size={18} /></button>
-        <div><h1 id="model-settings-title">模型连接</h1><p>管理 OpenAI-compatible 地址、密钥和模型能力</p></div>
+        <div><h1 id="model-settings-title">模型设置</h1><p>管理供应商、Wire API、密钥和模型能力</p></div>
       </header>
+      {props.settings.provider_config_sync?.error ? (
+        <p className="settings-message error" role="alert">
+          供应商配置刷新失败：{props.settings.provider_config_sync.error}
+        </p>
+      ) : null}
       <nav className="model-capability-tabs" aria-label="模型能力">
         {CAPABILITY_TABS.map((tab) => {
           const state = tab.id === "primary" ? null : capabilityState(tab.id);
           const mode = tab.id === "primary" ? "primary" : (capabilityModeOverrides[tab.id] ?? capabilityMode(state));
-          const currentModel = currentModelLabel(tab.id);
+          const currentModel = currentModelLabel(tab.id, mode === "primary" ? "follow" : mode);
           return <button
             key={tab.id}
             type="button"
@@ -365,37 +455,53 @@ export function ModelSettingsPage(props: {
         })}
       </nav>
       <div className="model-settings-layout">
-            <aside className="connection-list">
-              <div className="connection-list-heading">
-                <strong>连接</strong>
+            <aside className="provider-navigation" aria-label="供应商导航">
+              <div className="provider-navigation-head">
+                <div><strong>供应商</strong><small>配置模型接入与能力</small></div>
                 <button type="button" aria-label="新增连接" title="新增连接" onClick={() => {
                   if (activeCapability !== "primary") {
                     setCapabilityModeOverrides((current) => ({ ...current, [activeCapability]: "independent" }));
                   }
                   selectConnection(null);
-                }}><Plus size={15} /></button>
+                  setTemplatePickerOpen(true);
+                }}><Plus size={16} /><span>添加供应商</span></button>
               </div>
-              {props.settings.connections.map((connection) => (
-                <button type="button" key={connection.id} className={`connection-item ${selectedId === connection.id ? "active" : ""}`} onClick={() => selectConnection(connection)}>
-                  <span className={`connection-dot ${connection.enabled ? "online" : ""}`} />
-                  <span><strong>{connection.name}</strong><small>{connection.models.filter((model) => model.available).length} 个模型 · {connection.has_api_key ? "Key 已配置" : "Key 未配置"}</small></span>
-                </button>
-              ))}
-              <button type="button" className="catalog-update" disabled={Boolean(busy)} onClick={() => run("catalog", async () => {
-                const result = await updateModelCatalog(); await props.onRefresh();
-                setNotice(`资料库已更新，共 ${result.models} 个模型`);
-              })}><Database size={15} />{busy === "catalog" ? "更新中" : "更新模型资料库"}</button>
+              <div className="provider-navigation-scroll">
+                {builtinConnections.length ? <section className="provider-navigation-group">
+                  <h3>内置供应商</h3>
+                  {builtinConnections.map((connection) => renderConnectionItem(connection))}
+                </section> : null}
+                {customConnections.length ? <section className="provider-navigation-group">
+                  <h3>自定义供应商</h3>
+                  {customConnections.map((connection) => renderConnectionItem(connection, true))}
+                </section> : null}
+              </div>
             </aside>
             <section className="connection-editor">
               <header className="connection-editor-header">
-                <div>
-                  <span className="connection-editor-title">
-                    <strong>{selected?.name || "新增连接"}</strong>
-                    {selected ? <small className={selected.enabled ? "enabled" : "disabled"}><i />{selected.enabled ? "连接已启用" : "连接已停用"}</small> : null}
-                  </span>
-                  <p>{selected ? `${selected.provider || "OpenAI-compatible"} · ${availableModels.length} 个可用模型` : "配置地址、密钥和默认适配器"}</p>
+                <div className="connection-editor-identity">
+                  <span className="connection-provider-avatar" data-provider={selected?.provider}>{selected ? providerMark(selected.provider, selected.name) : <Bot size={20} aria-hidden="true" />}</span>
+                  <div>
+                    <span className="connection-editor-title">
+                      <strong>{selected?.name || "新增连接"}</strong>
+                      {selected ? <small className={draft.enabled ? "enabled" : "disabled"}><i />{draft.enabled ? "连接已启用" : "连接已停用"}</small> : null}
+                    </span>
+                    <p>{selected ? `${selected.provider || "自定义供应商"} · ${wireApiLabel(selected.wire_api ?? "chat_completions")} · ${availableModels.length} 个可用模型` : "选择模板或配置自定义接入"}</p>
+                  </div>
                 </div>
                 <div className="connection-editor-actions">
+                  <label className="connection-enable-switch" title={draft.enabled ? "停用连接" : "启用连接"}>
+                    <input
+                      type="checkbox"
+                      role="switch"
+                      aria-label="启用连接"
+                      disabled={!connectionEditable || Boolean(busy)}
+                      checked={draft.enabled}
+                      onChange={(event) => setDraft({ ...draft, enabled: event.target.checked })}
+                    />
+                    <span className="connection-enable-track" aria-hidden="true"><i /></span>
+                    <span>{draft.enabled ? "已启用" : "已停用"}</span>
+                  </label>
                   {selected && connectionEditable ? <button type="button" className="danger-text" disabled={Boolean(busy)} onClick={() => setDeleteConfirmationOpen(true)}><Trash2 size={15} />删除</button> : null}
                   <button type="button" className="primary-action" disabled={Boolean(busy) || !connectionEditable} title={!connectionEditable ? "跟随主模型时请切换到独立连接" : ""} onClick={() => void saveConnection()}><Check size={15} />{busy === "save" ? "保存中" : "保存连接"}</button>
                 </div>
@@ -420,8 +526,9 @@ export function ModelSettingsPage(props: {
                 </div>
               <div className="connection-form-grid">
                 <label><span>连接名称</span><input disabled={!connectionEditable} maxLength={80} value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} placeholder="例如：DeepSeek 官方" /></label>
-                <label><span>目录供应商</span><input disabled={!connectionEditable} maxLength={80} value={draft.provider} onChange={(e) => setDraft({ ...draft, provider: e.target.value })} placeholder="models.dev provider id，可留空" /></label>
+                <label><span>供应商 ID</span><input disabled={!connectionEditable} maxLength={80} value={draft.provider} onChange={(e) => setDraft({ ...draft, provider: e.target.value })} placeholder="如 deepseek、qwen、openai，可留空" /></label>
                 <label className="wide"><span>Base URL</span><input disabled={!connectionEditable} value={draft.base_url} onChange={(e) => setDraft({ ...draft, base_url: e.target.value })} placeholder="https://api.example.com/v1" /></label>
+                <div className="model-adapter-field"><span>Wire API</span><WireApiSelect value={draft.wire_api} disabled={!connectionEditable} ariaLabel="默认 Wire API" onChange={(wire_api) => setDraft({ ...draft, wire_api })} /></div>
                 <label className="wide api-key-field"><span className="field-label"><span>API Key</span>{selected ? <span className={`api-key-state ${selected.has_api_key ? "configured" : "missing"}`}>{selected.has_api_key ? <CircleCheck size={13} /> : <KeyRound size={13} />}{selected.has_api_key ? "已配置" : "未配置"}</span> : null}</span>
                   {selected?.has_api_key ? <span className="stored-api-key">
                     <code aria-label={revealedApiKey?.connectionId === selected.id ? "API Key 完整值" : "API Key 掩码"}>{revealedApiKey?.connectionId === selected.id ? revealedApiKey.value : maskedApiKeyPreview(selected.api_key_preview)}</code>
@@ -433,22 +540,22 @@ export function ModelSettingsPage(props: {
                   </span> : null}
                   <input disabled={!connectionEditable} type="password" autoComplete="new-password" value={draft.api_key} onChange={(e) => setDraft({ ...draft, api_key: e.target.value })} placeholder={selected?.has_api_key ? "输入新值可替换当前密钥" : "输入 API Key"} />
                 </label>
-                {activeCapability === "primary" ? <div className="model-adapter-field"><span>默认适配器</span><ModelAdapterSelect value={draft.default_adapter} disabled={!connectionEditable} ariaLabel="默认适配器" onChange={(defaultAdapter) => setDraft({ ...draft, default_adapter: defaultAdapter })} /></div> : <div className="capability-auto-adapter"><span>调用方式</span><strong>直接调用对应接口</strong><small>{activeCapability === "embedding" ? "使用 /embeddings 验证向量维度" : "使用图片输入验证视觉响应"}，无需手动配置适配器</small></div>}
-                <label className="connection-enabled"><input disabled={!connectionEditable} type="checkbox" checked={draft.enabled} onChange={(e) => setDraft({ ...draft, enabled: e.target.checked })} /><span>启用连接</span></label>
+                {activeCapability !== "primary" ? <div className="capability-auto-adapter wide"><span>调用方式</span><strong>直接调用对应接口</strong><small>{activeCapability === "embedding" ? "使用 /embeddings 验证向量维度" : "使用图片输入验证视觉响应"}，适配器由系统自动选择</small></div> : null}
               </div>
+              {pendingTemplate ? <div className="builtin-model-preview">
+                <div><strong>将预置 {pendingTemplate.models.length} 个内置模型</strong><span>配置 revision {props.settings.provider_config?.revision ?? 0}；后续模板更新会自动同步。</span></div>
+                <div>{pendingTemplate.models.slice(0, 4).map((model) => <code key={model.model_id}>{model.model_id}</code>)}{pendingTemplate.models.length > 4 ? <code>+{pendingTemplate.models.length - 4}</code> : null}</div>
+              </div> : null}
               </section>
               {selected ? <>
                 {!selected.enabled ? <p className="connection-disabled-message">连接已停用。启用并保存后，才能设为默认或调用模型。</p> : null}
                 <div className="model-list-heading">
                   <div><strong>可用模型</strong><span>{selected.base_url}</span></div>
+                  <button disabled={Boolean(busy)} onClick={() => setAddingModel(true)}><Plus size={15} />手动添加</button>
                   <button disabled={Boolean(busy)} onClick={() => run("refresh", async () => {
                     const result = await refreshConnectionModels(selected.id); await props.onRefresh();
                     setNotice(`连接“${selected.name}”已获取 ${result.items.filter((item) => item.available).length} 个模型${result.catalog_warning ? "，公共资料库暂不可用" : ""}`);
                   })}><RefreshCw size={15} />{busy === "refresh" ? "获取中" : "获取模型"}</button>
-                  <button disabled={Boolean(busy)} onClick={() => run("test-list", async () => {
-                    const result = await testModelConnection(selected.id);
-                    setNotice(`连接“${result.connection_name}”的模型列表可用，共返回 ${result.model_count} 个模型`);
-                  })}><ListChecks size={15} />{busy === "test-list" ? "测试中" : "测试模型列表"}</button>
                   {activeCapability === "primary" ? <button disabled={Boolean(busy) || !testModel} onClick={() => run("test-model", async () => {
                     if (!testModel) return;
                     const result = await testConnectionModel(selected.id, testModel.model_id, testEffort);
@@ -458,17 +565,16 @@ export function ModelSettingsPage(props: {
                 <div className="model-search-row">
                   <Search size={16} aria-hidden="true" />
                   <input type="search" aria-label="搜索当前连接的模型" value={modelQuery} onChange={(event) => setModelQuery(event.target.value)} placeholder="搜索模型名称或模型 ID" />
-                  <span>{filteredModels.length}/{availableModels.length}</span>
+                  <span>{filteredModels.length}/{visibleModels.length}</span>
                 </div>
                 <div className="model-profile-list">
                   {orderedModels.length ? orderedModels.map((model) => {
                     const isDefault = effectiveCapabilityRoute?.connection_id === selected.id && effectiveCapabilityRoute?.model_id === model.model_id;
-                    return <div className={`model-profile-row ${testModel?.model_id === model.model_id ? "selected" : ""}`} key={model.model_id}>
+                    return <div className={`model-profile-row ${testModel?.model_id === model.model_id ? "selected" : ""} ${model.available ? "" : "unavailable"}`} key={model.model_id}>
                       <button className="model-profile-main" onClick={() => {
                         setTestModelId(model.model_id);
                         if (activeCapability === "primary") {
                           setEditingModel(model);
-                          setContextDraft(model.context_window ? String(model.context_window) : "");
                         } else {
                           setEditingModel(null);
                         }
@@ -476,44 +582,44 @@ export function ModelSettingsPage(props: {
                         <strong>{model.display_name}</strong><small>{model.model_id}</small>
                       </button>
                       <span className="model-capacity">上下文 {formatCapacity(model.context_window)}</span>
-                      <span className="model-source" title={model.supports_reasoning == null || (model.supports_reasoning && model.capability_confidence !== "high")
-                        ? "模型资料标记支持思考，但尚未通过实际调用验证"
-                        : undefined}>{model.supports_reasoning
+                      <span className="model-source" title={!model.available
+                        ? "模型当前不可用，可编辑能力或重新获取模型列表"
+                        : model.enabled === false
+                          ? "模型已由模板或用户停用"
+                        : model.supports_reasoning == null || (model.supports_reasoning && model.capability_confidence !== "high")
+                          ? "模型资料标记支持思考，但尚未通过实际调用验证"
+                          : undefined}>{!model.available ? "不可用" : model.enabled === false ? "已停用" : model.supports_reasoning
                         ? reasoningStatusForModel(model)
                         : Object.prototype.hasOwnProperty.call(model.user_overrides, "context_window") ? "手动设置" : "思考关闭"}</span>
-                      <button className={isDefault ? "default-model active" : "default-model"} disabled={Boolean(busy) || !selected.enabled || (activeCapability !== "primary" && activeMode !== "independent")} title={!selected.enabled ? "连接已停用，请先启用并保存" : activeCapability !== "primary" && activeMode !== "independent" ? "跟随主模型时不能单独选择" : ""} onClick={() => void saveCapabilityModel(model)}>{isDefault ? (activeCapability === "primary" ? "默认" : "当前") : activeCapability === "primary" ? "设为默认" : "设为当前"}</button>
+                      <button className={isDefault ? "default-model active" : "default-model"} disabled={Boolean(busy) || !selected.enabled || !isSelectableModel(model) || (activeCapability !== "primary" && activeMode !== "independent")} title={!selected.enabled ? "连接已停用，请先启用并保存" : !model.available ? "模型当前不可用，不能设为路由" : model.enabled === false ? "模型已停用，不能设为路由" : activeCapability !== "primary" && activeMode !== "independent" ? "跟随主模型时不能单独选择" : ""} onClick={() => void saveCapabilityModel(model)}>{isDefault ? (activeCapability === "primary" ? "默认" : "当前") : activeCapability === "primary" ? "设为默认" : "设为当前"}</button>
                     </div>;
-                  }) : <p className="model-list-empty">{availableModels.length ? "没有匹配的模型。" : "请先获取模型。"}</p>}
+                  }) : <p className="model-list-empty">{visibleModels.length ? "没有匹配的模型。" : "请先获取模型。"}</p>}
                 </div>
-                {editingModel && activeCapability === "primary" ? <div className="model-override-editor">
-                  <div><strong>{editingModel.display_name}</strong><span>覆盖模型容量、推理能力与适配器</span></div>
-                  <label><span>上下文 token</span><input type="number" min="1" value={contextDraft} onChange={(e) => setContextDraft(e.target.value)} placeholder="未知" /></label>
-                  <div className="model-adapter-field"><span>适配器</span><ModelAdapterSelect value={editingModel.adapter} ariaLabel="模型适配器" onChange={(adapter) => setEditingModel({ ...editingModel, adapter })} /></div>
-                  <fieldset className="model-reasoning-editor">
-                    <legend>推理能力</legend>
-                    <label className="model-reasoning-support"><input type="checkbox" checked={Boolean(editingModel.supports_reasoning)} onChange={(event) => setEditingModel({
-                      ...editingModel,
-                      supports_reasoning: event.target.checked,
-                      reasoning_options: event.target.checked
-                        ? (editingModel.reasoning_options.length ? editingModel.reasoning_options : ["none", "enabled"])
-                        : [],
-                    })} />支持推理</label>
-                    {editingModel.supports_reasoning ? <div className="model-reasoning-options">
-                      {REASONING_CHOICES.map((choice) => <label key={choice}><input type="checkbox" checked={editingModel.reasoning_options.includes(choice)} onChange={(event) => setEditingModel({
-                        ...editingModel,
-                        reasoning_options: updateReasoningOptions(editingModel.reasoning_options, choice, event.target.checked),
-                      })} />{choice}</label>)}
-                    </div> : null}
-                  </fieldset>
-                  <button disabled={Boolean(busy)} onClick={() => run("model", async () => {
-                    await updateModelProfile(selected.id, editingModel.model_id, {
-                      context_window: contextDraft || null,
-                      adapter: editingModel.adapter,
-                      supports_reasoning: Boolean(editingModel.supports_reasoning),
-                      reasoning_options: editingModel.supports_reasoning ? editingModel.reasoning_options : [],
-                    }); await props.onRefresh(); setEditingModel(null); setNotice("模型能力已保存");
-                  })}>保存能力</button>
-                </div> : null}
+                {addingModel && activeCapability === "primary" && selected ? <ModelProfileEditorDialog
+                  mode="add"
+                  model={emptyModelDraft(selected)}
+                  open
+                  busy={false}
+                  onClose={() => setAddingModel(false)}
+                  onSave={async (values) => {
+                    await createManualModel(selected.id, values);
+                    await props.onRefresh();
+                    setAddingModel(false);
+                    setNotice("模型已添加");
+                  }}
+                /> : null}
+                {editingModel && activeCapability === "primary" && selected ? <ModelProfileEditorDialog
+                  model={editingModel}
+                  open
+                  busy={false}
+                  onClose={() => setEditingModel(null)}
+                  onSave={async (values) => {
+                    await updateModelProfile(selected.id, editingModel.model_id, values);
+                    await props.onRefresh();
+                    setEditingModel(null);
+                    setNotice("模型能力已保存");
+                  }}
+                /> : null}
               </> : <div className="new-connection-empty"><Settings size={28} /><strong>新增模型连接</strong><span>保存后即可测试地址并获取模型。</span></div>}
             </section>
       </div>
@@ -521,6 +627,23 @@ export function ModelSettingsPage(props: {
         <span aria-hidden="true">{toast.kind === "error" ? "!" : "✓"}</span><p>{toast.message}</p>
         <button type="button" aria-label="关闭提示" onClick={() => setToast(null)}>×</button>
       </div> : null}
+      <ConnectionTemplatePickerDialog
+        open={templatePickerOpen}
+        templates={providerTemplates}
+        onClose={() => setTemplatePickerOpen(false)}
+        onSelect={(template: ProviderTemplate | null) => {
+          setDraft(template ? {
+            name: template.name,
+            provider: template.provider,
+            base_url: template.base_url,
+            api_key: "",
+            enabled: true,
+            wire_api: template.wire_api,
+            template_id: template.template_id,
+          } : EMPTY_DRAFT);
+          setTemplatePickerOpen(false);
+        }}
+      />
       {selected ? <DeleteConnectionDialog
         open={deleteConfirmationOpen}
         connectionName={selected.name}
@@ -538,6 +661,31 @@ export function ModelSettingsPage(props: {
       /> : null}
     </section>
   );
+}
+
+function emptyModelDraft(connection: ModelConnection): ModelProfile {
+  return {
+    connection_id: connection.id,
+    model_id: "",
+    display_name: "",
+    context_window: null,
+    max_output_tokens: null,
+    supports_tools: null,
+    supports_vision: null,
+    supports_reasoning: null,
+    reasoning_options: [],
+    adapter: connection.default_adapter,
+    metadata_source: "manual",
+    metadata_updated_at: null,
+    user_overrides: {},
+    available: true,
+    revision: 1,
+    discovered_at: "",
+    protocol: connection.wire_api ?? "chat_completions",
+    capability_source: "manual",
+    capability_confidence: "high",
+    capabilities_json: {},
+  };
 }
 
 function DeleteConnectionDialog(props: {
