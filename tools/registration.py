@@ -19,7 +19,6 @@ from tools.registry import ToolRegistry
 from tools.shell import ShellTool
 from tools.tool_dispatch import ToolDispatchTool
 from tools.tool_search import ToolSearchTool
-from tools.vision import ReadImageVisionTool
 from tools.web_fetch import AsyncHttpClient as FetchHttpClient, WebFetchTool
 from tools.web_search import AsyncHttpClient as SearchHttpClient, WebSearchTool
 
@@ -38,21 +37,15 @@ def register_filesystem_tools(
     registry: ToolRegistry,
     *,
     allowed_dir: Path | None,
-    multimodal: bool,
-    vl_provider: LLMProvider | None = None,
-    vl_model: str = "",
     sandbox_guard: SandboxGuard | None = None,
     mutation_broker: FilesystemMutationBroker | None = None,
 ) -> ToolRegistry:
-    """注册文件工具，并按主模型能力决定是否增加独立视觉工具。"""
+    """注册文件工具；图片能力由当前 Provider 在请求边界处理。"""
 
-    vl_available = not multimodal and vl_provider is not None and bool(vl_model)
     registry.register(
         ReadFileTool(
             # 读取允许使用上传文件的绝对路径；写入、编辑和目录枚举仍受 workdir 约束。
             allowed_dir=None,
-            multimodal=multimodal,
-            vl_available=vl_available,
             sandbox_guard=sandbox_guard,
         )
     )
@@ -73,11 +66,6 @@ def register_filesystem_tools(
         risk="write",
     )
     registry.register(ListDirTool(allowed_dir, sandbox_guard=sandbox_guard))
-    if vl_available:
-        # Channel 上传可能落在 workspace/uploads 或系统临时目录，
-        # 它们不一定属于 agent.workdir。视觉工具因此不继承普通文件工具的路径根
-        # 限制；Read/Write/Edit/List 仍严格限制在 allowed_dir 内。
-        registry.register(ReadImageVisionTool(vl_provider, vl_model, None))
     return registry
 
 
@@ -85,10 +73,7 @@ def register_all(
     registry: ToolRegistry,
     *,
     allowed_dir: Path | None,
-    multimodal: bool,
     allow_shell_network: bool = True,
-    vl_provider: LLMProvider | None = None,
-    vl_model: str = "",
     search_client: SearchHttpClient | None = None,
     fetch_client: FetchHttpClient | None = None,
     session_store: SessionStore | None = None,
@@ -114,9 +99,6 @@ def register_all(
     register_filesystem_tools(
         registry,
         allowed_dir=allowed_dir,
-        multimodal=multimodal,
-        vl_provider=vl_provider,
-        vl_model=vl_model,
         sandbox_guard=sandbox_guard,
         mutation_broker=mutation_broker,
     )

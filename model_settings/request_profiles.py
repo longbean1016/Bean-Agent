@@ -29,7 +29,6 @@ BUILTIN_REQUEST_PROFILES: tuple[RequestProfileDefinition, ...] = (
         normalize_effort_map={"medium": "high", "xhigh": "max"},
         drop_extra_body_keys=("enable_thinking", "thinking", "reasoning_effort"),
         fill_tool_call_content=False,
-        strip_image_blocks=True,
         keep_reasoning_content=True,
         ensure_tool_reasoning_content=True,
         stream_include_usage=True,

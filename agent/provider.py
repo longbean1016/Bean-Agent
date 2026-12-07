@@ -24,8 +24,9 @@ from urllib.parse import urlsplit, urlunsplit
 
 from openai import AsyncOpenAI
 
-from agent.config_models import LLMConfig, VisionConfig
+from agent.config_models import LLMConfig
 from agent.context_budget import estimate_payload_tokens, estimate_tokens
+from agent.media_projection import messages_contain_image, project_messages_for_vision
 from agent.model_capabilities import resolve_context_window
 from agent.provider_cache import ProviderCachePolicy
 from wire_api import WIRE_APIS
@@ -304,8 +305,6 @@ class ConfiguredRequestProfileStrategy(ProviderStrategy):
             messages,
             fill_tool_call_content=self.definition.fill_tool_call_content,
         )
-        if self.definition.strip_image_blocks:
-            normalized = _strip_image_url_blocks(normalized)
         return _strip_chat_provider_fields(
             normalized,
             keep_reasoning_content=self.definition.keep_reasoning_content,
@@ -1414,6 +1413,28 @@ async def _create_response_with_retry(
     raise RuntimeError("LLM 请求在未返回结果的情况下结束") from last_error
 
 
+
+def _is_image_capability_error(error: WireTransportError) -> bool:
+    """请求含图片且服务端以参数/媒体错误拒绝时，提示能力配置可能不一致。"""
+
+    if error.status_code in {400, 415, 422}:
+        return True
+    text = str(error).lower()
+    return any(
+        marker in text
+        for marker in (
+            "400 ",
+            "415 ",
+            "422 ",
+            " 400",
+            " 415",
+            " 422",
+            "status_code=400",
+            "status_code=415",
+            "status_code=422",
+        )
+    )
+
 def _is_context_length_error(error: Exception) -> bool:
     text = str(error).lower()
     return any(keyword in text for keyword in _CONTEXT_LENGTH_KEYWORDS)
@@ -2077,6 +2098,8 @@ class LLMProvider:
         self._context_window = context_resolution.context_window
         self._context_window_source = context_resolution.source
         self._system_prompt = config.system_prompt
+        # 视觉能力按模型冻结；图片投影必须在所有 Wire API 适配前生效。
+        self._supports_vision = bool(config.multimodal)
         self._extra_body = dict(config.extra_body)
         self._strategy = strategy
         self._api_key = config.api_key
@@ -2173,6 +2196,12 @@ class LLMProvider:
 
         return self._context_window_source
 
+    @property
+    def supports_vision(self) -> bool:
+        """当前 Provider 是否允许图片内容进入模型请求。"""
+
+        return self._supports_vision
+
     def estimate_context_tokens(
         self,
         messages: list[dict[str, Any]],
@@ -2180,7 +2209,10 @@ class LLMProvider:
     ) -> int:
         """估算完整输入 payload，供 compaction gate 在请求前使用。"""
 
-        return estimate_payload_tokens(messages, tools)
+        projected = project_messages_for_vision(
+            messages, supports_vision=self._supports_vision
+        )
+        return estimate_payload_tokens(projected, tools)
 
     def estimate_appended_message_tokens(
         self,
@@ -2188,7 +2220,10 @@ class LLMProvider:
     ) -> int:
         """估算追加消息的 token，供未来 usage delta 校准复用。"""
 
-        return estimate_tokens(messages) + len(messages) * 4
+        projected = project_messages_for_vision(
+            messages, supports_vision=self._supports_vision
+        )
+        return estimate_tokens(projected) + len(projected) * 4
 
     async def chat(
         self,
@@ -2213,6 +2248,11 @@ class LLMProvider:
         """
 
         selected_model = model or self._model
+        # 能力投影是 Provider 的统一入口：当前消息、历史回放和工具结果
+        # 都从这里进入 Wire API，避免各调用方各自判断图片是否可发送。
+        projected_messages = project_messages_for_vision(
+            messages, supports_vision=self._supports_vision
+        )
         strategy = self._strategy or ConfiguredRequestProfileStrategy(
             GENERIC_REQUEST_PROFILE
         )
@@ -2234,37 +2274,50 @@ class LLMProvider:
             and prompt_cache_policy.protocol != self._wire_api
         ):
             raise ValueError("Provider Cache Policy 与 Wire API 不匹配")
-        return await adapter.send(
-            client=adapter_client,
-            strategy=strategy,
-            request=WireAPIRequest(
-                messages=list(messages),
-                tools=tools,
-                model=selected_model,
-                max_tokens=(
-                    max_tokens if max_tokens is not None else self._max_tokens
+        try:
+            return await adapter.send(
+                client=adapter_client,
+                strategy=strategy,
+                request=WireAPIRequest(
+                    messages=projected_messages,
+                    tools=tools,
+                    model=selected_model,
+                    max_tokens=(
+                        max_tokens if max_tokens is not None else self._max_tokens
+                    ),
+                    tool_choice=tool_choice,
+                    extra_body=merged_extra_body,
+                    disable_thinking=(
+                        self._force_disable_thinking or disable_thinking
+                    ),
+                    system_prompt=self._system_prompt,
+                    prompt_cache_policy=prompt_cache_policy,
+                    tool_schema_plan=tool_schema_plan,
+                    api_key=self._api_key,
                 ),
-                tool_choice=tool_choice,
-                extra_body=merged_extra_body,
-                disable_thinking=(
-                    self._force_disable_thinking or disable_thinking
+                runtime=WireRuntimeOptions(
+                    base_url=self._base_url,
+                    request_timeout_s=self._request_timeout_s,
+                    stream_idle_timeout_s=self._stream_idle_timeout_s,
+                    max_retries=self._max_retries,
+                    payload_snapshot_enabled=self._payload_snapshot_enabled,
                 ),
-                system_prompt=self._system_prompt,
-                prompt_cache_policy=prompt_cache_policy,
-                tool_schema_plan=tool_schema_plan,
-                api_key=self._api_key,
-            ),
-            runtime=WireRuntimeOptions(
-                base_url=self._base_url,
-                request_timeout_s=self._request_timeout_s,
-                stream_idle_timeout_s=self._stream_idle_timeout_s,
-                max_retries=self._max_retries,
-                payload_snapshot_enabled=self._payload_snapshot_enabled,
-            ),
-            on_content_delta=on_content_delta,
-            on_usage=on_usage,
-            on_request=on_request,
-        )
+                on_content_delta=on_content_delta,
+                on_usage=on_usage,
+                on_request=on_request,
+            )
+        except WireTransportError as error:
+            if (
+                self._supports_vision
+                and messages_contain_image(projected_messages)
+                and _is_image_capability_error(error)
+            ):
+                raise WireTransportError(
+                    "当前模型可能不支持图片输入，请检查模型设置中的“支持视觉”开关。",
+                    status_code=error.status_code,
+                ) from error
+            raise
+
 
     async def complete(
         self,
@@ -2434,42 +2487,6 @@ def _normalize_chat_messages(
         elif role in {"user", "assistant", "tool"} and content is None:
             item["content"] = ""
 
-        normalized.append(item)
-    return normalized
-
-
-def _strip_image_url_blocks(
-    messages: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    """移除 DeepSeek 文本接口不支持的 image_url，同时保留文本块。
-
-    不静默丢弃图片：追加中文占位说明，让模型知道用户原消息包含图片，
-    也方便日志和历史回放定位能力边界。
-    """
-
-    normalized: list[dict[str, Any]] = []
-    for message in messages:
-        item = dict(message)
-        content = item.get("content")
-        if isinstance(content, list):
-            text_parts: list[str] = []
-            image_count = 0
-            for block in content:
-                if not isinstance(block, dict):
-                    continue
-                block_type = block.get("type")
-                if block_type == "text":
-                    text = block.get("text")
-                    if isinstance(text, str) and text:
-                        text_parts.append(text)
-                elif block_type == "image_url":
-                    image_count += 1
-            if image_count:
-                text_parts.append(
-                    f"[已移除 {image_count} 个 image_url 图片块："
-                    "DeepSeek 当前接口只接受文本消息。]"
-                )
-            item["content"] = "\n".join(text_parts)
         normalized.append(item)
     return normalized
 
@@ -2720,23 +2737,6 @@ def _extract_cache_usage(usage: Any) -> tuple[int | None, int | None]:
     return normalized.prompt_tokens_total, normalized.cache_read_tokens
 
 
-def create_vision_provider(config: VisionConfig | None) -> LLMProvider | None:
-    """为独立 VL 配置创建专用 Provider；未配置模型时不启用视觉工具。"""
-
-    if config is None or not config.model.strip():
-        return None
-    # VL 使用独立客户端，避免视觉模型的地址、密钥和超时污染主对话模型。
-    # system_prompt 留空且 extra_body 独立，视觉工具每次通过 prompt 明确任务。
-    return LLMProvider(
-        LLMConfig(
-            provider=config.provider,
-            model=config.model,
-            api_key=config.api_key,
-            base_url=config.base_url,
-            max_tokens=config.max_tokens,
-            request_timeout_s=config.request_timeout_s,
-        )
-    )
 
 
 __all__ = [
@@ -2751,6 +2751,5 @@ __all__ = [
     "ToolCall",
     "WireProtocolError",
     "WireTransportError",
-    "create_vision_provider",
     "supported_wire_apis",
 ]

@@ -215,6 +215,7 @@ it("开关型思考模型会直接提供开启入口", async () => {
   await screen.findByRole("button", { name: "上下文容量 1M" });
   fireEvent.click(screen.getByRole("button", { name: "模型与推理：DeepSeek V4.1 Flash 模型默认" }));
   expect(screen.getByPlaceholderText("搜索模型")).toBeVisible();
+  expect(within(screen.getByRole("button", { name: /DeepSeek \/ DeepSeek V4.1 Flash/ })).getByText("视觉")).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "选择推理等级，当前 模型默认" }));
   expect(screen.getByText(/该模型只提供思考开关/)).toBeVisible();
   expect(screen.getByRole("button", { name: "关闭" })).toBeVisible();
@@ -2075,8 +2076,7 @@ it("上滑到图片区域发送消息时即使立即开始回复也定位到底�
   const { container } = render(<App />);
   await screen.findByText("图片回复");
   const imagePreview = screen.getByRole("img", { name: "example.png" });
-  expect(imagePreview.closest("a")).toHaveClass("image-attachment");
-  expect(imagePreview.closest("a")).toHaveAttribute("target", "_blank");
+  expect(imagePreview.closest("button")).toHaveClass("image-attachment");
   const conversation = container.querySelector<HTMLElement>(".conversation-scroll")!;
   Object.defineProperties(conversation, {
     scrollHeight: { configurable: true, value: 1200 },
@@ -2355,7 +2355,9 @@ it("拖拽文件和粘贴图片进入统一附件队列并显示文件大小", a
   const source = new File(["x".repeat(1536)], "Main.java", { type: "text/plain" });
   const image = new File(["png"], "paste.png", { type: "image/png" });
 
-  fireEvent.drop(composer!, { dataTransfer: { files: [source] } });
+  fireEvent.dragOver(composer!, { dataTransfer: { types: ["Files"], files: [source] } });
+  expect(screen.getByText("松开以添加图片或文件")).toBeVisible();
+  fireEvent.drop(composer!, { dataTransfer: { types: ["Files"], files: [source] } });
   expect(screen.getByText("Main.java")).toBeVisible();
   expect(screen.getByText("1.5 KB")).toBeVisible();
 
@@ -2450,6 +2452,34 @@ it("ignores a stale session history response after navigating elsewhere", async 
   expect(screen.queryByText("stale first history", { selector: ".user-text" })).not.toBeInTheDocument();
 });
 
+it("会话模型选择器不显示停用连接和停用模型", async () => {
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    if (String(input) === "/api/settings") return { ok: true, json: async () => ({
+      routing_required: true,
+      default_route: { connection_id: "enabled", model_id: "visible" },
+      catalog: {},
+      connections: [
+        { id: "disabled", name: "停用连接", provider: "", base_url: "https://disabled.example/v1", has_api_key: true, enabled: false, default_adapter: "generic_openai", revision: 1, created_at: "", updated_at: "", models: [
+          { connection_id: "disabled", model_id: "hidden-connection", display_name: "隐藏供应商模型", context_window: 32000, max_output_tokens: 4000, supports_tools: true, supports_vision: true, supports_reasoning: false, reasoning_options: [], adapter: "generic_openai", metadata_source: "unknown", metadata_updated_at: null, user_overrides: {}, available: true, enabled: true, revision: 1, discovered_at: "" },
+        ] },
+        { id: "enabled", name: "启用连接", provider: "", base_url: "https://enabled.example/v1", has_api_key: true, enabled: true, default_adapter: "generic_openai", revision: 1, created_at: "", updated_at: "", models: [
+          { connection_id: "enabled", model_id: "visible", display_name: "可见模型", context_window: 128000, max_output_tokens: 8000, supports_tools: true, supports_vision: true, supports_reasoning: false, reasoning_options: [], adapter: "generic_openai", metadata_source: "unknown", metadata_updated_at: null, user_overrides: {}, available: true, enabled: true, revision: 1, discovered_at: "" },
+          { connection_id: "enabled", model_id: "hidden-model", display_name: "停用模型", context_window: 64000, max_output_tokens: 4000, supports_tools: true, supports_vision: false, supports_reasoning: false, reasoning_options: [], adapter: "generic_openai", metadata_source: "unknown", metadata_updated_at: null, user_overrides: {}, available: true, enabled: false, revision: 1, discovered_at: "" },
+        ] },
+      ],
+    }) } as Response;
+    return { ok: true, json: async () => ({ items: [], total: 0 }) } as Response;
+  }));
+  render(<App />);
+
+  await screen.findByRole("button", { name: "模型与推理：可见模型" });
+  fireEvent.click(screen.getByRole("button", { name: "模型与推理：可见模型" }));
+  expect(screen.getByRole("button", { name: "启用连接 / 可见模型 · 128K" })).toBeVisible();
+  expect(screen.queryByText("隐藏供应商模型")).not.toBeInTheDocument();
+  expect(screen.queryByText("停用模型")).not.toBeInTheDocument();
+  expect(screen.queryByText("停用连接")).not.toBeInTheDocument();
+});
+
 it("失效默认路由会阻止发送", async () => {
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
     if (String(input) === "/api/settings") return {
@@ -2479,4 +2509,21 @@ it("失效默认路由会阻止发送", async () => {
     target: { value: "这条消息不应发送" },
   });
   await waitFor(() => expect(screen.getByRole("button", { name: "发送" })).toBeDisabled());
+});
+it("附件上传失败时保留附件并提示重试", async () => {
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    if (String(input).includes("/api/chat/uploads")) {
+      return { ok: false, status: 500, json: async () => ({ detail: "上传失败" }) } as Response;
+    }
+    return { ok: true, json: async () => ({ items: [], total: 0 }) } as Response;
+  }));
+  render(<App />);
+  await screen.findByText("已连接");
+  const attachment = new File(["draft"], "retry.png", { type: "image/png" });
+  const fileInput = document.querySelector<HTMLInputElement>('input[type="file"]')!;
+  fireEvent.change(fileInput, { target: { files: [attachment] } });
+  fireEvent.click(screen.getByRole("button", { name: "发送" }));
+
+  expect(await screen.findByText("附件上传失败，请重试")).toBeVisible();
+  expect(screen.getByText("retry.png")).toBeVisible();
 });

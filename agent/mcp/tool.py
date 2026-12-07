@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from agent.mcp.client import McpToolInfo
-from tools.base import Tool
+from tools.base import Tool, ToolResult
 
 
 class McpToolWrapper(Tool):
@@ -36,7 +36,7 @@ class McpToolWrapper(Tool):
     def parameters(self) -> dict[str, Any]:
         return self._info.input_schema
 
-    async def execute(self, **kwargs: Any) -> str:
+    async def execute(self, **kwargs: Any) -> ToolResult:
         try:
             return await self._client.call(self._info.name, kwargs)
         except Exception:

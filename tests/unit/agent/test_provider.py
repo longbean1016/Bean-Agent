@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-from agent.config_models import LLMConfig, VisionConfig
+from agent.config_models import LLMConfig
 from model_settings.models import ModelProfile
 from model_settings.request_profile_runtime import RequestProfileRegistry
 import agent.provider as provider_module
@@ -24,7 +24,6 @@ from agent.provider import (
     RequestPrefixGuardRejected,
     WireProtocolError,
     WireTransportError,
-    create_vision_provider,
 )
 from agent.provider_cache import ProviderCachePolicy
 from agent.tool_schema_plan import (
@@ -327,33 +326,6 @@ async def test_chat_wire_serializes_allowed_tools_without_changing_schema() -> N
     assert request["tools"] == schemas
 
 
-def test_create_vision_provider_builds_independent_configured_client(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    clients: list[dict[str, Any]] = []
-
-    def create_client(**kwargs: Any) -> _Client:
-        clients.append(kwargs)
-        return _Client()
-
-    monkeypatch.setattr("agent.provider.AsyncOpenAI", create_client)
-    provider = create_vision_provider(
-        VisionConfig(
-            provider="qwen",
-            model="qwen-vl-max",
-            api_key="vl-secret",
-            base_url="https://vl.example/v1",
-            request_timeout_s=35,
-        )
-    )
-
-    assert provider is not None
-    assert provider._model == "qwen-vl-max"
-    assert provider._request_timeout_s == 35
-    assert clients == [
-        {"api_key": "vl-secret", "base_url": "https://vl.example/v1"}
-    ]
-    assert create_vision_provider(None) is None
 
 
 @pytest.mark.asyncio
@@ -1062,7 +1034,7 @@ async def test_deepseek_profile_patches_dirty_assistant_history() -> None:
 
 
 @pytest.mark.asyncio
-async def test_deepseek_profile_strips_image_blocks_but_keeps_text() -> None:
+async def test_deepseek_profile_keeps_image_blocks_for_provider_projection() -> None:
     response = _ns(
         choices=[_ns(message=_ns(content="完成", reasoning_content=None, tool_calls=[]))],
         usage=None,
@@ -1086,10 +1058,9 @@ async def test_deepseek_profile_strips_image_blocks_but_keeps_text() -> None:
     )
 
     content = client.completions.calls[-1]["messages"][0]["content"]
-    assert content == (
-        "看看这张图\n"
-        "[已移除 1 个 image_url 图片块：DeepSeek 当前接口只接受文本消息。]"
-    )
+    assert isinstance(content, list)
+    assert content[0]["type"] == "image_url"
+    assert content[1] == {"type": "text", "text": "看看这张图"}
 
 
 @pytest.mark.asyncio

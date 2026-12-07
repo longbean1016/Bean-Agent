@@ -103,6 +103,31 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+it("模型列表只在模型支持视觉时显示视觉能力徽标", () => {
+  const visionSettings: ModelSettingsPayload = {
+    ...settings,
+    connections: [{
+      ...settings.connections[0],
+      models: [
+        { ...settings.connections[0].models[0], model_id: "vision", display_name: "Vision", supports_vision: true },
+        { ...settings.connections[0].models[0], model_id: "text", display_name: "Text", supports_vision: false },
+        { ...settings.connections[0].models[0], model_id: "unknown", display_name: "Unknown", supports_vision: null },
+      ],
+    }],
+  };
+  render(<ModelSettingsPage
+    settings={visionSettings}
+    onBack={vi.fn()}
+    onRefresh={vi.fn(async () => visionSettings)}
+    onDefaultRoute={vi.fn()}
+  />);
+
+  const badges = screen.getAllByText("视觉", { selector: '[data-model-capability="vision"]' });
+  expect(badges).toHaveLength(1);
+  expect(badges[0]).toBeVisible();
+  expect(badges[0]).toHaveAccessibleName("支持视觉输入");
+});
+
 it("明确显示密钥状态并反馈模型列表和所选模型测试结果", async () => {
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
     const url = String(input);
@@ -159,12 +184,62 @@ it("明确显示密钥状态并反馈模型列表和所选模型测试结果", a
   await waitFor(() => expect(screen.getByText(/公司 API \/ Model A.*调用成功/)).toBeVisible());
 });
 
-it("适配器由系统解析且连接启用开关位于标题区", async () => {
+it("连接启停开关立即持久化并保留服务端状态", async () => {
   let savedBody: Record<string, unknown> | undefined;
-  vi.stubGlobal("fetch", vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
-    savedBody = JSON.parse(String(init?.body));
-    return { ok: true, json: async () => ({ ...settings.connections[0] }) } as Response;
+  const disabledSettings: ModelSettingsPayload = {
+    ...settings,
+    connections: [{ ...settings.connections[0], enabled: false }],
+  };
+  const refresh = vi.fn(async () => disabledSettings);
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).endsWith("/connections/company") && init?.method === "PUT") {
+      savedBody = JSON.parse(String(init.body));
+      return { ok: true, json: async () => disabledSettings.connections[0] } as Response;
+    }
+    return { ok: true, json: async () => ({}) } as Response;
   }));
+  render(<ModelSettingsPage
+    settings={settings}
+    onBack={vi.fn()}
+    onRefresh={refresh}
+    onDefaultRoute={vi.fn()}
+  />);
+
+  const enabled = screen.getByRole("switch", { name: "启用连接" });
+  expect(enabled).toBeChecked();
+  expect(enabled.closest(".connection-editor-header")).not.toBeNull();
+  fireEvent.click(enabled);
+
+  await waitFor(() => expect(savedBody).toEqual({ enabled: false }));
+  await waitFor(() => expect(screen.getByRole("switch", { name: "启用连接" })).not.toBeChecked());
+  expect(refresh).toHaveBeenCalled();
+});
+
+it("连接启停已保存但刷新失败时不回滚服务端结果", async () => {
+  const disabledConnection = { ...settings.connections[0], enabled: false };
+  vi.stubGlobal("fetch", vi.fn(async () => ({
+    ok: true,
+    json: async () => disabledConnection,
+  }) as Response));
+  render(<ModelSettingsPage
+    settings={settings}
+    onBack={vi.fn()}
+    onRefresh={vi.fn(async () => { throw new Error("刷新失败"); })}
+    onDefaultRoute={vi.fn()}
+  />);
+
+  fireEvent.click(screen.getByRole("switch", { name: "启用连接" }));
+
+  await waitFor(() => expect(screen.getByRole("switch", { name: "启用连接" })).not.toBeChecked());
+  expect(await screen.findByText("刷新失败")).toBeVisible();
+});
+
+it("连接启停持久化失败时回滚开关", async () => {
+  vi.stubGlobal("fetch", vi.fn(async () => ({
+    ok: false,
+    status: 500,
+    json: async () => ({ detail: "保存失败" }),
+  }) as Response));
   render(<ModelSettingsPage
     settings={settings}
     onBack={vi.fn()}
@@ -172,16 +247,10 @@ it("适配器由系统解析且连接启用开关位于标题区", async () => {
     onDefaultRoute={vi.fn()}
   />);
 
-  expect(screen.queryByText("默认适配器")).not.toBeInTheDocument();
-  expect(screen.queryByRole("button", { name: /默认适配器：/ })).not.toBeInTheDocument();
-  const enabled = screen.getByRole("switch", { name: "启用连接" });
-  expect(enabled).toBeChecked();
-  expect(enabled.closest(".connection-editor-header")).not.toBeNull();
-  fireEvent.click(enabled);
-  fireEvent.click(screen.getByRole("button", { name: "保存连接" }));
+  fireEvent.click(screen.getByRole("switch", { name: "启用连接" }));
 
-  await waitFor(() => expect(savedBody).toMatchObject({ enabled: false }));
-  expect(savedBody).not.toHaveProperty("default_adapter");
+  await waitFor(() => expect(screen.getByRole("switch", { name: "启用连接" })).toBeChecked());
+  expect(await screen.findByText("保存失败")).toBeVisible();
 });
 
 it("模型能力编辑器不再暴露适配器选择", async () => {
@@ -197,7 +266,7 @@ it("模型能力编辑器不再暴露适配器选择", async () => {
   expect(screen.getByText("连接 Wire API")).toBeVisible();
 });
 
-it("Embedding 与视觉入口默认跟随主模型，独立模式隐藏手动适配器并支持能力测试", async () => {
+it("Embedding 入口默认跟随主模型，独立模式隐藏手动适配器并支持能力测试", async () => {
   const capabilitySettings: ModelSettingsPayload = {
     ...settings,
     capability_routes: {
@@ -287,7 +356,7 @@ it("切换能力标签后保留独立连接草稿，不回落主模型", () => {
 
   fireEvent.click(screen.getByRole("button", { name: /Embedding 模型/ }));
   fireEvent.click(screen.getByRole("radio", { name: "独立连接" }));
-  fireEvent.click(screen.getByRole("button", { name: /视觉模型/ }));
+  fireEvent.click(screen.getByRole("button", { name: /主模型/ }));
   fireEvent.click(screen.getByRole("button", { name: /Embedding 模型/ }));
 
   expect(screen.getByRole("button", { name: /Embedding 模型当前：未选择模型独立/ })).toBeVisible();
@@ -376,7 +445,7 @@ it("按名称或 ID 搜索当前连接已获取的模型", async () => {
   expect(screen.getByText("没有匹配的模型。")).toBeVisible();
 });
 
-it("设置页三个能力入口显示当前模型，当前模型在列表中置顶", async () => {
+it("设置页能力入口显示当前模型，当前模型在列表中置顶", async () => {
   const modelB = {
     ...settings.connections[0].models[0],
     model_id: "model-b",
@@ -396,7 +465,7 @@ it("设置页三个能力入口显示当前模型，当前模型在列表中置�
 
   expect(screen.getByRole("button", { name: /主模型当前：Model B/ })).toBeVisible();
   expect(screen.getByRole("button", { name: /Embedding 模型.*跟随主模型.*Model B/ })).toBeVisible();
-  expect(screen.getByRole("button", { name: /视觉模型.*跟随主模型.*Model B/ })).toBeVisible();
+  expect(screen.queryByRole("button", { name: /视觉模型/ })).not.toBeInTheDocument();
   const rows = screen.getAllByRole("button", { name: /Model [AB]model-/ });
   expect(rows[0]).toHaveAccessibleName("Model Bmodel-b");
 });
@@ -478,6 +547,113 @@ it("设为默认后选中对应模型，直到用户手动选择其他模型", a
   fireEvent.click(within(modelARow).getByRole("button", { name: /Model Amodel-a/ }));
   expect(modelARow).toHaveClass("selected");
   expect(modelBRow).not.toHaveClass("selected");
+});
+
+it("模型行启停开关立即持久化并在刷新后保留", async () => {
+  let savedBody: Record<string, unknown> | undefined;
+  const disabledModel = { ...settings.connections[0].models[0], enabled: false };
+  const disabledSettings: ModelSettingsPayload = {
+    ...settings,
+    connections: [{ ...settings.connections[0], models: [disabledModel] }],
+  };
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).endsWith("/models/model-a") && init?.method === "PATCH") {
+      savedBody = JSON.parse(String(init.body));
+      return { ok: true, json: async () => disabledModel } as Response;
+    }
+    return { ok: true, json: async () => ({}) } as Response;
+  }));
+  const view = render(<ModelSettingsPage
+    settings={settings}
+    onBack={vi.fn()}
+    onRefresh={vi.fn(async () => disabledSettings)}
+    onDefaultRoute={vi.fn()}
+  />);
+
+  const row = (await screen.findByRole("button", { name: /Model Amodel-a/ })).closest<HTMLElement>(".model-profile-row")!;
+  const toggle = within(row).getByRole("switch", { name: "停用模型 Model A" });
+  expect(toggle).toBeChecked();
+  fireEvent.click(toggle);
+
+  await waitFor(() => expect(savedBody).toEqual({ enabled: false }));
+  view.rerender(<ModelSettingsPage
+    settings={disabledSettings}
+    onBack={vi.fn()}
+    onRefresh={vi.fn(async () => disabledSettings)}
+    onDefaultRoute={vi.fn()}
+  />);
+  const refreshedRow = screen.getByRole("button", { name: /Model Amodel-a/ }).closest<HTMLElement>(".model-profile-row")!;
+  expect(within(refreshedRow).getByRole("switch", { name: "启用模型 Model A" })).not.toBeChecked();
+  expect(within(refreshedRow).getByText("已停用")).toBeVisible();
+
+  view.rerender(<ModelSettingsPage
+    settings={settings}
+    onBack={vi.fn()}
+    onRefresh={vi.fn(async () => settings)}
+    onDefaultRoute={vi.fn()}
+  />);
+  expect(screen.getByRole("switch", { name: "停用模型 Model A" })).toBeChecked();
+});
+
+it("模型启停已保存但刷新失败时保留服务端结果", async () => {
+  const disabledModel = { ...settings.connections[0].models[0], enabled: false };
+  const disabledSettings: ModelSettingsPayload = {
+    ...settings,
+    connections: [{ ...settings.connections[0], models: [disabledModel] }],
+  };
+  vi.stubGlobal("fetch", vi.fn(async () => ({
+    ok: true,
+    json: async () => disabledModel,
+  }) as Response));
+  const view = render(<ModelSettingsPage
+    settings={settings}
+    onBack={vi.fn()}
+    onRefresh={vi.fn(async () => { throw new Error("刷新失败"); })}
+    onDefaultRoute={vi.fn()}
+  />);
+
+  fireEvent.click(screen.getByRole("switch", { name: "停用模型 Model A" }));
+
+  await waitFor(() => expect(screen.getByRole("switch", { name: "启用模型 Model A" })).not.toBeChecked());
+  expect(await screen.findByText("刷新失败")).toBeVisible();
+
+  // 模型从服务端列表消失时也必须清理旧覆盖；再次出现后应读取新服务端状态。
+  const removedModelSettings: ModelSettingsPayload = {
+    ...settings,
+    connections: [{ ...settings.connections[0], models: [] }],
+  };
+  view.rerender(<ModelSettingsPage
+    settings={removedModelSettings}
+    onBack={vi.fn()}
+    onRefresh={vi.fn(async () => removedModelSettings)}
+    onDefaultRoute={vi.fn()}
+  />);
+  view.rerender(<ModelSettingsPage
+    settings={settings}
+    onBack={vi.fn()}
+    onRefresh={vi.fn(async () => settings)}
+    onDefaultRoute={vi.fn()}
+  />);
+  expect(screen.getByRole("switch", { name: "停用模型 Model A" })).toBeChecked();
+});
+
+it("模型启停持久化失败时回滚开关", async () => {
+  vi.stubGlobal("fetch", vi.fn(async () => ({
+    ok: false,
+    status: 500,
+    json: async () => ({ detail: "模型保存失败" }),
+  }) as Response));
+  render(<ModelSettingsPage
+    settings={settings}
+    onBack={vi.fn()}
+    onRefresh={vi.fn(async () => settings)}
+    onDefaultRoute={vi.fn()}
+  />);
+
+  fireEvent.click(screen.getByRole("switch", { name: "停用模型 Model A" }));
+
+  await waitFor(() => expect(screen.getByRole("switch", { name: "停用模型 Model A" })).toBeChecked());
+  expect(await screen.findByText("模型保存失败")).toBeVisible();
 });
 
 it("停用连接说明原因并禁止设为默认", async () => {
@@ -627,6 +803,21 @@ it("配置连接级 Wire API 并在保存时提交", async () => {
 });
 
 
+it("模型搜索区域包含图标、输入框和结果计数", async () => {
+  render(<ModelSettingsPage
+    settings={settings}
+    onBack={vi.fn()}
+    onRefresh={vi.fn(async () => settings)}
+    onDefaultRoute={vi.fn()}
+  />);
+
+  const search = await screen.findByRole("searchbox", { name: "搜索当前连接的模型" });
+  const row = search.closest(".model-search-row");
+  expect(row).not.toBeNull();
+  expect(row?.querySelector("svg")).not.toBeNull();
+  expect(within(row as HTMLElement).getByText("1/1")).toBeVisible();
+});
+
 it("模型能力编辑器保存完整能力配置", async () => {
   let savedBody: Record<string, unknown> | undefined;
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -652,7 +843,8 @@ it("模型能力编辑器保存完整能力配置", async () => {
   fireEvent.change(screen.getByRole("spinbutton", { name: "最大输出 token" }), {
     target: { value: "8000" },
   });
-  fireEvent.click(screen.getByRole("checkbox", { name: "支持视觉" }));
+  expect(screen.getByText("已声明不支持")).toBeVisible();
+  fireEvent.click(screen.getByRole("checkbox", { name: /支持视觉/ }));
   fireEvent.click(screen.getByRole("checkbox", { name: "覆盖连接 Wire API" }));
   fireEvent.click(screen.getByRole("button", { name: "模型 Wire API：Chat Completions" }));
   fireEvent.click(screen.getByRole("option", { name: "Responses (/responses)" }));
@@ -1032,45 +1224,16 @@ it("模型级 Anthropic Messages 覆盖不会被重置为 Chat Completions", asy
   await waitFor(() => expect(savedBody).toMatchObject({ protocol: "anthropic_messages" }));
 });
 
-it("供应商导航反映当前视觉能力路由", async () => {
-  const privateModel = {
-    ...settings.connections[0].models[0],
-    connection_id: "private",
-    model_id: "vision-model",
-    display_name: "Vision Model",
-  };
-  const routedSettings: ModelSettingsPayload = {
-    ...settings,
-    connections: [
-      settings.connections[0],
-      {
-        ...settings.connections[0],
-        id: "private",
-        name: "私有视觉网关",
-        provider: "openai",
-        models: [privateModel],
-      },
-    ],
-    capability_routes: {
-      vision: {
-        capability: "vision",
-        mode: "independent",
-        follows_primary: false,
-        route: { connection_id: "private", model_id: "vision-model" },
-      },
-    },
-  };
+it("设置页不再暴露独立视觉能力路由入口", () => {
   render(<ModelSettingsPage
-    settings={routedSettings}
+    settings={settings}
     onBack={vi.fn()}
-    onRefresh={vi.fn(async () => routedSettings)}
+    onRefresh={vi.fn(async () => settings)}
     onDefaultRoute={vi.fn()}
   />);
 
-  fireEvent.click(await screen.findByRole("button", { name: /视觉模型/ }));
-  expect(screen.getByRole("button", { name: /私有视觉网关当前视觉路由 · 1 个模型/ })).toBeVisible();
+  expect(screen.queryByRole("button", { name: /视觉模型/ })).not.toBeInTheDocument();
 });
-
 
 it("显示供应商配置刷新错误而不破坏设置页", async () => {
   render(<ModelSettingsPage

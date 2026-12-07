@@ -45,6 +45,10 @@ import { composeTimeline, reconcileMessages } from "./timeline";
 import { parseMemoryCitations } from "./citations";
 import type { MemoryCitation } from "./citations";
 import { MermaidBlock } from "./MermaidBlock";
+import { FileAttachmentLink } from "./FileAttachmentLink";
+import { VisionCapabilityBadge } from "./ModelCapabilityBadge";
+import { MessageImageGallery } from "./MessageImageGallery";
+import { MarkdownImage, MarkdownImageParagraph } from "./MarkdownImage";
 import { ApprovalPanel, PermissionSelector, WorkspaceSelector } from "./SandboxControls";
 import { TurnProcess } from "./TurnProcess";
 import { messageProcess } from "./turnPresentation";
@@ -94,7 +98,7 @@ type MessageWindowState = {
   hasTailWindow: boolean;
 };
 const markdownPlugins = { code, renderers: [{ language: "mermaid", component: MermaidBlock }] };
-const markdownComponents = { inlineCode: MemoryInlineCode };
+const markdownComponents = { inlineCode: MemoryInlineCode, img: MarkdownImage, p: MarkdownImageParagraph };
 const markdownControls = {
   code: { copy: true, download: false },
   // Streamdown 的 panZoom 开关只负责控制按钮；CSS 兼容层还会阻断画布事件，
@@ -237,6 +241,7 @@ export function App() {
   const [loadingSessionId, setLoadingSessionId] = useState(initialSession);
   const [input, setInput] = useState("");
   const [files, setFiles] = useState<File[]>([]);
+  const [uploadError, setUploadError] = useState("");
   const [textDrafts, setTextDrafts] = useState<Record<string, string>>({});
   const [fileDrafts, setFileDrafts] = useState<Record<string, File[]>>({});
   const [sending, setSending] = useState(false);
@@ -279,6 +284,10 @@ export function App() {
   approvalDecisionRequestsRef.current = approvalDecisionRequests;
   sandboxRequestRef.current = sandboxRequest;
   newSessionConfigRef.current = { workspaceId: newSessionWorkspaceId, mode: newSessionMode };
+
+  useEffect(() => {
+    setUploadError("");
+  }, [chat.sessionId, routeSession]);
 
   useEffect(() => () => {
     for (const timer of Object.values(compactionNoticeTimersRef.current)) clearTimeout(timer);
@@ -1351,6 +1360,7 @@ export function App() {
       return;
     }
     setSending(true);
+    setUploadError("");
     dispatch({ type: "ui.error.clear" });
     try {
       const uploaded = await Promise.all(files.map(uploadAttachment));
@@ -1409,9 +1419,11 @@ export function App() {
           }, ...current]);
       setInput("");
       setFiles([]);
+      setUploadError("");
       setTextDrafts((current) => ({ ...current, [routeKey(routeSession || sessionId)]: "", [routeKey("")]: "" }));
       setFileDrafts((current) => ({ ...current, [routeKey(routeSession || sessionId)]: [], [routeKey("")]: [] }));
     } catch (error) {
+      if (files.length) setUploadError("附件上传失败，请重试");
       dispatch(errorFrame(error));
     } finally {
       setSending(false);
@@ -1696,6 +1708,7 @@ export function App() {
             sending={sending}
             onFiles={(next) => {
               setFiles(next);
+              setUploadError("");
               setFileDrafts((current) => ({ ...current, [routeKey(routeSession)]: next }));
             }}
             onInput={(value) => {
@@ -1707,6 +1720,7 @@ export function App() {
              onRouteChange={selectModelRoute}
             onWorkspaceChange={handleWorkspaceChange}
             onSandboxModeChange={handleSandboxModeChange}
+            uploadError={uploadError}
           />
         </div>
       </main>
@@ -1909,7 +1923,7 @@ export const MessageView = memo(function MessageView({ message, navigationTurnId
           </div>
         ) : null}
         {!isUser && message.source ? <MessageSourceBadge message={message} /> : null}
-        {message.media.length ? <AttachmentGallery paths={message.media} /> : null}
+        {message.media.length ? <MessageAttachments paths={message.media} /> : null}
         {!isUser && (process.parts.length > 0 || message.streaming || messageApprovals.length > 0) ? (
           <TurnProcess message={message} parts={process.parts} disclosure={toolDisclosure}
             disclosureKey={JSON.stringify([sessionId, message.turnId ?? message.id])}
@@ -2093,20 +2107,27 @@ function renderProcessText(content: string, streaming: boolean) {
 }
 
 
-function AttachmentGallery({ paths }: { paths: string[] }) {
-  return <div className="attachment-gallery">{paths.map((path) => {
-    const image = /\.(png|jpe?g|gif|webp|bmp)$/i.test(path);
-    return image ? <a className="image-attachment" href={mediaUrl(path)} target="_blank" rel="noreferrer" key={path}><img src={mediaUrl(path)} alt={fileName(path)} /></a> : (
-      <a className="file-attachment" href={mediaUrl(path)} target="_blank" rel="noreferrer" key={path}><FileText size={17} /><span>{fileName(path)}</span></a>
-    );
-  })}</div>;
+function MessageAttachments({ paths }: { paths: string[] }) {
+  const images = paths.flatMap((path) => {
+    if (!isImagePath(path)) return [];
+    return [{ src: mediaUrl(path), alt: fileName(path), filename: fileName(path) }];
+  });
+  const files = paths.filter((path) => !isImagePath(path));
+  return (
+    <>
+      {images.length ? <MessageImageGallery items={images} /> : null}
+      {files.length ? <div className="attachment-gallery">{files.map((path) => (
+        <FileAttachmentLink key={path} href={mediaUrl(path)} filename={fileName(path)} />
+      ))}</div> : null}
+    </>
+  );
 }
 
 function Composer(props: {
   input: string; files: File[]; active: boolean; turnStatus: "idle" | "submitting" | "queued" | "running" | "compacting"; compacting: boolean; queuePosition: number | null; connected: boolean; sending: boolean; sessionId: string; contextUsage?: ContextUsage; sessionUsage?: SessionUsage;
   workspaces: Workspace[]; workspaceId: string | null; workspaceValid: boolean; sandboxMode: SandboxMode; sandboxUpdating: boolean; workspaceLocked: boolean;
   connections: ModelConnection[]; selectedRoute: ModelRoute | null; selectedModel?: ModelProfile; routingRequired: boolean;
-  onInput: (value: string) => void; onFiles: (files: File[]) => void; onSend: () => void; onStop: () => void; onRouteChange: (route: ModelRoute) => void; onWorkspaceChange: (workspaceId: string | null) => void; onSandboxModeChange: (mode: SandboxMode, riskConfirmed?: boolean) => void;
+  onInput: (value: string) => void; onFiles: (files: File[]) => void; onSend: () => void; onStop: () => void; onRouteChange: (route: ModelRoute) => void; onWorkspaceChange: (workspaceId: string | null) => void; onSandboxModeChange: (mode: SandboxMode, riskConfirmed?: boolean) => void; uploadError: string;
 }) {
   const [attachmentError, setAttachmentError] = useState("");
   const [dragging, setDragging] = useState(false);
@@ -2337,6 +2358,14 @@ function Composer(props: {
     props.onStop();
   }, [props.onStop]);
   const speechRunning = listening || speechActiveRef.current;
+  const hasImageFiles = props.files.some((file) => file.type.startsWith("image/"));
+  const visionUnsupported = props.selectedModel?.supports_vision === false;
+  const visionUnverified = Boolean(props.selectedModel && props.selectedModel.supports_vision == null);
+  const visionNotice = visionUnsupported
+    ? "当前模型不支持视觉输入，图片不会发送给模型。"
+    : visionUnverified
+      ? "当前模型的视觉能力尚未验证，图片可能无法被模型识别。"
+      : "";
   const sandboxControlsLocked = !props.connected || props.active || props.sending || props.sandboxUpdating;
 
   return (
@@ -2361,14 +2390,17 @@ function Composer(props: {
           addFiles(pasted);
         }}
       >
+        {dragging ? <div className="composer-drop-hint" role="status">松开以添加图片或文件</div> : null}
         {previews.length ? <div className="pending-files">{previews.map(({ file, url }) => (
           <div className="pending-file" key={`${file.name}-${file.lastModified}`}>
             {url ? <img src={url} alt="" /> : <FileText size={17} />}
-            <span className="pending-file-info"><span>{file.name}</span><small>{formatFileSize(file.size)}</small></span>
+            <span className="pending-file-info"><span>{file.name}</span><small>{props.sending ? "上传中…" : formatFileSize(file.size)}</small></span>
             <button className="icon-button" onClick={() => props.onFiles(props.files.filter((item) => item !== file))} aria-label={`移除 ${file.name}`}><X size={14} /></button>
           </div>
         ))}</div> : null}
         {attachmentError ? <div className="attachment-error" role="alert">{attachmentError}</div> : null}
+        {props.uploadError ? <div className="attachment-error" role="alert">{props.uploadError}</div> : null}
+        {hasImageFiles && visionNotice ? <div className="attachment-notice" role="status">{visionNotice}</div> : null}
         <textarea
           value={props.input}
           onChange={(event) => handleInputChange(event.target.value)}
@@ -2601,7 +2633,7 @@ function ModelRouteControl(props: {
                   commitRoute({ connection_id: connection.id, model_id: model.model_id, reasoning_effort: keepEffort });
                   close();
                 }}
-              ><span><strong>{model.display_name}</strong><small>{model.model_id}</small></span><small>{model.context_window ? formatTokenCount(model.context_window) : "--"}</small>{selected ? <Check size={15} aria-hidden="true" /> : null}</button>;
+              ><span><span className="model-route-option-title"><strong>{model.display_name}</strong>{model.supports_vision === true ? <VisionCapabilityBadge /> : null}</span><small>{model.model_id}</small></span><small>{model.context_window ? formatTokenCount(model.context_window) : "--"}</small>{selected ? <Check size={15} aria-hidden="true" /> : null}</button>;
             })}
           </section>)}
           {!filtered.length ? <p>没有匹配的模型</p> : null}
@@ -2954,6 +2986,7 @@ function nextSeqFromRows(rows: MessageRow[]): number | null {
 function shortSession(sessionId: string): string { return sessionId ? `会话 ${sessionId.slice(-8)}` : "正在创建会话"; }
 function fileName(path: string): string { return path.replaceAll("\\", "/").split("/").pop() || "附件"; }
 function fileSuffix(name: string): string { const index = name.lastIndexOf("."); return index >= 0 ? name.slice(index).toLowerCase() : ""; }
+function isImagePath(path: string): boolean { return IMAGE_SUFFIXES.has(fileSuffix(path)); }
 function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${Number((bytes / 1024).toFixed(1))} KB`;

@@ -198,7 +198,13 @@ export function ModelProfileEditorDialog(props: {
           <label htmlFor={maxOutputId}><span>最大输出 token</span><input id={maxOutputId} type="number" min="1" value={maxOutputTokens} onChange={(event) => setMaxOutputTokens(event.target.value)} /></label>
           <h3 className="model-capability-section-title">输入能力</h3>
           <div className="model-capability-checkboxes">
-            <label><input type="checkbox" checked={supportsVision === true} onChange={(event) => setSupportsVision(event.target.checked)} />支持视觉</label>
+            <label>
+              <input type="checkbox" checked={supportsVision === true} onChange={(event) => setSupportsVision(event.target.checked)} />
+              支持视觉
+              <small className="model-capability-status">
+                {supportsVision == null ? "能力未验证" : supportsVision ? "已声明支持" : "已声明不支持"}
+              </small>
+            </label>
           </div>
           <h3 className="model-capability-section-title">工具能力</h3>
           <div className="model-capability-checkboxes">

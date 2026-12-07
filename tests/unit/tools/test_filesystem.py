@@ -87,7 +87,7 @@ async def test_read_file_rejects_escape_directory_and_binary(tmp_path: Path) -> 
 async def test_read_file_returns_image_content_block(tmp_path: Path) -> None:
     raw = b"\x89PNG\r\n\x1a\nsmall-image"
     (tmp_path / "image.png").write_bytes(raw)
-    tool = ReadFileTool(tmp_path, multimodal=True)
+    tool = ReadFileTool(tmp_path)
 
     result = await tool.execute("image.png")
 

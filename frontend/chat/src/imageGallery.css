@@ -1,0 +1,26 @@
+.image-preview-overlay { position: fixed; inset: 0; z-index: 80; background: rgb(0 0 0 / 72%); }
+.image-preview-dialog { position: fixed; inset: 0; z-index: 81; display: grid; grid-template-rows: auto 1fr auto; padding: 18px; color: #fff; overflow: hidden; touch-action: none; outline: none; }
+.image-preview-title { position: absolute; top: 18px; left: 64px; max-width: calc(100% - 128px); overflow: hidden; color: #fff; font-size: 13px; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+.image-preview-icon, .image-preview-zoom { display: inline-grid; place-items: center; min-width: 38px; height: 38px; padding: 0 10px; border: 1px solid rgb(255 255 255 / 20%); border-radius: 999px; color: #fff; background: rgb(18 20 22 / 82%); cursor: pointer; }
+.image-preview-icon:hover, .image-preview-zoom:hover { background: rgb(45 48 52 / 92%); }
+.image-preview-dialog > .image-preview-icon[aria-label="关闭"] { position: absolute; top: 14px; right: 14px; z-index: 3; }
+.image-preview-stage { display: flex; min-height: 0; align-items: center; justify-content: center; overflow: hidden; }
+.image-preview-image { max-width: min(92vw, 1400px); max-height: calc(100vh - 150px); object-fit: contain; transform-origin: center; user-select: none; transition: transform 120ms ease-out; }
+.image-preview-nav { position: absolute; top: 50%; z-index: 3; display: grid; width: 44px; height: 44px; transform: translateY(-50%); place-items: center; border: 1px solid rgb(255 255 255 / 20%); border-radius: 999px; color: #fff; background: rgb(18 20 22 / 82%); cursor: pointer; }
+.image-preview-nav.previous { left: 18px; }
+.image-preview-nav.next { right: 18px; }
+.image-preview-toolbar { display: flex; justify-content: center; gap: 6px; padding-top: 12px; }
+@media (max-width: 640px) {
+  .image-preview-dialog { padding: 12px; }
+  .image-preview-title { left: 56px; }
+  .image-preview-nav.previous { left: 8px; }
+  .image-preview-nav.next { right: 8px; }
+  .image-preview-image { max-width: 96vw; max-height: calc(100vh - 135px); }
+}
+
+.markdown-image-attachment { display: inline-flex; width: auto; max-width: min(100%, 360px); min-width: 160px; aspect-ratio: auto; margin: 2px 0; padding: 0; vertical-align: middle; }
+.markdown-image-attachment img { width: 100%; height: auto; max-height: 320px; object-fit: contain; }
+
+.image-preview-error { color: #fff; font-size: 14px; }
+.image-attachment.failed { cursor: default; }
+.image-load-error { color: var(--text-subtle); font-size: 12px; }

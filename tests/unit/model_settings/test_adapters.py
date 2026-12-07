@@ -315,7 +315,6 @@ def test_request_profile_declares_message_normalization_and_tool_reasoning() -> 
                 "profile_id": "custom_reasoning",
                 "allowed_wire_apis": ["chat_completions"],
                 "fill_tool_call_content": False,
-                "strip_image_blocks": True,
                 "keep_reasoning_content": True,
                 "ensure_tool_reasoning_content": True,
             }
@@ -341,7 +340,10 @@ def test_request_profile_declares_message_normalization_and_tool_reasoning() -> 
 
     assert normalized[0]["content"] == ""
     assert normalized[0]["reasoning_content"] == "保留"
-    assert normalized[1]["content"] == "继续\n[已移除 1 个 image_url 图片块：DeepSeek 当前接口只接受文本消息。]"
+    assert normalized[1]["content"] == [
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+        {"type": "text", "text": "继续"},
+    ]
     assert strategy.provider_fields_for_tool_call({}, {}) == {
         "reasoning_content": ""
     }

@@ -14,12 +14,48 @@ from urllib.parse import urljoin
 
 import httpx
 
+from tools.base import ToolResult
+
 logger = logging.getLogger(__name__)
 
 _CONNECT_TIMEOUT = 8.0
 _CALL_TIMEOUT = 30.0
 _DISCONNECT_TIMEOUT = 5.0
 _STREAM_LIMIT = 4 * 1024 * 1024
+
+
+def mcp_content_to_tool_result(content: Any) -> ToolResult:
+    """把 MCP content 块转换为统一工具结果，图片保留为模型可见内容块。"""
+
+    if not isinstance(content, list):
+        return ToolResult(text=str(content))
+    texts: list[str] = []
+    blocks: list[dict[str, Any]] = []
+    for block in content:
+        if not isinstance(block, dict):
+            texts.append(str(block))
+            continue
+        block_type = str(block.get("type") or "")
+        if block_type == "text":
+            text = str(block.get("text") or "")
+            if text:
+                texts.append(text)
+            continue
+        if block_type == "image":
+            data = str(block.get("data") or "")
+            mime_type = str(block.get("mimeType") or block.get("mime_type") or "image/png")
+            if data:
+                blocks.append({
+                    "type": "image_url",
+                    "image_url": {
+                        "url": f"data:{mime_type};base64,{data}",
+                        "detail": "high",
+                    },
+                })
+                texts.append(f"[MCP 图片 {mime_type}]")
+                continue
+        texts.append(str(block.get("text", block)))
+    return ToolResult(text="\n".join(texts), content_blocks=blocks)
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,8 +200,8 @@ class McpClient:
         arguments: dict[str, Any],
         *,
         timeout: float | None = None,
-    ) -> str:
-        """调用远端工具并把文本 content 块规范成单个字符串。"""
+    ) -> ToolResult:
+        """调用远端工具，并把文本和图片 content 块归一化为统一工具结果。"""
 
         async with self._call_lock:
             call_id = self._new_id()
@@ -185,15 +221,10 @@ class McpClient:
         if "error" in response:
             error = response["error"]
             message = error.get("message", error) if isinstance(error, dict) else error
-            return f"MCP error ({self.name}/{tool_name}): {message}"
+            return ToolResult(text=f"MCP error ({self.name}/{tool_name}): {message}")
         result = response.get("result", {})
         content = result.get("content", []) if isinstance(result, dict) else []
-        if isinstance(content, list):
-            return "\n".join(
-                str(block.get("text", block)) if isinstance(block, dict) else str(block)
-                for block in content
-            )
-        return str(result)
+        return mcp_content_to_tool_result(content)
 
     async def disconnect(self) -> None:
         """幂等终止子进程，并等待 stderr 读取任务退出。"""
@@ -439,19 +470,13 @@ class HttpMcpClient:
         arguments: dict[str, Any],
         *,
         timeout: float | None = None,
-    ) -> str:
+    ) -> ToolResult:
         result = await self._request(
             "tools/call",
             {"name": tool_name, "arguments": arguments},
             timeout=timeout,
         )
-        content = result.get("content", [])
-        if isinstance(content, list):
-            return "\n".join(
-                str(block.get("text", block)) if isinstance(block, dict) else str(block)
-                for block in content
-            )
-        return str(result)
+        return mcp_content_to_tool_result(result.get("content", []))
 
     async def ping(self) -> bool:
         try:
@@ -613,4 +638,4 @@ class HttpMcpClient:
                     future.set_exception(ConnectionError(f"MCP SSE 事件流已断开: {error}"))
 
 
-__all__ = ["HttpMcpClient", "McpClient", "McpToolInfo"]
+__all__ = ["HttpMcpClient", "McpClient", "McpToolInfo", "mcp_content_to_tool_result"]

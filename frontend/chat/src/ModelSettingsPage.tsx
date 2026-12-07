@@ -21,6 +21,7 @@ import { ModelProfileEditorDialog } from "./ModelProfileEditorDialog";
 import { WireApiSelect, wireApiLabel } from "./WireApiSelect";
 import type { CapabilityRouteMode, ModelCapability, ModelConnection, ModelProfile, ModelRoute, ModelSettingsPayload, ModelWireApi, ProviderTemplate } from "./types";
 import { normalizeReasoningEffortForModel, reasoningOptionsForModel, reasoningStatusForModel } from "./reasoning";
+import { VisionCapabilityBadge } from "./ModelCapabilityBadge";
 import { providerMark } from "./providerPresentation";
 
 type ConnectionDraft = {
@@ -44,7 +45,6 @@ type ConfigurableCapability = Exclude<ModelCapability, "primary">;
 const CAPABILITY_TABS: Array<{ id: ModelCapability; label: string; description: string }> = [
   { id: "primary", label: "主模型", description: "对话、推理与工具调用" },
   { id: "embedding", label: "Embedding 模型", description: "记忆检索与向量化" },
-  { id: "vision", label: "视觉模型", description: "图片理解与识别" },
 ];
 
 function capabilityMode(state: { mode?: CapabilityRouteMode | string | null; follows_primary?: boolean } | null | undefined): "follow" | "independent" {
@@ -91,11 +91,36 @@ export function ModelSettingsPage(props: {
   const [creating, setCreating] = useState(false);
   const [draft, setDraft] = useState<ConnectionDraft>(EMPTY_DRAFT);
   const [modelQuery, setModelQuery] = useState("");
+  const [modelEnabledOverrides, setModelEnabledOverrides] = useState<Record<string, boolean>>({});
   const [editingModel, setEditingModel] = useState<ModelProfile | null>(null);
   const [addingModel, setAddingModel] = useState(false);
   const [templatePickerOpen, setTemplatePickerOpen] = useState(false);
   const [testModelId, setTestModelId] = useState("");
   const [busy, setBusy] = useState("");
+
+  useEffect(() => {
+    if (!Object.keys(modelEnabledOverrides).length) return;
+    // 模型被删除、连接被更新或服务端状态已追上时，都需要丢弃临时覆盖；
+    // 只有服务端当前状态与覆盖仍不一致时才保留它，避免形成第二事实源。
+    const serverStates = new Map<string, boolean>();
+    for (const connection of props.settings.connections) {
+      for (const model of connection.models) {
+        serverStates.set(`${connection.id}:${model.model_id}`, model.enabled !== false);
+      }
+    }
+    setModelEnabledOverrides((current) => {
+      let changed = false;
+      const next = { ...current };
+      for (const [key, value] of Object.entries(current)) {
+        const serverValue = serverStates.get(key);
+        if (serverValue === undefined || serverValue === value) {
+          delete next[key];
+          changed = true;
+        }
+      }
+      return changed ? next : current;
+    });
+  }, [modelEnabledOverrides, props.settings.connections]);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   const [toast, setToast] = useState<SettingsToast | null>(null);
@@ -279,6 +304,7 @@ export function ModelSettingsPage(props: {
       isSelectableModel(model) && model.model_id === defaultModelId
     ))?.model_id ?? connection?.models.find(isSelectableModel)?.model_id ?? "");
     setModelQuery("");
+    setModelEnabledOverrides({});
     setDeleteConfirmationOpen(false);
     setRevealedApiKey(null);
     setError("");
@@ -360,6 +386,54 @@ export function ModelSettingsPage(props: {
       setTestModelId(model.model_id);
       await props.onRefresh();
       setNotice(`${capability === "vision" ? "视觉" : "Embedding"} 模型已更新，${saved.requires_restart === false ? "当前运行时已生效" : "重启后生效"}`);
+    });
+  };
+
+  const toggleConnectionEnabled = (enabled: boolean) => {
+    if (!selected || busy) return;
+    const previous = draft.enabled;
+    setDraft((current) => ({ ...current, enabled }));
+    void run("toggle-connection", async () => {
+      let saved;
+      try {
+        saved = await updateModelConnection(selected.id, { enabled });
+      } catch (error) {
+        // 只有持久化失败才回滚；刷新失败时服务端已经保存，不能把开关改回旧值。
+        setDraft((current) => ({ ...current, enabled: previous }));
+        throw error;
+      }
+      setDraft((current) => ({ ...current, enabled: saved.enabled }));
+      const nextSettings = await props.onRefresh();
+      const refreshed = nextSettings.connections.find((item) => item.id === selected.id);
+      setDraft((current) => ({ ...current, enabled: refreshed?.enabled ?? saved.enabled }));
+      setNotice(enabled ? "连接已启用" : "连接已停用");
+    });
+  };
+
+  const toggleModelEnabled = (model: ModelProfile, enabled: boolean) => {
+    if (!selected || busy) return;
+    const key = `${model.connection_id}:${model.model_id}`;
+    const previous = modelEnabledOverrides[key] ?? model.enabled !== false;
+    setModelEnabledOverrides((current) => ({ ...current, [key]: enabled }));
+    void run(`toggle-model-${model.model_id}`, async () => {
+      let saved: ModelProfile;
+      try {
+        saved = await updateModelProfile(selected.id, model.model_id, { enabled });
+      } catch (error) {
+        setModelEnabledOverrides((current) => ({ ...current, [key]: previous }));
+        throw error;
+      }
+      const savedEnabled = saved.enabled !== false;
+      setModelEnabledOverrides((current) => ({ ...current, [key]: savedEnabled }));
+      // 服务端已经保存后再刷新；刷新成功即交还服务端事实，刷新失败则保留
+      // 本次已确认的本地覆盖，避免把开关错误地回滚到旧值。
+      await props.onRefresh();
+      setModelEnabledOverrides((current) => {
+        const next = { ...current };
+        delete next[key];
+        return next;
+      });
+      setNotice(savedEnabled ? `已启用模型 ${model.display_name}` : `已停用模型 ${model.display_name}`);
     });
   };
 
@@ -497,7 +571,7 @@ export function ModelSettingsPage(props: {
                       aria-label="启用连接"
                       disabled={!connectionEditable || Boolean(busy)}
                       checked={draft.enabled}
-                      onChange={(event) => setDraft({ ...draft, enabled: event.target.checked })}
+                      onChange={(event) => toggleConnectionEnabled(event.target.checked)}
                     />
                     <span className="connection-enable-track" aria-hidden="true"><i /></span>
                     <span>{draft.enabled ? "已启用" : "已停用"}</span>
@@ -570,7 +644,10 @@ export function ModelSettingsPage(props: {
                 <div className="model-profile-list">
                   {orderedModels.length ? orderedModels.map((model) => {
                     const isDefault = effectiveCapabilityRoute?.connection_id === selected.id && effectiveCapabilityRoute?.model_id === model.model_id;
-                    return <div className={`model-profile-row ${testModel?.model_id === model.model_id ? "selected" : ""} ${model.available ? "" : "unavailable"}`} key={model.model_id}>
+                    const overrideKey = `${model.connection_id}:${model.model_id}`;
+                    const modelEnabled = modelEnabledOverrides[overrideKey] ?? model.enabled !== false;
+                    const effectiveModel = { ...model, enabled: modelEnabled };
+                    return <div className={`model-profile-row ${testModel?.model_id === model.model_id ? "selected" : ""} ${model.available ? "" : "unavailable"} ${modelEnabled ? "" : "disabled"}`} key={model.model_id}>
                       <button className="model-profile-main" onClick={() => {
                         setTestModelId(model.model_id);
                         if (activeCapability === "primary") {
@@ -579,19 +656,30 @@ export function ModelSettingsPage(props: {
                           setEditingModel(null);
                         }
                       }}>
-                        <strong>{model.display_name}</strong><small>{model.model_id}</small>
+                        <span className="model-profile-title"><strong>{model.display_name}</strong>{model.supports_vision === true ? <VisionCapabilityBadge /> : null}</span><small>{model.model_id}</small>
                       </button>
                       <span className="model-capacity">上下文 {formatCapacity(model.context_window)}</span>
                       <span className="model-source" title={!model.available
                         ? "模型当前不可用，可编辑能力或重新获取模型列表"
-                        : model.enabled === false
+                        : !modelEnabled
                           ? "模型已由模板或用户停用"
                         : model.supports_reasoning == null || (model.supports_reasoning && model.capability_confidence !== "high")
                           ? "模型资料标记支持思考，但尚未通过实际调用验证"
-                          : undefined}>{!model.available ? "不可用" : model.enabled === false ? "已停用" : model.supports_reasoning
+                          : undefined}>{!model.available ? "不可用" : !modelEnabled ? "已停用" : model.supports_reasoning
                         ? reasoningStatusForModel(model)
                         : Object.prototype.hasOwnProperty.call(model.user_overrides, "context_window") ? "手动设置" : "思考关闭"}</span>
-                      <button className={isDefault ? "default-model active" : "default-model"} disabled={Boolean(busy) || !selected.enabled || !isSelectableModel(model) || (activeCapability !== "primary" && activeMode !== "independent")} title={!selected.enabled ? "连接已停用，请先启用并保存" : !model.available ? "模型当前不可用，不能设为路由" : model.enabled === false ? "模型已停用，不能设为路由" : activeCapability !== "primary" && activeMode !== "independent" ? "跟随主模型时不能单独选择" : ""} onClick={() => void saveCapabilityModel(model)}>{isDefault ? (activeCapability === "primary" ? "默认" : "当前") : activeCapability === "primary" ? "设为默认" : "设为当前"}</button>
+                      <label className="model-enable-switch" title={modelEnabled ? "停用模型" : "启用模型"}>
+                        <input
+                          type="checkbox"
+                          role="switch"
+                          aria-label={`${modelEnabled ? "停用" : "启用"}模型 ${model.display_name}`}
+                          checked={modelEnabled}
+                          disabled={Boolean(busy) || !selected.enabled}
+                          onChange={(event) => toggleModelEnabled(model, event.target.checked)}
+                        />
+                        <span className="model-enable-track" aria-hidden="true"><i /></span>
+                      </label>
+                      <button className={isDefault ? "default-model active" : "default-model"} disabled={Boolean(busy) || !selected.enabled || !isSelectableModel(effectiveModel) || (activeCapability !== "primary" && activeMode !== "independent")} title={!selected.enabled ? "连接已停用，请先启用" : !model.available ? "模型当前不可用，不能设为路由" : !modelEnabled ? "模型已停用，不能设为路由" : activeCapability !== "primary" && activeMode !== "independent" ? "跟随主模型时不能单独选择" : ""} onClick={() => void saveCapabilityModel(model)}>{isDefault ? (activeCapability === "primary" ? "默认" : "当前") : activeCapability === "primary" ? "设为默认" : "设为当前"}</button>
                     </div>;
                   }) : <p className="model-list-empty">{visibleModels.length ? "没有匹配的模型。" : "请先获取模型。"}</p>}
                 </div>

@@ -24,7 +24,7 @@ from PIL import Image, UnidentifiedImageError
 
 from agent.agent_loop import AgentLoop
 from agent.channel import WebChannel
-from agent.config_models import Config, EmbeddingConfig, VisionConfig
+from agent.config_models import Config, EmbeddingConfig
 from agent.event_bus import EventBus, SandboxApprovalRequested, SandboxApprovalResolved
 from agent.message_bus import MessageBus
 from agent.mcp.manage_tools import McpAddTool, McpListTool, McpRemoveTool
@@ -34,7 +34,7 @@ from agent.pipeline import Pipeline
 from agent.prompt_assembler import MessageEnvelopeBuilder, PromptAssembler
 from agent.prompt_block import SectionCache, SystemPromptBuilder, default_prompt_blocks
 from agent.prompt_cache_log import PromptCacheLogWriter
-from agent.provider import LLMProvider, create_vision_provider
+from agent.provider import LLMProvider
 from agent.skills import SkillRevisionConflict, SkillSeedConflict, SkillsLoader, seed_builtin_skills
 from agent.tool_projection import project_tool_call, project_tool_chain
 from bootstrap.native_folder_picker import (
@@ -287,8 +287,6 @@ class AppRuntime:
                 await _cleanup_step("memory.close", self.core.memory.close)
             await _cleanup_step("proactive_store.close", asyncio.to_thread, self.core.proactive_store.close)
             await _cleanup_step("sessions.close", self.core.sessions.close)
-            if self.core.vision_provider is not None:
-                await _cleanup_step("vision_provider.close", self.core.vision_provider.close)
             await _cleanup_step("provider_manager.close", self.core.provider_manager.close)
             await _cleanup_step("provider.close", self.core.provider.close)
             await _cleanup_step("model_settings_store.close", asyncio.to_thread, self.core.model_store.close)
@@ -336,7 +334,6 @@ class CoreRuntime:
     provider_config_runtime: ProviderConfigRuntime | None
     legacy_model_available: bool
     langfuse_observer: Any | None = None
-    vision_provider: Any | None = None
     user_mcp_registry: McpServerRegistry | None = None
 
 
@@ -407,49 +404,6 @@ def _resolve_embedding_config(
             api_key=legacy.api_key or api_key,
             base_url=legacy.base_url or connection.base_url,
         )
-    return legacy
-
-
-def _resolve_vision_config(
-    settings: ModelSettingsService,
-    config: Config,
-    *,
-    multimodal: bool,
-) -> VisionConfig | None:
-    """按能力路由构造视觉 Provider 配置；旧 TOML 视觉配置继续兼容。"""
-
-    legacy = config.llm.vl
-    independent = settings.get_capability_route("vision", resolve_fallback=False)
-    independent_parts = _saved_route_parts(
-        settings, independent, capability="视觉"
-    )
-    if independent_parts is not None:
-        connection, profile, api_key = independent_parts
-        return VisionConfig(
-            provider=connection.provider,
-            model=profile.model_id,
-            api_key=api_key,
-            base_url=connection.base_url,
-            max_tokens=legacy.max_tokens if legacy else 2048,
-            request_timeout_s=legacy.request_timeout_s if legacy else 90.0,
-        )
-
-    # 主模型自身支持图片时由 Pipeline 直接传 image_url；只有文本主模型且
-    # 能力资料明确支持视觉时，才用同一路由注册 read_image_vision 工具。
-    primary_parts = _saved_route_parts(
-        settings, settings.get_route(), capability="视觉"
-    )
-    if primary_parts is not None and not multimodal:
-        connection, profile, api_key = primary_parts
-        if profile.supports_vision is True:
-            return VisionConfig(
-                provider=connection.provider,
-                model=profile.model_id,
-                api_key=api_key,
-                base_url=connection.base_url,
-                max_tokens=legacy.max_tokens if legacy else 2048,
-                request_timeout_s=legacy.request_timeout_s if legacy else 90.0,
-            )
     return legacy
 
 
@@ -563,15 +517,6 @@ def build_core_runtime(
         memory = MemoryEngine(root, actual_embedder, main_provider, sessions.store, config=config.memory)
         memory.bind_events(events)
 
-    # 主模型是否直接接收图片仍由既有运行配置决定；能力资料只用于设置页提示和
-    # 独立视觉路由，不在启动时覆盖主模型调用路径。
-    effective_multimodal = bool(config.llm.multimodal)
-    vision_config = _resolve_vision_config(
-        model_settings,
-        config,
-        multimodal=effective_multimodal,
-    )
-    vision_provider = create_vision_provider(vision_config)
     user_skills_dir = Path.home() / ".beanagent" / "skills"
     seed_builtin_skills(user_skills_dir)
     skills = SkillsLoader(root, user_skills_dir=user_skills_dir)
@@ -598,9 +543,6 @@ def build_core_runtime(
     register_all(
         tools,
         allowed_dir=None,
-        multimodal=effective_multimodal,
-        vl_provider=vision_provider,
-        vl_model=vision_config.model if vision_config else "",
         session_store=sessions.store,
         memory_engine=memory,
         skills=skills,
@@ -674,10 +616,6 @@ def build_core_runtime(
             sessions.store.save_session_usage, session_key, turn_id, iteration, usage
         ),
         max_iterations=config.llm.max_iterations or 10,
-        # 主模型和独立视觉模型是两条互斥的图片消费路径：前者直接接收图片块，
-        # 后者只通过 read_image_vision 工具读取本地上传路径。
-        multimodal=effective_multimodal,
-        vl_available=vision_provider is not None,
         sandbox_guard=sandbox_guard,
         provider_manager=provider_manager,
         workspace_loader=resolve_session_workspace,
@@ -746,7 +684,6 @@ def build_core_runtime(
         provider_config_runtime=provider_config_runtime,
         legacy_model_available=legacy_model_available,
         langfuse_observer=langfuse_observer,
-        vision_provider=vision_provider,
     )
 
 
