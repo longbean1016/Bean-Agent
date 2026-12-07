@@ -11,7 +11,7 @@ from pathlib import Path
 
 @dataclass
 class VisionConfig:
-    """独立视觉模型配置；model 为空表示不启用 VL 工具。"""
+    """旧视觉模型配置；仅用于兼容读取，不参与普通聊天路由。"""
 
     provider: str = ""
     model: str = ""

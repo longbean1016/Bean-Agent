@@ -136,7 +136,7 @@ def _load_llm_extra_body(llm_raw: dict[str, Any]) -> dict[str, object]:
 
 
 def _load_vision_config(llm_raw: dict[str, Any]) -> VisionConfig | None:
-    """加载可选 `[llm.vl]`；未配置 model 时不创建无效 Provider。"""
+    """兼容读取可选 `[llm.vl]`；普通聊天不再使用该旧视觉模型。"""
 
     raw = _as_dict(llm_raw.get("vl"))
     model = str(raw.get("model", "") or "").strip()
