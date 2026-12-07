@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { MessageImageGallery } from "./MessageImageGallery";
-import { MarkdownImage } from "./MarkdownImage";
+import { MarkdownImage, MarkdownImageParagraph } from "./MarkdownImage";
 
 describe("MessageImageGallery", () => {
   it("opens a preview and supports zoom, navigation and escape", async () => {
@@ -18,6 +18,7 @@ describe("MessageImageGallery", () => {
     fireEvent.click(trigger);
     expect(screen.getByRole("dialog", { name: "one" })).toBeInTheDocument();
     expect(screen.getByRole("img", { name: "one" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "下载图片" })).toHaveAttribute("download", "one");
 
     fireEvent.click(screen.getByRole("button", { name: "放大" }));
     expect(screen.getByRole("button", { name: "重置缩放" })).toHaveTextContent("150%");
@@ -37,5 +38,27 @@ describe("MessageImageGallery", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "预览 markdown image" }));
     expect(screen.getByRole("dialog", { name: "markdown image" })).toBeInTheDocument();
+  });
+
+  it("groups consecutive markdown images into one preview sequence", () => {
+    render(
+      <MarkdownImageParagraph>
+        <MarkdownImage src="/uploads/markdown-1.png" alt="markdown one" />
+        <MarkdownImage src="/uploads/markdown-2.png" alt="markdown two" />
+      </MarkdownImageParagraph>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "预览 markdown one" }));
+    expect(screen.getByRole("button", { name: "下一张图片" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "下一张图片" }));
+    expect(screen.getByRole("dialog", { name: "markdown two" })).toBeInTheDocument();
+  });
+
+  it("shows a readable placeholder when a gallery image fails to load", () => {
+    render(<MessageImageGallery items={[{ src: "/uploads/broken.png", alt: "broken" }]} />);
+
+    fireEvent.error(screen.getByRole("img", { name: "broken" }));
+    expect(screen.getByText("图片加载失败")).toBeVisible();
+    expect(screen.getByRole("button", { name: "预览 broken" })).toBeDisabled();
   });
 });

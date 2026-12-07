@@ -1,47 +1,43 @@
-import { useRef, useState } from "react";
-import { FileText } from "lucide-react";
+import { useState } from "react";
 import { ImagePreviewDialog, type ImagePreviewItem } from "./ImagePreviewDialog";
+import { useImagePreviewTrigger } from "./useImagePreviewTrigger";
 import "./imageGallery.css";
 
 export function MessageImageGallery({ items }: { items: ImagePreviewItem[] }) {
-  const [open, setOpen] = useState(false);
-  const [activeIndex, setActiveIndex] = useState(0);
-  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const preview = useImagePreviewTrigger();
+  // 失败状态按源地址记录；React 复用节点时不能沿用上一张图的错误状态。
+  const [failedSources, setFailedSources] = useState<Record<string, true>>({});
 
   return (
     <>
       <div className="attachment-gallery">
         {items.map((item, index) => (
           <button
-            className="image-attachment"
+            className={`image-attachment${failedSources[item.src] ? " failed" : ""}`}
             type="button"
             key={`${item.src}-${index}`}
             aria-label={`预览 ${item.alt}`}
-            onClick={(event) => {
-              triggerRef.current = event.currentTarget;
-              setActiveIndex(index);
-              setOpen(true);
-            }}
+            disabled={Boolean(failedSources[item.src])}
+            onClick={(event) => preview.openPreview(index, event.currentTarget)}
           >
-            <img src={item.src} alt={item.alt} />
+            {failedSources[item.src] ? (
+              <span className="image-load-error">图片加载失败</span>
+            ) : (
+              <img
+                src={item.src}
+                alt={item.alt}
+                onError={() => setFailedSources((current) => ({ ...current, [item.src]: true }))}
+              />
+            )}
           </button>
         ))}
       </div>
       <ImagePreviewDialog
-        open={open}
+        open={preview.open}
         items={items}
-        initialIndex={activeIndex}
-        onOpenChange={(nextOpen) => {
-          setOpen(nextOpen);
-          if (!nextOpen) {
-            window.setTimeout(() => triggerRef.current?.focus(), 0);
-          }
-        }}
+        initialIndex={preview.activeIndex}
+        onOpenChange={preview.handleOpenChange}
       />
     </>
   );
-}
-
-export function FileAttachmentLink({ href, filename }: { href: string; filename: string }) {
-  return <a className="file-attachment" href={href} target="_blank" rel="noreferrer"><FileText size={17} /><span>{filename}</span></a>;
 }

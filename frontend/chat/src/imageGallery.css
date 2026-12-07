@@ -21,3 +21,7 @@
 
 .markdown-image-attachment { display: inline-flex; width: auto; max-width: min(100%, 360px); min-width: 160px; aspect-ratio: auto; margin: 2px 0; padding: 0; vertical-align: middle; }
 .markdown-image-attachment img { width: 100%; height: auto; max-height: 320px; object-fit: contain; }
+
+.image-preview-error { color: #fff; font-size: 14px; }
+.image-attachment.failed { cursor: default; }
+.image-load-error { color: var(--text-subtle); font-size: 12px; }

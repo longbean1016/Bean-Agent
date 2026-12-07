@@ -19,8 +19,11 @@ type Point = { x: number; y: number };
 
 export function ImagePreviewDialog({ open, items, initialIndex, onOpenChange }: ImagePreviewDialogProps) {
   const [index, setIndex] = useState(initialIndex);
+  // 缩放范围固定为 50%~300%；切换图片必须重置视图，避免上一张的
+  // 拖拽偏移污染下一张图片。
   const [scale, setScale] = useState(1);
   const [offset, setOffset] = useState<Point>({ x: 0, y: 0 });
+  const [imageFailed, setImageFailed] = useState(false);
   const dragRef = useRef<{ pointerId: number; start: Point; origin: Point } | null>(null);
   const item = items[index];
   const hasMultiple = items.length > 1;
@@ -30,9 +33,11 @@ export function ImagePreviewDialog({ open, items, initialIndex, onOpenChange }: 
     setIndex(Math.min(Math.max(initialIndex, 0), Math.max(items.length - 1, 0)));
     setScale(1);
     setOffset({ x: 0, y: 0 });
+    setImageFailed(false);
   }, [initialIndex, items.length, open]);
 
   const resetView = () => {
+    // 重置必须同时恢复缩放和位移，否则图片仍会停在旧拖拽位置。
     setScale(1);
     setOffset({ x: 0, y: 0 });
   };
@@ -46,11 +51,13 @@ export function ImagePreviewDialog({ open, items, initialIndex, onOpenChange }: 
     if (!hasMultiple) return;
     setIndex((current) => (current + direction + items.length) % items.length);
     resetView();
+    setImageFailed(false);
   };
 
   useEffect(() => {
     if (!open) return;
     const handleKeyDown = (event: KeyboardEvent) => {
+      // 预览层独占方向键与缩放快捷键；Escape 显式关闭，配合触发器焦点恢复。
       if (event.defaultPrevented) return;
       if (event.key === "ArrowLeft") { event.preventDefault(); move(-1); }
       if (event.key === "ArrowRight") { event.preventDefault(); move(1); }
@@ -71,6 +78,7 @@ export function ImagePreviewDialog({ open, items, initialIndex, onOpenChange }: 
           className="image-preview-dialog"
           aria-label="图片预览"
           onPointerDown={(event) => {
+            // 只有放大后才允许拖拽，避免普通点击缩略图时产生意外位移。
             if (scale <= 1) return;
             if (event.button !== 0) return;
             event.currentTarget.setPointerCapture(event.pointerId);
@@ -111,13 +119,18 @@ export function ImagePreviewDialog({ open, items, initialIndex, onOpenChange }: 
           ) : null}
           {item ? (
             <div className="image-preview-stage">
-              <img
-                className="image-preview-image"
-                src={item.src}
-                alt={item.alt}
-                draggable={false}
-                style={{ transform: `translate(${offset.x}px, ${offset.y}px) scale(${scale})` }}
-              />
+              {imageFailed ? (
+                <p className="image-preview-error" role="alert">图片加载失败</p>
+              ) : (
+                <img
+                  className="image-preview-image"
+                  src={item.src}
+                  alt={item.alt}
+                  draggable={false}
+                  onError={() => setImageFailed(true)}
+                  style={{ transform: `translate(${offset.x}px, ${offset.y}px) scale(${scale})` }}
+                />
+              )}
             </div>
           ) : null}
           <div className="image-preview-toolbar">

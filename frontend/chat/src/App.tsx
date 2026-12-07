@@ -45,8 +45,9 @@ import { composeTimeline, reconcileMessages } from "./timeline";
 import { parseMemoryCitations } from "./citations";
 import type { MemoryCitation } from "./citations";
 import { MermaidBlock } from "./MermaidBlock";
-import { FileAttachmentLink, MessageImageGallery } from "./MessageImageGallery";
-import { MarkdownImage } from "./MarkdownImage";
+import { FileAttachmentLink } from "./FileAttachmentLink";
+import { MessageImageGallery } from "./MessageImageGallery";
+import { MarkdownImage, MarkdownImageParagraph } from "./MarkdownImage";
 import { ApprovalPanel, PermissionSelector, WorkspaceSelector } from "./SandboxControls";
 import { TurnProcess } from "./TurnProcess";
 import { messageProcess } from "./turnPresentation";
@@ -96,7 +97,7 @@ type MessageWindowState = {
   hasTailWindow: boolean;
 };
 const markdownPlugins = { code, renderers: [{ language: "mermaid", component: MermaidBlock }] };
-const markdownComponents = { inlineCode: MemoryInlineCode, img: MarkdownImage };
+const markdownComponents = { inlineCode: MemoryInlineCode, img: MarkdownImage, p: MarkdownImageParagraph };
 const markdownControls = {
   code: { copy: true, download: false },
   // Streamdown 的 panZoom 开关只负责控制按钮；CSS 兼容层还会阻断画布事件，
@@ -2107,10 +2108,10 @@ function renderProcessText(content: string, streaming: boolean) {
 
 function MessageAttachments({ paths }: { paths: string[] }) {
   const images = paths.flatMap((path) => {
-    if (!/\.(png|jpe?g|gif|webp|bmp)$/i.test(path)) return [];
+    if (!isImagePath(path)) return [];
     return [{ src: mediaUrl(path), alt: fileName(path), filename: fileName(path) }];
   });
-  const files = paths.filter((path) => !/\.(png|jpe?g|gif|webp|bmp)$/i.test(path));
+  const files = paths.filter((path) => !isImagePath(path));
   return (
     <>
       {images.length ? <MessageImageGallery items={images} /> : null}
@@ -2358,6 +2359,12 @@ function Composer(props: {
   const speechRunning = listening || speechActiveRef.current;
   const hasImageFiles = props.files.some((file) => file.type.startsWith("image/"));
   const visionUnsupported = props.selectedModel?.supports_vision === false;
+  const visionUnverified = Boolean(props.selectedModel && props.selectedModel.supports_vision == null);
+  const visionNotice = visionUnsupported
+    ? "当前模型不支持视觉输入，图片不会发送给模型。"
+    : visionUnverified
+      ? "当前模型的视觉能力尚未验证，图片可能无法被模型识别。"
+      : "";
   const sandboxControlsLocked = !props.connected || props.active || props.sending || props.sandboxUpdating;
 
   return (
@@ -2392,7 +2399,7 @@ function Composer(props: {
         ))}</div> : null}
         {attachmentError ? <div className="attachment-error" role="alert">{attachmentError}</div> : null}
         {props.uploadError ? <div className="attachment-error" role="alert">{props.uploadError}</div> : null}
-        {visionUnsupported && hasImageFiles ? <div className="attachment-notice" role="status">当前模型不支持视觉输入，图片不会发送给模型。</div> : null}
+        {hasImageFiles && visionNotice ? <div className="attachment-notice" role="status">{visionNotice}</div> : null}
         <textarea
           value={props.input}
           onChange={(event) => handleInputChange(event.target.value)}
@@ -2978,6 +2985,7 @@ function nextSeqFromRows(rows: MessageRow[]): number | null {
 function shortSession(sessionId: string): string { return sessionId ? `会话 ${sessionId.slice(-8)}` : "正在创建会话"; }
 function fileName(path: string): string { return path.replaceAll("\\", "/").split("/").pop() || "附件"; }
 function fileSuffix(name: string): string { const index = name.lastIndexOf("."); return index >= 0 ? name.slice(index).toLowerCase() : ""; }
+function isImagePath(path: string): boolean { return IMAGE_SUFFIXES.has(fileSuffix(path)); }
 function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${Number((bytes / 1024).toFixed(1))} KB`;
