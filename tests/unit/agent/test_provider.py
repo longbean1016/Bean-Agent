@@ -1062,7 +1062,7 @@ async def test_deepseek_profile_patches_dirty_assistant_history() -> None:
 
 
 @pytest.mark.asyncio
-async def test_deepseek_profile_strips_image_blocks_but_keeps_text() -> None:
+async def test_deepseek_profile_keeps_image_blocks_for_provider_projection() -> None:
     response = _ns(
         choices=[_ns(message=_ns(content="完成", reasoning_content=None, tool_calls=[]))],
         usage=None,
@@ -1086,10 +1086,9 @@ async def test_deepseek_profile_strips_image_blocks_but_keeps_text() -> None:
     )
 
     content = client.completions.calls[-1]["messages"][0]["content"]
-    assert content == (
-        "看看这张图\n"
-        "[已移除 1 个 image_url 图片块：DeepSeek 当前接口只接受文本消息。]"
-    )
+    assert isinstance(content, list)
+    assert content[0]["type"] == "image_url"
+    assert content[1] == {"type": "text", "text": "看看这张图"}
 
 
 @pytest.mark.asyncio

@@ -260,8 +260,6 @@ class Pipeline:
         context_usage_writer: ContextUsageWriter | None = None,
         session_usage_writer: SessionUsageWriter | None = None,
         max_iterations: int = 10,
-        multimodal: bool = True,
-        vl_available: bool = False,
         sandbox_guard: SandboxGuard | None = None,
         provider_manager: ProviderManagerApi | None = None,
         workspace_loader: WorkspaceLoader | None = None,
@@ -291,10 +289,6 @@ class Pipeline:
         self._context_usage_writer = context_usage_writer
         self._session_usage_writer = session_usage_writer
         self._max_iterations = max(1, int(max_iterations))
-        # 图片能力在应用组装时确定，Turn 内只读取这份稳定快照。纯文本主模型不能
-        # 接收 image_url；独立 VL 可用时则由现有 ReAct 工具链负责真正读图。
-        self._multimodal = bool(multimodal)
-        self._vl_available = bool(vl_available)
         self._sandbox_guard = sandbox_guard
         self._provider_manager = provider_manager
         self._workspace_loader = workspace_loader
@@ -966,8 +960,6 @@ class Pipeline:
         current_content = await build_current_user_content(
             message.content,
             message.media,
-            multimodal=self._multimodal,
-            vl_available=self._vl_available,
         )
         message_timestamp = datetime.now(_LOCAL_TZ)
         # 记录最终模型消息中的用户包装和动态 frame；生产链路由 durable surface

@@ -26,6 +26,7 @@ from openai import AsyncOpenAI
 
 from agent.config_models import LLMConfig, VisionConfig
 from agent.context_budget import estimate_payload_tokens, estimate_tokens
+from agent.media_projection import project_messages_for_vision
 from agent.model_capabilities import resolve_context_window
 from agent.provider_cache import ProviderCachePolicy
 from wire_api import WIRE_APIS
@@ -2077,6 +2078,8 @@ class LLMProvider:
         self._context_window = context_resolution.context_window
         self._context_window_source = context_resolution.source
         self._system_prompt = config.system_prompt
+        # 视觉能力按模型冻结；图片投影必须在所有 Wire API 适配前生效。
+        self._supports_vision = bool(config.multimodal)
         self._extra_body = dict(config.extra_body)
         self._strategy = strategy
         self._api_key = config.api_key
@@ -2173,6 +2176,12 @@ class LLMProvider:
 
         return self._context_window_source
 
+    @property
+    def supports_vision(self) -> bool:
+        """当前 Provider 是否允许图片内容进入模型请求。"""
+
+        return self._supports_vision
+
     def estimate_context_tokens(
         self,
         messages: list[dict[str, Any]],
@@ -2180,7 +2189,10 @@ class LLMProvider:
     ) -> int:
         """估算完整输入 payload，供 compaction gate 在请求前使用。"""
 
-        return estimate_payload_tokens(messages, tools)
+        projected = project_messages_for_vision(
+            messages, supports_vision=self._supports_vision
+        )
+        return estimate_payload_tokens(projected, tools)
 
     def estimate_appended_message_tokens(
         self,
@@ -2188,7 +2200,10 @@ class LLMProvider:
     ) -> int:
         """估算追加消息的 token，供未来 usage delta 校准复用。"""
 
-        return estimate_tokens(messages) + len(messages) * 4
+        projected = project_messages_for_vision(
+            messages, supports_vision=self._supports_vision
+        )
+        return estimate_tokens(projected) + len(projected) * 4
 
     async def chat(
         self,
@@ -2213,6 +2228,11 @@ class LLMProvider:
         """
 
         selected_model = model or self._model
+        # 能力投影是 Provider 的统一入口：当前消息、历史回放和工具结果
+        # 都从这里进入 Wire API，避免各调用方各自判断图片是否可发送。
+        projected_messages = project_messages_for_vision(
+            messages, supports_vision=self._supports_vision
+        )
         strategy = self._strategy or ConfiguredRequestProfileStrategy(
             GENERIC_REQUEST_PROFILE
         )
@@ -2238,7 +2258,7 @@ class LLMProvider:
             client=adapter_client,
             strategy=strategy,
             request=WireAPIRequest(
-                messages=list(messages),
+                messages=projected_messages,
                 tools=tools,
                 model=selected_model,
                 max_tokens=(

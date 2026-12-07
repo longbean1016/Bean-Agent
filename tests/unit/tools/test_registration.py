@@ -31,7 +31,6 @@ def test_register_all_without_optional_services_exposes_base_tools(
     registry = register_all(
         ToolRegistry(),
         allowed_dir=tmp_path,
-        multimodal=False,
         allow_shell_network=False,
     )
 
@@ -54,8 +53,7 @@ def test_register_all_adds_session_and_only_profile_enabled_memory_tools(
         registry = register_all(
             ToolRegistry(),
             allowed_dir=tmp_path,
-            multimodal=False,
-            session_store=store,
+                session_store=store,
             memory_engine=memory,
         )
     finally:

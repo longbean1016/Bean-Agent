@@ -598,9 +598,6 @@ def build_core_runtime(
     register_all(
         tools,
         allowed_dir=None,
-        multimodal=effective_multimodal,
-        vl_provider=vision_provider,
-        vl_model=vision_config.model if vision_config else "",
         session_store=sessions.store,
         memory_engine=memory,
         skills=skills,
@@ -674,10 +671,6 @@ def build_core_runtime(
             sessions.store.save_session_usage, session_key, turn_id, iteration, usage
         ),
         max_iterations=config.llm.max_iterations or 10,
-        # 主模型和独立视觉模型是两条互斥的图片消费路径：前者直接接收图片块，
-        # 后者只通过 read_image_vision 工具读取本地上传路径。
-        multimodal=effective_multimodal,
-        vl_available=vision_provider is not None,
         sandbox_guard=sandbox_guard,
         provider_manager=provider_manager,
         workspace_loader=resolve_session_workspace,

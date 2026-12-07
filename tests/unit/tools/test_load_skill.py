@@ -75,13 +75,11 @@ def test_register_all_adds_load_skill_only_when_loader_is_available(
     without_skills = register_all(
         ToolRegistry(),
         allowed_dir=tmp_path,
-        multimodal=False,
         allow_shell_network=False,
     )
     with_skills = register_all(
         ToolRegistry(),
         allowed_dir=tmp_path,
-        multimodal=False,
         allow_shell_network=False,
         skills=SkillsLoader(tmp_path),
     )
