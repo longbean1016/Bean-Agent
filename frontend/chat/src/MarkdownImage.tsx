@@ -49,15 +49,18 @@ type MarkdownImageElementProps = {
 };
 
 export function MarkdownImageParagraph({ children }: { children?: ReactNode }) {
-  // 只有同一段落中直接相邻的 Markdown 图片才合并成画廊；普通文本段落保持原样，
-  // 避免把带说明文字的图片误当成纯图片组。
-  const imageElements = Children.toArray(children).filter(
+  // 只有整段都是图片时才合并成画廊；文字与图片混排时保留原始段落，
+  // 避免画廊替换掉说明文字。
+  const meaningfulChildren = Children.toArray(children).filter(
+    (child) => typeof child !== "string" || child.trim().length > 0,
+  );
+  const imageElements = meaningfulChildren.filter(
     (child): child is ReactElement<MarkdownImageElementProps> =>
       isValidElement<MarkdownImageElementProps>(child) &&
       child.type === MarkdownImage &&
       typeof child.props.src === "string",
   );
-  if (imageElements.length >= 2) {
+  if (meaningfulChildren.length >= 2 && imageElements.length === meaningfulChildren.length) {
     return (
       <MessageImageGallery
         items={imageElements.map((element) => ({

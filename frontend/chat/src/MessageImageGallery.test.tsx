@@ -50,6 +50,20 @@ describe("MessageImageGallery", () => {
     expect(screen.getByRole("button", { name: "预览 markdown broken" })).toBeDisabled();
   });
 
+  it("keeps mixed markdown text and images as a normal paragraph", () => {
+    render(
+      <MarkdownImageParagraph>
+        图片说明：
+        <MarkdownImage src="/uploads/markdown-1.png" alt="markdown one" />
+        <MarkdownImage src="/uploads/markdown-2.png" alt="markdown two" />
+      </MarkdownImageParagraph>,
+    );
+
+    expect(screen.getByText("图片说明：")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "预览 markdown one" }));
+    expect(screen.queryByRole("button", { name: "下一张图片" })).not.toBeInTheDocument();
+  });
+
   it("groups consecutive markdown images into one preview sequence", () => {
     render(
       <MarkdownImageParagraph>
