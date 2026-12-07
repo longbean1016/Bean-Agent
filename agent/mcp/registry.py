@@ -14,6 +14,7 @@ from typing import Any, Protocol, cast
 
 from agent.mcp.client import HttpMcpClient, McpClient, McpToolInfo
 from agent.mcp.tool import McpToolWrapper
+from tools.base import ToolResult
 from tools.registry import ToolRegistry
 
 logger = logging.getLogger(__name__)
@@ -39,7 +40,7 @@ class McpClientApi(Protocol):
     cwd: str | None
 
     async def connect(self) -> list[McpToolInfo]: ...
-    async def call(self, name: str, arguments: dict[str, Any]) -> str: ...
+    async def call(self, name: str, arguments: dict[str, Any]) -> ToolResult: ...
     async def disconnect(self) -> None: ...
 
 

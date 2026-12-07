@@ -8,7 +8,7 @@ base_url = "https://api.deepseek.com/v1"
 max_tokens = 8192 # 单次回复允许生成的最大 token 数
 max_iterations = 40 # 单轮 ReAct 最大迭代次数，0 表示不限制
 request_timeout_s = 90.0 # 单次模型请求的超时秒数
-multimodal = false # 旧配置导入提示；模型设置中的“支持视觉”是运行时事实源
+multimodal = false # 旧 Provider/导入回退使用；模型设置中的“支持视觉”优先
 enable_thinking = true # 开启 DeepSeek 推理模式，Provider 会转换为 thinking.type
 # reasoning_effort = "high" # 可选推理强度；xhigh 会按 DeepSeek 协议转换为 max
 

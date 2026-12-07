@@ -11,6 +11,7 @@ import pytest
 import httpx
 
 from agent.mcp.client import HttpMcpClient, McpClient
+from tools.base import ToolResult
 
 
 @pytest.mark.asyncio
@@ -37,7 +38,7 @@ async def test_client_handshake_lists_tools_calls_and_disconnects(tmp_path: Path
     ]
     assert requests[0]["params"]["protocolVersion"] == "2024-11-05"
     assert [(tool.name, tool.description) for tool in tools] == [("echo", "回显文本")]
-    assert result == "echo:hello"
+    assert result.text == "echo:hello"
     assert client.connected is False
 
 
@@ -83,7 +84,7 @@ async def test_http_client_discovers_and_calls_tools_without_leaking_headers() -
     )
     tools = await client.connect()
     assert [tool.name for tool in tools] == ["echo"]
-    assert await client.call("echo", {"text": "hello"}) == "ok"
+    assert (await client.call("echo", {"text": "hello"})).text == "ok"
     assert await client.ping() is True
     await client.disconnect()
     assert [item["method"] for item in requests] == ["initialize", "notifications/initialized", "tools/list", "tools/call", "ping"]
@@ -130,7 +131,7 @@ async def test_sse_client_uses_endpoint_and_event_stream() -> None:
     )
     tools = await client.connect()
     assert [tool.name for tool in tools] == ["echo"]
-    assert await client.call("echo", {"text": "hello"}) == "ok"
+    assert (await client.call("echo", {"text": "hello"})).text == "ok"
     assert await client.ping() is True
     await client.disconnect()
 
@@ -169,4 +170,40 @@ async def test_http_client_client_credentials_uses_secret_store_without_persisti
     assert requests[0].url.path == "/oauth/token"
     assert requests[-1].headers.get("authorization") == "Bearer temporary-token"
     assert "access_token" not in client._oauth
+    await client.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_http_client_preserves_mcp_image_content_as_tool_blocks() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        method = body.get("method")
+        if method == "initialize":
+            result = {"protocolVersion": "2024-11-05"}
+        elif method == "tools/list":
+            result = {"tools": [{"name": "screenshot", "inputSchema": {"type": "object"}}]}
+        elif method == "tools/call":
+            result = {"content": [
+                {"type": "text", "text": "截图如下"},
+                {"type": "image", "data": "aW1hZ2U=", "mimeType": "image/png"},
+            ]}
+        else:
+            return httpx.Response(202)
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body.get("id"), "result": result})
+
+    client = HttpMcpClient(
+        "image-remote",
+        "https://example.test/mcp",
+        client_factory=lambda **kwargs: httpx.AsyncClient(transport=httpx.MockTransport(handler), **kwargs),
+    )
+    await client.connect()
+
+    result = await client.call("screenshot", {})
+
+    assert isinstance(result, ToolResult)
+    assert "截图如下" in result.text
+    assert result.content_blocks == [{
+        "type": "image_url",
+        "image_url": {"url": "data:image/png;base64,aW1hZ2U=", "detail": "high"},
+    }]
     await client.disconnect()

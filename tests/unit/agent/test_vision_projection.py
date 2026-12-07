@@ -107,7 +107,7 @@ async def test_image_capability_error_explains_settings_mismatch() -> None:
             self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
 
         async def _create(self, **_kwargs: Any) -> object:
-            raise RuntimeError("400 image_url is not supported by this model")
+            raise RuntimeError("422 unprocessable request")
 
     provider = LLMProvider(
         LLMConfig(api_key="test", model="test-model", multimodal=True)

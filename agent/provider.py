@@ -26,7 +26,7 @@ from openai import AsyncOpenAI
 
 from agent.config_models import LLMConfig
 from agent.context_budget import estimate_payload_tokens, estimate_tokens
-from agent.media_projection import project_messages_for_vision
+from agent.media_projection import messages_contain_image, project_messages_for_vision
 from agent.model_capabilities import resolve_context_window
 from agent.provider_cache import ProviderCachePolicy
 from wire_api import WIRE_APIS
@@ -1414,24 +1414,13 @@ async def _create_response_with_retry(
 
 
 
-def _messages_contain_image(messages: list[dict[str, Any]]) -> bool:
-    for message in messages:
-        content = message.get("content")
-        if not isinstance(content, list):
-            continue
-        if any(
-            isinstance(block, dict) and block.get("type") in {"image_url", "input_image", "image"}
-            for block in content
-        ):
-            return True
-    return False
-
-
 def _is_image_capability_error(error: WireTransportError) -> bool:
+    """请求含图片且服务端以参数/媒体错误拒绝时，提示能力配置可能不一致。"""
+
+    if error.status_code in {400, 415, 422}:
+        return True
     text = str(error).lower()
-    if not any(keyword in text for keyword in ("image", "vision", "multimodal", "图片", "视觉")):
-        return False
-    return error.status_code in {400, 415, 422} or any(
+    return any(
         marker in text
         for marker in (
             "400 ",
@@ -2320,7 +2309,7 @@ class LLMProvider:
         except WireTransportError as error:
             if (
                 self._supports_vision
-                and _messages_contain_image(projected_messages)
+                and messages_contain_image(projected_messages)
                 and _is_image_capability_error(error)
             ):
                 raise WireTransportError(

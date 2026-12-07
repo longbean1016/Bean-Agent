@@ -53,7 +53,7 @@ def test_register_all_adds_session_and_only_profile_enabled_memory_tools(
         registry = register_all(
             ToolRegistry(),
             allowed_dir=tmp_path,
-                session_store=store,
+            session_store=store,
             memory_engine=memory,
         )
     finally:
