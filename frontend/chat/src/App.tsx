@@ -46,6 +46,7 @@ import { parseMemoryCitations } from "./citations";
 import type { MemoryCitation } from "./citations";
 import { MermaidBlock } from "./MermaidBlock";
 import { FileAttachmentLink } from "./FileAttachmentLink";
+import { VisionCapabilityBadge } from "./ModelCapabilityBadge";
 import { MessageImageGallery } from "./MessageImageGallery";
 import { MarkdownImage, MarkdownImageParagraph } from "./MarkdownImage";
 import { ApprovalPanel, PermissionSelector, WorkspaceSelector } from "./SandboxControls";
@@ -2632,7 +2633,7 @@ function ModelRouteControl(props: {
                   commitRoute({ connection_id: connection.id, model_id: model.model_id, reasoning_effort: keepEffort });
                   close();
                 }}
-              ><span><strong>{model.display_name}</strong><small>{model.model_id}</small></span><small>{model.context_window ? formatTokenCount(model.context_window) : "--"}</small>{selected ? <Check size={15} aria-hidden="true" /> : null}</button>;
+              ><span><span className="model-route-option-title"><strong>{model.display_name}</strong>{model.supports_vision === true ? <VisionCapabilityBadge /> : null}</span><small>{model.model_id}</small></span><small>{model.context_window ? formatTokenCount(model.context_window) : "--"}</small>{selected ? <Check size={15} aria-hidden="true" /> : null}</button>;
             })}
           </section>)}
           {!filtered.length ? <p>没有匹配的模型</p> : null}
