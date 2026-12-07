@@ -587,6 +587,44 @@ it("模型行启停开关立即持久化并在刷新后保留", async () => {
   expect(within(refreshedRow).getByText("已停用")).toBeVisible();
 });
 
+it("模型启停已保存但刷新失败时保留服务端结果", async () => {
+  const disabledModel = { ...settings.connections[0].models[0], enabled: false };
+  vi.stubGlobal("fetch", vi.fn(async () => ({
+    ok: true,
+    json: async () => disabledModel,
+  }) as Response));
+  render(<ModelSettingsPage
+    settings={settings}
+    onBack={vi.fn()}
+    onRefresh={vi.fn(async () => { throw new Error("刷新失败"); })}
+    onDefaultRoute={vi.fn()}
+  />);
+
+  fireEvent.click(screen.getByRole("switch", { name: "停用模型 Model A" }));
+
+  await waitFor(() => expect(screen.getByRole("switch", { name: "启用模型 Model A" })).not.toBeChecked());
+  expect(await screen.findByText("刷新失败")).toBeVisible();
+});
+
+it("模型启停持久化失败时回滚开关", async () => {
+  vi.stubGlobal("fetch", vi.fn(async () => ({
+    ok: false,
+    status: 500,
+    json: async () => ({ detail: "模型保存失败" }),
+  }) as Response));
+  render(<ModelSettingsPage
+    settings={settings}
+    onBack={vi.fn()}
+    onRefresh={vi.fn(async () => settings)}
+    onDefaultRoute={vi.fn()}
+  />);
+
+  fireEvent.click(screen.getByRole("switch", { name: "停用模型 Model A" }));
+
+  await waitFor(() => expect(screen.getByRole("switch", { name: "停用模型 Model A" })).toBeChecked());
+  expect(await screen.findByText("模型保存失败")).toBeVisible();
+});
+
 it("停用连接说明原因并禁止设为默认", async () => {
   const disabledSettings: ModelSettingsPayload = {
     ...settings,

@@ -1190,9 +1190,19 @@ button, .icon-button, .send-button, .new-chat-button, .session-row, .session-men
   .connection-editor-actions { width: 100%; justify-content: flex-end; }
   .connection-form-grid { grid-template-columns: 1fr; }
   .connection-form-grid label.wide { grid-column: auto; }
-  .model-profile-row { grid-template-columns: minmax(0, 1fr) 92px 66px; }
-  .model-profile-row .model-source { display: none; }
-  .model-source { display: none; }
+  .model-profile-row {
+    grid-template-columns: minmax(0, 1fr) 38px 64px;
+    grid-template-areas:
+      "main switch default"
+      "capacity source source";
+    row-gap: 3px;
+    padding: 8px 4px;
+  }
+  .model-profile-main { grid-area: main; }
+  .model-capacity { grid-area: capacity; display: block; justify-self: start; }
+  .model-source { grid-area: source; display: block; overflow: visible; white-space: normal; }
+  .model-enable-switch { grid-area: switch; }
+  .model-profile-row .default-model { grid-area: default; }
   .model-override-editor { grid-template-columns: 1fr 1fr; }
   .model-override-editor > div, .model-reasoning-editor { grid-column: 1 / -1; }
 }
@@ -1468,19 +1478,6 @@ button, .icon-button, .send-button, .new-chat-button, .session-row, .session-men
   .builtin-model-preview { align-items: flex-start; flex-direction: column; gap: 9px; }
   .builtin-model-preview > div:last-child { justify-content: flex-start; }
   .model-profile-list { padding-inline: 8px; }
-  .model-profile-row {
-    grid-template-columns: minmax(0, 1fr) 38px 64px;
-    grid-template-areas:
-      "main switch default"
-      "capacity source source";
-    row-gap: 3px;
-    padding: 8px 4px;
-  }
-  .model-profile-main { grid-area: main; }
-  .model-capacity { grid-area: capacity; display: block; justify-self: start; }
-  .model-source { grid-area: source; display: block; overflow: visible; white-space: normal; }
-  .model-enable-switch { grid-area: switch; }
-  .model-profile-row .default-model { grid-area: default; }
   .model-route-popover { position: fixed; right: 10px; bottom: 10px; left: 10px; width: auto; max-height: calc(100vh - 20px); }
   .model-route-options { max-height: min(50vh, 400px); }
   .model-route-panel-header > div:first-child strong { font-size: 17px; }
