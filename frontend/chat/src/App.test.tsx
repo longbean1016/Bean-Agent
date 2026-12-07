@@ -2075,8 +2075,7 @@ it("上滑到图片区域发送消息时即使立即开始回复也定位到底�
   const { container } = render(<App />);
   await screen.findByText("图片回复");
   const imagePreview = screen.getByRole("img", { name: "example.png" });
-  expect(imagePreview.closest("a")).toHaveClass("image-attachment");
-  expect(imagePreview.closest("a")).toHaveAttribute("target", "_blank");
+  expect(imagePreview.closest("button")).toHaveClass("image-attachment");
   const conversation = container.querySelector<HTMLElement>(".conversation-scroll")!;
   Object.defineProperties(conversation, {
     scrollHeight: { configurable: true, value: 1200 },
@@ -2355,7 +2354,9 @@ it("拖拽文件和粘贴图片进入统一附件队列并显示文件大小", a
   const source = new File(["x".repeat(1536)], "Main.java", { type: "text/plain" });
   const image = new File(["png"], "paste.png", { type: "image/png" });
 
-  fireEvent.drop(composer!, { dataTransfer: { files: [source] } });
+  fireEvent.dragOver(composer!, { dataTransfer: { types: ["Files"], files: [source] } });
+  expect(screen.getByText("松开以添加图片或文件")).toBeVisible();
+  fireEvent.drop(composer!, { dataTransfer: { types: ["Files"], files: [source] } });
   expect(screen.getByText("Main.java")).toBeVisible();
   expect(screen.getByText("1.5 KB")).toBeVisible();
 
@@ -2479,4 +2480,21 @@ it("失效默认路由会阻止发送", async () => {
     target: { value: "这条消息不应发送" },
   });
   await waitFor(() => expect(screen.getByRole("button", { name: "发送" })).toBeDisabled());
+});
+it("附件上传失败时保留附件并提示重试", async () => {
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    if (String(input).includes("/api/chat/uploads")) {
+      return { ok: false, status: 500, json: async () => ({ detail: "上传失败" }) } as Response;
+    }
+    return { ok: true, json: async () => ({ items: [], total: 0 }) } as Response;
+  }));
+  render(<App />);
+  await screen.findByText("已连接");
+  const attachment = new File(["draft"], "retry.png", { type: "image/png" });
+  const fileInput = document.querySelector<HTMLInputElement>('input[type="file"]')!;
+  fireEvent.change(fileInput, { target: { files: [attachment] } });
+  fireEvent.click(screen.getByRole("button", { name: "发送" }));
+
+  expect(await screen.findByText("附件上传失败，请重试")).toBeVisible();
+  expect(screen.getByText("retry.png")).toBeVisible();
 });
