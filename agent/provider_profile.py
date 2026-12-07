@@ -29,7 +29,6 @@ class RequestProfileDefinition:
     normalize_effort_map: dict[str, str] = field(default_factory=dict)
     drop_extra_body_keys: tuple[str, ...] = ()
     fill_tool_call_content: bool = True
-    strip_image_blocks: bool = False
     keep_reasoning_content: bool = False
     ensure_tool_reasoning_content: bool = False
     tool_reasoning_field: str = "reasoning_content"
@@ -79,7 +78,6 @@ class RequestProfileDefinition:
                 str(item) for item in (value.get("drop_extra_body_keys") or ())
             ),
             fill_tool_call_content=bool(value.get("fill_tool_call_content", True)),
-            strip_image_blocks=bool(value.get("strip_image_blocks", False)),
             keep_reasoning_content=bool(value.get("keep_reasoning_content", False)),
             ensure_tool_reasoning_content=bool(
                 value.get("ensure_tool_reasoning_content", False)
@@ -115,7 +113,6 @@ class RequestProfileDefinition:
             "normalize_effort_map": dict(self.normalize_effort_map),
             "drop_extra_body_keys": list(self.drop_extra_body_keys),
             "fill_tool_call_content": self.fill_tool_call_content,
-            "strip_image_blocks": self.strip_image_blocks,
             "keep_reasoning_content": self.keep_reasoning_content,
             "ensure_tool_reasoning_content": self.ensure_tool_reasoning_content,
             "tool_reasoning_field": self.tool_reasoning_field,

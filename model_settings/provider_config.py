@@ -311,7 +311,6 @@ def _parse_request_profile(value: Any) -> RequestProfileDefinition:
 
     for field_name in (
         "fill_tool_call_content",
-        "strip_image_blocks",
         "keep_reasoning_content",
         "ensure_tool_reasoning_content",
         "stream_include_usage",

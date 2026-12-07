@@ -35,8 +35,8 @@ class LLMConfig:
     max_iterations: int = 10  # 单轮 ReAct 最大迭代次数，0 表示不限制
     system_prompt: str = ""  # 额外系统提示词，空值时由 PromptBlock 组装
     request_timeout_s: float = 90.0  # 单次模型请求超时秒数
-    multimodal: bool = True  # 主模型是否能直接接收 image_url 内容块
-    vl: VisionConfig | None = None  # 主模型不支持图片时使用的独立视觉模型
+    multimodal: bool = True  # 旧配置导入提示；运行时以模型级 supports_vision 为准
+    vl: VisionConfig | None = None  # 旧视觉配置兼容读取，不参与普通聊天路由
     # DeepSeek 的 thinking 等扩展参数不属于标准 OpenAI 字段，需要放入
     # extra_body。default_factory 保证不同 Config 实例不会共享可变字典。
     extra_body: dict[str, object] = field(default_factory=dict)

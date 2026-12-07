@@ -32,6 +32,7 @@ def setup(
     base_url: str = "https://example.com/v1",
     request_profile: str = "deepseek_reasoning",
     adapter: str = "deepseek",
+    supports_vision: bool | None = None,
 ):
     store = ModelSettingsStore(tmp_path / "models.db")
     secrets = MemorySecretStore()
@@ -42,6 +43,7 @@ def setup(
         "one", "reasoner", "Reasoner", context_window=64000, max_output_tokens=8000,
         supports_reasoning=True, reasoning_options=("low", "high"), adapter=adapter,
         request_profile=request_profile,
+        supports_vision=supports_vision,
         metadata_source="models.dev:deepseek", protocol=protocol,
         capabilities_json=dict(capabilities_json or {}),
     ))
@@ -95,6 +97,43 @@ def test_unsupported_wire_api_is_rejected_before_provider_creation(tmp_path: Pat
             session_key="web:s",
             requested=ModelRoute("one", "reasoner"),
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("supports_vision", [True, False])
+async def test_provider_freezes_model_vision_capability(
+    tmp_path: Path, supports_vision: bool
+) -> None:
+    _store, settings, manager, _connection, _profile = setup(
+        tmp_path,
+        supports_vision=supports_vision,
+    )
+
+    frozen = manager.freeze(
+        settings,
+        session_key="web:vision",
+        requested=ModelRoute("one", "reasoner"),
+    )
+    lease = await manager.acquire(frozen.metadata())
+    requests = _capture_chat_requests(lease.provider)
+
+    await lease.provider.chat([{
+        "role": "user",
+        "content": [
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+            {"type": "text", "text": "看看这张图"},
+        ],
+    }])
+
+    assert lease.provider.supports_vision is supports_vision
+    content = requests[-1]["messages"][0]["content"]
+    if supports_vision:
+        assert content[0]["type"] == "image_url"
+    else:
+        assert "image_url" not in str(content)
+        assert "当前模型不支持视觉输入" in str(content)
+    await manager.release(lease)
+    await manager.close()
 
 
 @pytest.mark.asyncio

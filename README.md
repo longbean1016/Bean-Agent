@@ -123,38 +123,15 @@ export DASHSCOPE_API_KEY="your-embedding-key"
 
 ### 4. 配置视觉能力（可选）
 
-BeanAgent 支持两种图片理解方式，可根据所使用的模型选择其中一种。
+在“模型设置 → 模型能力 → 支持视觉”中配置当前模型是否可以直接接收图片。
 
-#### 方式一：主模型直接接收图片
-
-当主模型本身支持多模态输入时，开启 `multimodal`：
-
-```toml
-[llm]
-multimodal = true
-```
-
-上传的图片会随对话内容直接发送给主模型，无需额外配置视觉模型。
-
-#### 方式二：配置独立视觉模型
-
-当主模型不支持图片时，保持 `multimodal = false`，并启用 `[llm.vl]`。Agent 会通过视觉工具读取上传的图片：
-
-```toml
-[llm]
-multimodal = false
-
-[llm.vl]
-provider = "qwen"
-model = "qwen-vl-max"
-api_key = "${DASHSCOPE_API_KEY}"
-base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
-max_tokens = 2048
-request_timeout_s = 90.0
-```
+- 勾选“支持视觉”：图片内容会发送给当前模型直接识别。
+- 未勾选：图片仍显示在会话中，但发送给模型的请求会用明确文本说明图片已省略。
+- 用户始终可以选择、拖拽和粘贴图片，图片能力只影响模型请求内容，不阻止附件进入会话。
+- 会话页面会保留原图，并支持图片预览、缩放、拖拽、多图切换和下载。
 
 > [!IMPORTANT]
-> 不要将不支持图片的主模型配置为 `multimodal = true`。独立视觉模型仅负责图片理解，主对话和工具编排仍由 `[llm]` 中的模型完成。
+> 当前聊天链路以模型设置中的视觉能力为唯一判断依据，不会自动切换到另一个视觉模型。请根据模型实际能力准确配置。
 
 ### 5. 配置并发容量（可选）
 

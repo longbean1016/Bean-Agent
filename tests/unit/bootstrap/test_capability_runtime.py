@@ -2,11 +2,10 @@
 
 from pathlib import Path
 
-from agent.config_models import Config, VisionConfig
+from agent.config_models import Config
 from bootstrap.app import (
     build_core_runtime,
     _resolve_embedding_config,
-    _resolve_vision_config,
 )
 from model_settings.catalog import ModelCatalogService
 from model_settings.models import ModelRoute
@@ -82,29 +81,7 @@ def test_embedding_follow_reuses_primary_connection_but_keeps_legacy_model(tmp_p
     settings.store.close()
 
 
-def test_vision_independent_route_builds_provider_config_without_adapter(tmp_path: Path) -> None:
-    settings = _settings(tmp_path)
-    connection, model = _connection_and_model(
-        settings, name="vision", model_id="vision-v1", key="vision-secret"
-    )
-    settings.set_capability_route(
-        "vision", ModelRoute(connection["id"], model["model_id"])
-    )
-    config = Config()
-    config.llm.vl = VisionConfig(model="legacy-vl", api_key="legacy-secret")
-
-    resolved = _resolve_vision_config(settings, config, multimodal=False)
-
-    assert resolved is not None
-    assert resolved.model == "vision-v1"
-    assert resolved.api_key == "vision-secret"
-    assert resolved.base_url == "https://vision.example/v1"
-    settings.store.close()
-
-
-def test_primary_multimodal_stays_controlled_by_runtime_config(tmp_path: Path) -> None:
-    # 主模型能力资料只用于设置页提示；不能在启动时覆盖既有 multimodal 开关，
-    # 否则会改变主模型图片输入和工具注册路径。
+def test_runtime_does_not_keep_legacy_multimodal_or_vision_tool_state(tmp_path: Path) -> None:
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     settings = ModelSettingsService(
@@ -126,7 +103,8 @@ def test_primary_multimodal_stays_controlled_by_runtime_config(tmp_path: Path) -
 
     runtime = build_core_runtime(config, workspace, provider=object())
     try:
-        assert runtime.pipeline._multimodal is True
+        assert not hasattr(runtime.pipeline, "_multimodal")
+        assert "read_image_vision" not in runtime.tools.get_registered_names()
     finally:
         settings.store.close()
         runtime.sessions.store.close()

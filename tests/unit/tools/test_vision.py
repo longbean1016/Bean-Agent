@@ -1,9 +1,8 @@
-"""独立视觉模型工具、条件注册和多模态消息转换测试。"""
+"""图片读取工具注册和多模态消息转换测试。"""
 
 from __future__ import annotations
 
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -12,60 +11,6 @@ from tools import ToolRegistry
 from tools.base import ToolResult
 from tools.registration import register_filesystem_tools
 from tools.runtime import append_tool_result
-import tools.vision as vision_module
-from tools.vision import ReadImageVisionTool
-
-
-class _VisionProvider:
-    def __init__(self) -> None:
-        self.calls: list[dict[str, Any]] = []
-
-    async def chat(self, **kwargs: Any) -> SimpleNamespace:
-        self.calls.append(kwargs)
-        return SimpleNamespace(content="图片中有一只猫", thinking=None)
-
-
-@pytest.mark.asyncio
-async def test_read_image_vision_calls_independent_provider(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    image = tmp_path / "cat.png"
-    image.write_bytes(b"image")
-    monkeypatch.setattr(
-        vision_module,
-        "_encode_image_data_uri",
-        lambda path: "data:image/png;base64,aW1hZ2U=",
-    )
-    provider = _VisionProvider()
-    tool = ReadImageVisionTool(provider, "qwen-vl-max", tmp_path)  # type: ignore[arg-type]
-
-    result = await tool.execute("cat.png", "图中有什么？")
-
-    assert result == "图片中有一只猫"
-    assert provider.calls == [
-        {
-            "messages": [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": "图中有什么？"},
-                        {
-                            "type": "image_url",
-                            "image_url": {
-                                "url": "data:image/png;base64,aW1hZ2U=",
-                                "detail": "high",
-                            },
-                        },
-                    ],
-                }
-            ],
-            "tools": [],
-            "model": "qwen-vl-max",
-            "max_tokens": 2048,
-            "disable_thinking": True,
-        }
-    ]
 
 
 def test_register_filesystem_tools_keeps_image_reads_without_vision_fallback(
