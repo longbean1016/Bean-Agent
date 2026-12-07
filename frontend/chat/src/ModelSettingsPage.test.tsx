@@ -617,11 +617,15 @@ it("模型启停已保存但刷新失败时保留服务端结果", async () => {
   await waitFor(() => expect(screen.getByRole("switch", { name: "启用模型 Model A" })).not.toBeChecked());
   expect(await screen.findByText("刷新失败")).toBeVisible();
 
-  // 后续成功加载到服务端状态后，本地覆盖应被回收，外部再次启用不能被旧值遮蔽。
+  // 模型从服务端列表消失时也必须清理旧覆盖；再次出现后应读取新服务端状态。
+  const removedModelSettings: ModelSettingsPayload = {
+    ...settings,
+    connections: [{ ...settings.connections[0], models: [] }],
+  };
   view.rerender(<ModelSettingsPage
-    settings={disabledSettings}
+    settings={removedModelSettings}
     onBack={vi.fn()}
-    onRefresh={vi.fn(async () => disabledSettings)}
+    onRefresh={vi.fn(async () => removedModelSettings)}
     onDefaultRoute={vi.fn()}
   />);
   view.rerender(<ModelSettingsPage

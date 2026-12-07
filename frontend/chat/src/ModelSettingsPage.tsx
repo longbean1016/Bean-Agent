@@ -100,6 +100,8 @@ export function ModelSettingsPage(props: {
 
   useEffect(() => {
     if (!Object.keys(modelEnabledOverrides).length) return;
+    // 模型被删除、连接被更新或服务端状态已追上时，都需要丢弃临时覆盖；
+    // 只有服务端当前状态与覆盖仍不一致时才保留它，避免形成第二事实源。
     const serverStates = new Map<string, boolean>();
     for (const connection of props.settings.connections) {
       for (const model of connection.models) {
@@ -110,7 +112,8 @@ export function ModelSettingsPage(props: {
       let changed = false;
       const next = { ...current };
       for (const [key, value] of Object.entries(current)) {
-        if (serverStates.get(key) === value) {
+        const serverValue = serverStates.get(key);
+        if (serverValue === undefined || serverValue === value) {
           delete next[key];
           changed = true;
         }
