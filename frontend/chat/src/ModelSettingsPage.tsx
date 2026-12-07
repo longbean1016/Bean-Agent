@@ -97,6 +97,27 @@ export function ModelSettingsPage(props: {
   const [templatePickerOpen, setTemplatePickerOpen] = useState(false);
   const [testModelId, setTestModelId] = useState("");
   const [busy, setBusy] = useState("");
+
+  useEffect(() => {
+    if (!Object.keys(modelEnabledOverrides).length) return;
+    const serverStates = new Map<string, boolean>();
+    for (const connection of props.settings.connections) {
+      for (const model of connection.models) {
+        serverStates.set(`${connection.id}:${model.model_id}`, model.enabled !== false);
+      }
+    }
+    setModelEnabledOverrides((current) => {
+      let changed = false;
+      const next = { ...current };
+      for (const [key, value] of Object.entries(current)) {
+        if (serverStates.get(key) === value) {
+          delete next[key];
+          changed = true;
+        }
+      }
+      return changed ? next : current;
+    });
+  }, [modelEnabledOverrides, props.settings.connections]);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   const [toast, setToast] = useState<SettingsToast | null>(null);
@@ -388,24 +409,25 @@ export function ModelSettingsPage(props: {
 
   const toggleModelEnabled = (model: ModelProfile, enabled: boolean) => {
     if (!selected || busy) return;
-    const previous = modelEnabledOverrides[model.model_id] ?? model.enabled !== false;
-    setModelEnabledOverrides((current) => ({ ...current, [model.model_id]: enabled }));
+    const key = `${model.connection_id}:${model.model_id}`;
+    const previous = modelEnabledOverrides[key] ?? model.enabled !== false;
+    setModelEnabledOverrides((current) => ({ ...current, [key]: enabled }));
     void run(`toggle-model-${model.model_id}`, async () => {
       let saved: ModelProfile;
       try {
         saved = await updateModelProfile(selected.id, model.model_id, { enabled });
       } catch (error) {
-        setModelEnabledOverrides((current) => ({ ...current, [model.model_id]: previous }));
+        setModelEnabledOverrides((current) => ({ ...current, [key]: previous }));
         throw error;
       }
       const savedEnabled = saved.enabled !== false;
-      setModelEnabledOverrides((current) => ({ ...current, [model.model_id]: savedEnabled }));
+      setModelEnabledOverrides((current) => ({ ...current, [key]: savedEnabled }));
       // 服务端已经保存后再刷新；刷新成功即交还服务端事实，刷新失败则保留
       // 本次已确认的本地覆盖，避免把开关错误地回滚到旧值。
       await props.onRefresh();
       setModelEnabledOverrides((current) => {
         const next = { ...current };
-        delete next[model.model_id];
+        delete next[key];
         return next;
       });
       setNotice(savedEnabled ? `已启用模型 ${model.display_name}` : `已停用模型 ${model.display_name}`);
@@ -619,7 +641,8 @@ export function ModelSettingsPage(props: {
                 <div className="model-profile-list">
                   {orderedModels.length ? orderedModels.map((model) => {
                     const isDefault = effectiveCapabilityRoute?.connection_id === selected.id && effectiveCapabilityRoute?.model_id === model.model_id;
-                    const modelEnabled = modelEnabledOverrides[model.model_id] ?? model.enabled !== false;
+                    const overrideKey = `${model.connection_id}:${model.model_id}`;
+                    const modelEnabled = modelEnabledOverrides[overrideKey] ?? model.enabled !== false;
                     const effectiveModel = { ...model, enabled: modelEnabled };
                     return <div className={`model-profile-row ${testModel?.model_id === model.model_id ? "selected" : ""} ${model.available ? "" : "unavailable"} ${modelEnabled ? "" : "disabled"}`} key={model.model_id}>
                       <button className="model-profile-main" onClick={() => {

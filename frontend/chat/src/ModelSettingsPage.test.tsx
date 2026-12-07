@@ -597,11 +597,15 @@ it("模型行启停开关立即持久化并在刷新后保留", async () => {
 
 it("模型启停已保存但刷新失败时保留服务端结果", async () => {
   const disabledModel = { ...settings.connections[0].models[0], enabled: false };
+  const disabledSettings: ModelSettingsPayload = {
+    ...settings,
+    connections: [{ ...settings.connections[0], models: [disabledModel] }],
+  };
   vi.stubGlobal("fetch", vi.fn(async () => ({
     ok: true,
     json: async () => disabledModel,
   }) as Response));
-  render(<ModelSettingsPage
+  const view = render(<ModelSettingsPage
     settings={settings}
     onBack={vi.fn()}
     onRefresh={vi.fn(async () => { throw new Error("刷新失败"); })}
@@ -612,6 +616,21 @@ it("模型启停已保存但刷新失败时保留服务端结果", async () => {
 
   await waitFor(() => expect(screen.getByRole("switch", { name: "启用模型 Model A" })).not.toBeChecked());
   expect(await screen.findByText("刷新失败")).toBeVisible();
+
+  // 后续成功加载到服务端状态后，本地覆盖应被回收，外部再次启用不能被旧值遮蔽。
+  view.rerender(<ModelSettingsPage
+    settings={disabledSettings}
+    onBack={vi.fn()}
+    onRefresh={vi.fn(async () => disabledSettings)}
+    onDefaultRoute={vi.fn()}
+  />);
+  view.rerender(<ModelSettingsPage
+    settings={settings}
+    onBack={vi.fn()}
+    onRefresh={vi.fn(async () => settings)}
+    onDefaultRoute={vi.fn()}
+  />);
+  expect(screen.getByRole("switch", { name: "停用模型 Model A" })).toBeChecked();
 });
 
 it("模型启停持久化失败时回滚开关", async () => {
