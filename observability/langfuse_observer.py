@@ -7,6 +7,8 @@ import hashlib
 import json
 import logging
 import os
+from collections import OrderedDict
+from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, Callable, Protocol
@@ -26,6 +28,8 @@ logger = logging.getLogger(__name__)
 
 
 class Observation(Protocol):
+    trace_id: str
+
     def start_observation(self, **kwargs: Any) -> "Observation": ...
     def update(self, **kwargs: Any) -> Any: ...
     def end(self) -> Any: ...
@@ -33,6 +37,7 @@ class Observation(Protocol):
 
 class LangfuseClient(Protocol):
     def start_observation(self, **kwargs: Any) -> Observation: ...
+    def create_score(self, **kwargs: Any) -> None: ...
     def flush(self) -> None: ...
     def shutdown(self) -> None: ...
 
@@ -98,7 +103,13 @@ class LangfuseObserver:
         self._turn_wire_apis: dict[str, set[str]] = {}
         self._turn_endpoint_hosts: dict[str, set[str]] = {}
         self._turn_adapters: dict[str, set[str]] = {}
+        self._turn_output_text: dict[str, str] = {}
         self._installed_handlers: list[tuple[type[object], Callable[[object], Any]]] = []
+        # 评测 Runner 在 Turn 结束后需要按 turn_id 找到根 Trace；保留有限窗口，
+        # 避免长期运行的服务因为历史映射无限增长。
+        self._trace_ids: OrderedDict[str, str] = OrderedDict()
+        self._next_trace_metadata: dict[str, Any] = {}
+        self._next_trace_tags: list[str] = []
         self._closed = False
 
     def install(self, events: EventBus) -> "LangfuseObserver":
@@ -121,11 +132,82 @@ class LangfuseObserver:
             events.off(event_type, handler)
         self._installed_handlers.clear()
 
-    def _trace_attributes(self, event: TurnStarted) -> Any:
+    def configure_next_trace(
+        self,
+        *,
+        metadata: Mapping[str, Any] | None = None,
+        tags: Sequence[str] = (),
+    ) -> None:
+        """为下一次 Turn 注入评测维度和标签。
+
+        Runner 在单条评测案例开始前调用；Turn 启动后立即消费，不污染后续调用。
+        """
+
+        self._next_trace_metadata = dict(metadata or {})
+        self._next_trace_tags = [
+            str(tag).strip() for tag in tags if str(tag).strip()
+        ]
+
+    def trace_id_for_turn(self, turn_id: str) -> str | None:
+        """返回已创建 Trace 的 ID；未启用或尚未创建时返回空。"""
+
+        return self._trace_ids.get(str(turn_id))
+
+    def score_trace(
+        self,
+        turn_id: str,
+        name: str,
+        value: float | str,
+        *,
+        data_type: str | None = None,
+        score_id: str | None = None,
+        comment: str | None = None,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> bool:
+        """把一条评测分数写到指定 Turn 的根 Trace。
+
+        返回 False 表示当前 Turn 没有可用的 Trace ID；调用方应保留本地结果。
+        """
+
+        trace_id = self.trace_id_for_turn(turn_id)
+        if trace_id is None:
+            return False
+        self._client.create_score(
+            name=name,
+            value=value,
+            trace_id=trace_id,
+            data_type=data_type,
+            score_id=score_id,
+            comment=comment,
+            metadata=dict(metadata or {}),
+        )
+        return True
+
+    def _remember_trace_id(self, turn_id: str, trace_id: object) -> None:
+        value = str(trace_id or "").strip().lower()
+        if len(value) != 32 or value == "0" * 32:
+            return
+        self._trace_ids[str(turn_id)] = value
+        self._trace_ids.move_to_end(str(turn_id))
+        while len(self._trace_ids) > 2048:
+            self._trace_ids.popitem(last=False)
+
+    def _trace_attributes(
+        self,
+        event: TurnStarted,
+        *,
+        metadata: Mapping[str, Any] | None = None,
+        tags: Sequence[str] = (),
+    ) -> Any:
         return self._propagate_attributes(
             session_id=_session_id(event.session_key),
             trace_name="beanagent.turn",
-            metadata={"turn_id": event.turn_id, "request_id": event.request_id},
+            metadata={
+                "turn_id": event.turn_id,
+                "request_id": event.request_id,
+                **(dict(metadata or {})),
+            },
+            tags=list(tags) or None,
         )
 
     def _base_metadata(self, session_key: str, turn_id: str) -> dict[str, Any]:
@@ -141,7 +223,11 @@ class LangfuseObserver:
         input_data = None
         if self._settings.capture_content:
             input_data = {"message": _truncate(event.content, self._settings.max_text_length)}
-        with self._trace_attributes(event):
+        extra_metadata = self._next_trace_metadata
+        extra_tags = self._next_trace_tags
+        self._next_trace_metadata = {}
+        self._next_trace_tags = []
+        with self._trace_attributes(event, metadata=extra_metadata, tags=extra_tags):
             root = self._client.start_observation(
                 name="beanagent.turn",
                 as_type="agent",
@@ -149,9 +235,11 @@ class LangfuseObserver:
                 metadata={
                     **self._base_metadata(event.session_key, event.turn_id),
                     "request_id": event.request_id,
+                    **extra_metadata,
                 },
             )
         self._roots[event.turn_id] = root
+        self._remember_trace_id(event.turn_id, getattr(root, "trace_id", ""))
         self._turn_usage[event.turn_id] = {
             "uncached": 0,
             "cache_read": 0,
@@ -223,6 +311,7 @@ class LangfuseObserver:
                 self._turn_hits[event.turn_id] = self._turn_hits.get(event.turn_id, 0) + 1
         output: dict[str, Any] = {"tool_names": list(event.tool_names)} if event.tool_names else {}
         if self._settings.capture_content and event.output_text:
+            self._turn_output_text[event.turn_id] = event.output_text
             output["text"] = _truncate(event.output_text, self._settings.max_text_length)
         update: dict[str, Any] = {
             "output": output or None,
@@ -313,6 +402,7 @@ class LangfuseObserver:
         if root is None:
             return
         session_usage = self._usage.pop(event.turn_id, {})
+        final_output_text = self._turn_output_text.pop(event.turn_id, "")
         turn_usage = self._turn_usage.pop(event.turn_id, {
             "uncached": 0,
             "cache_read": 0,
@@ -362,8 +452,14 @@ class LangfuseObserver:
             "session_cache_hit_rate": session_usage.get("cache_hit_rate"),
             "session_request_hit_rate": session_usage.get("request_hit_rate"),
         }
+        root_output: dict[str, Any] = {
+            "status": event.status,
+            **({"reason": event.reason} if event.reason else {}),
+        }
+        if self._settings.capture_content and final_output_text:
+            root_output["text"] = _truncate(final_output_text, self._settings.max_text_length)
         update: dict[str, Any] = {
-            "output": {"status": event.status, **({"reason": event.reason} if event.reason else {})},
+            "output": root_output,
             "metadata": {
                 **self._base_metadata(event.session_key, event.turn_id),
                 "status": event.status,
@@ -419,6 +515,7 @@ class LangfuseObserver:
         self._turn_wire_apis.clear()
         self._turn_endpoint_hosts.clear()
         self._turn_adapters.clear()
+        self._turn_output_text.clear()
         await asyncio.to_thread(self._client.flush)
         await asyncio.to_thread(self._client.shutdown)
 

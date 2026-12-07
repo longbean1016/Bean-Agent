@@ -49,3 +49,43 @@ python main.py
 ```
 
 应用关闭时会结束未完成 Span，并调用 Langfuse `flush()` / `shutdown()`。
+
+## 离线评测 Scores
+
+工具质量 Runner 可以通过 `--upload-langfuse` 把确定性评测结果写入对应
+Trace。Runner 会注入以下 Trace 维度：
+
+```text
+case_id
+split
+category
+difficulty
+expected_tools
+run_name
+variant
+dataset_hash
+evaluator_version
+```
+
+回写的 Score 包括：
+
+```text
+tool_selection_correct
+tool_arguments_correct
+tool_status_correct
+tool_success
+tool_efficiency_correct
+no_unexpected_tool
+no_tool_when_not_needed
+tool_loop_detected
+tool_trajectory_pass
+tool_call_count
+latency_ms
+failure_type
+```
+
+每个 Score 会附带中文 `comment`，同时说明指标含义和本次实际/预期结果；
+失败类型还会作为独立的 Categorical Score 写入。
+
+本地评测 JSON 始终是权威结果；Langfuse 上传是可选展示层，上传失败不会回滚
+本地评分。

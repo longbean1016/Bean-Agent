@@ -33,15 +33,22 @@ from tools.registry import ToolRegistry
 
 
 class FakeObservation:
-    def __init__(self, name: str, kwargs: dict[str, object]) -> None:
+    def __init__(
+        self,
+        name: str,
+        kwargs: dict[str, object],
+        *,
+        trace_id: str,
+    ) -> None:
         self.name = name
         self.kwargs = kwargs
+        self.trace_id = trace_id
         self.children: list[FakeObservation] = []
         self.updates: list[dict[str, object]] = []
         self.ended = False
 
     def start_observation(self, **kwargs: object) -> "FakeObservation":
-        child = FakeObservation(str(kwargs["name"]), dict(kwargs))
+        child = FakeObservation(str(kwargs["name"]), dict(kwargs), trace_id=self.trace_id)
         self.children.append(child)
         return child
 
@@ -55,13 +62,18 @@ class FakeObservation:
 class FakeClient:
     def __init__(self) -> None:
         self.roots: list[FakeObservation] = []
+        self.scores: list[dict[str, object]] = []
         self.flushed = False
         self.shutdown_called = False
 
     def start_observation(self, **kwargs: object) -> FakeObservation:
-        root = FakeObservation(str(kwargs["name"]), dict(kwargs))
+        trace_id = f"{len(self.roots) + 1:032x}"
+        root = FakeObservation(str(kwargs["name"]), dict(kwargs), trace_id=trace_id)
         self.roots.append(root)
         return root
+
+    def create_score(self, **kwargs: object) -> None:
+        self.scores.append(dict(kwargs))
 
     def flush(self) -> None:
         self.flushed = True
@@ -144,6 +156,61 @@ async def test_observer_builds_turn_generation_and_tool_tree() -> None:
 
 
 @pytest.mark.asyncio
+async def test_observer_attaches_eval_metadata_and_scores_trace() -> None:
+    events = EventBus()
+    client = FakeClient()
+    propagated: list[dict[str, object]] = []
+
+    def propagate(**kwargs: object) -> object:
+        propagated.append(dict(kwargs))
+        return nullcontext()
+
+    observer = LangfuseObserver(
+        client,
+        propagate_attributes=propagate,
+    ).install(events)
+    observer.configure_next_trace(
+        metadata={
+            "case_id": "tool-list-dir-notes",
+            "split": "development",
+            "run_name": "tool-baseline-v1",
+        },
+        tags=["offline_eval", "variant:baseline"],
+    )
+
+    await events.emit(TurnStarted("web:test", "turn-1", "req-1", "问题"))
+    await events.emit(TurnFinished("web:test", "turn-1", "ok", duration_ms=10))
+    root = client.roots[0]
+
+    assert propagated[0]["tags"] == ["offline_eval", "variant:baseline"]
+    assert propagated[0]["metadata"]["case_id"] == "tool-list-dir-notes"
+    assert root.kwargs["metadata"]["case_id"] == "tool-list-dir-notes"
+    trace_id = observer.trace_id_for_turn("turn-1")
+    assert trace_id == root.trace_id
+    assert observer.score_trace(
+        "turn-1",
+        "tool_trajectory_pass",
+        1.0,
+        data_type="BOOLEAN",
+        score_id="score-1",
+        comment="passed",
+        metadata={"case_id": "tool-list-dir-notes"},
+    ) is True
+    assert client.scores == [
+        {
+            "name": "tool_trajectory_pass",
+            "value": 1.0,
+            "trace_id": trace_id,
+            "data_type": "BOOLEAN",
+            "score_id": "score-1",
+            "comment": "passed",
+            "metadata": {"case_id": "tool-list-dir-notes"},
+        }
+    ]
+    assert observer.score_trace("missing-turn", "score", 1.0) is False
+
+
+@pytest.mark.asyncio
 async def test_observer_can_capture_redacted_content_when_enabled() -> None:
     events = EventBus()
     client = FakeClient()
@@ -160,12 +227,22 @@ async def test_observer_can_capture_redacted_content_when_enabled() -> None:
     await events.emit(GenerationCompleted(
         "web:test", "turn-1", 1, "main", "ok", 1, output_text="abcdef",
     ))
+    await events.emit(ToolCallStarted(
+        "web:test", "turn-1", "call-1", "list_dir", {"path": "notes"},
+    ))
+    await events.emit(ToolCallCompleted(
+        "web:test", "turn-1", "call-1", "list_dir", "ok", "abcdef",
+        duration_ms=1, result_kind="text", is_truncated=False,
+    ))
     await events.emit(TurnFinished("web:test", "turn-1", "ok", duration_ms=2))
 
     root = client.roots[0]
     assert root.kwargs["input"] == {"message": "abcd...<truncated 2 chars>"}
-    generation = root.children[0]
+    generation, tool = root.children
     assert generation.updates[-1]["output"]["text"] == "abcd...<truncated 2 chars>"
+    assert tool.kwargs["input"] == {"path": "note...<truncated 1 chars>"}
+    assert tool.updates[-1]["output"]["preview"] == "abcd...<truncated 2 chars>"
+    assert root.updates[-1]["output"]["text"] == "abcd...<truncated 2 chars>"
 
 
 @pytest.mark.asyncio
